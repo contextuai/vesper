@@ -28,12 +28,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake build-essential \
             libglib2.0-dev libpango1.0-dev libharfbuzz-dev libffi-dev
 
       - name: Install backend dependencies
-        env:
-          CMAKE_ARGS: "-DGGML_NATIVE=OFF"
         run: pip install -r requirements.txt pytest pytest-asyncio
 
       - name: Run pytest
@@ -83,13 +80,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake build-essential \
             libglib2.0-dev libpango1.0-dev libharfbuzz-dev libffi-dev
 
       - name: Install backend dependencies
         working-directory: backend
-        env:
-          CMAKE_ARGS: "-DGGML_NATIVE=OFF"
         run: pip install -r requirements.txt
 
       - name: Install frontend dependencies

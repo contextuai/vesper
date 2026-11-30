@@ -71,6 +71,10 @@ class ServerConfigRequest(BaseModel):
     enabled: bool
 
 
+class RuntimeInstallRequest(BaseModel):
+    backend: Optional[str] = None
+
+
 _DEFAULT_V1_ENDPOINT_BASE = "http://127.0.0.1:18741/v1"
 
 
@@ -464,3 +468,41 @@ async def get_loaded_model():
     from services.local_model_service import local_model_service
     status = local_model_service.get_status()
     return status or {"loaded": False}
+
+
+@router.post("/unload")
+async def unload_local_model():
+    """Unload the active local model and stop the managed llama-server subprocess."""
+    from services.local_model_service import local_model_service
+
+    await local_model_service.unload_model()
+    return {"status": "unloaded", **local_model_service.get_status()}
+
+
+@router.get("/runtime/status")
+async def get_runtime_status():
+    """Return status of the managed llama-server runtime binary and hardware backend."""
+    from services.llama_runtime_manager import llama_runtime_manager
+
+    return llama_runtime_manager.get_runtime_status()
+
+
+@router.post("/runtime/install")
+async def install_runtime(request: Optional[RuntimeInstallRequest] = None):
+    """Download and extract the hardware-selected llama-server runtime (SSE)."""
+    import services.local_model_service as lms
+    from services.llama_runtime_manager import llama_runtime_manager
+
+    req = request or RuntimeInstallRequest()
+
+    async def event_stream():
+        async for progress in llama_runtime_manager.install_runtime(backend=req.backend):
+            if progress.get("status") == "done":
+                lms.LLAMA_CPP_AVAILABLE = llama_runtime_manager.is_available()
+            yield f"data: {json.dumps(progress)}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

@@ -237,14 +237,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev patchelf cmake build-essential \
+            librsvg2-dev patchelf \
             libglib2.0-dev libpango1.0-dev libharfbuzz-dev libffi-dev
 
       # ── Step 1: Build Python sidecar (PyInstaller) ─────────────────────
       - name: Install Python dependencies
         working-directory: backend
-        env:
-          CMAKE_ARGS: "-DGGML_NATIVE=OFF"
         run: |
           pip install -r requirements.txt
           pip install pyinstaller

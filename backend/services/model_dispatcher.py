@@ -192,7 +192,7 @@ async def _cloud_stream(
 
 
 # ---------------------------------------------------------------------------
-# Local llama-cpp streaming (yields normalized events)
+# Local llama-server streaming (yields normalized events)
 # ---------------------------------------------------------------------------
 
 async def _local_stream(
@@ -204,75 +204,87 @@ async def _local_stream(
     top_p: float,
     stop: Optional[List[str]],
 ) -> AsyncIterator[Dict[str, Any]]:
-    """Wrap llama-cpp local inference as a normalized async generator."""
-    from services.local_model_service import local_model_service, LLAMA_CPP_AVAILABLE
+    """Wrap managed llama-server local inference as a normalized async generator."""
+    from pathlib import Path
+    from services.local_model_service import local_model_service
     from services.model_catalog import LOCAL_MODEL_CATALOG
-
-    if not LLAMA_CPP_AVAILABLE:
-        raise ProviderUnavailable("llama-cpp-python is not installed")
-
-    # Resolve catalog entry
-    catalog_entry: Optional[Dict[str, Any]] = None
-    name_lower = model_id.lower().strip()
-    for entry in LOCAL_MODEL_CATALOG:
-        if entry["id"] == name_lower:
-            catalog_entry = entry
-            break
-    if catalog_entry is None:
-        raise ProviderUnavailable(
-            f"Model '{model_id}' not found in local catalog. "
-            "Download it from the Model Hub first."
-        )
-
     from services.model_manager import model_manager
-    if not model_manager.is_installed(catalog_entry["id"]):
-        raise ProviderUnavailable(
-            f"Model '{model_id}' is in the catalog but not downloaded. "
-            "Download it from the Model Hub first."
-        )
 
-    model_config = {
-        "model_metadata": {
-            "runtime": "llama-cpp",
-            "hf_filename": catalog_entry["hf_filename"],
-        }
-    }
-    model_path = local_model_service._resolve_model_path(catalog_entry["id"], model_config)
-    llm = local_model_service._ensure_model(model_path)
-    local_model_service._loaded_model_id = catalog_entry["id"]
+    if not local_model_service.is_runtime_available():
+        raise ProviderUnavailable("llama-server runtime is not installed")
 
-    loop = asyncio.get_event_loop()
-
-    stream_iter = await loop.run_in_executor(
-        None,
-        partial(
-            llm.create_chat_completion,
-            messages=messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            stop=stop or None,
-            stream=True,
-        ),
+    # Resolve catalog entry or installed custom GGUF
+    name_lower = model_id.lower().strip()
+    if name_lower.startswith("local:"):
+        name_lower = name_lower[len("local:"):].strip()
+    stripped_custom = (
+        name_lower[len("custom-"):] if name_lower.startswith("custom-") else name_lower
     )
 
-    def _next(it):
-        try:
-            return next(it)
-        except StopIteration:
-            return None
+    resolved_id: Optional[str] = None
+    model_config: Optional[Dict[str, Any]] = None
 
-    content_parts: List[str] = []
-
-    while True:
-        chunk = await loop.run_in_executor(None, _next, stream_iter)
-        if chunk is None:
+    for entry in LOCAL_MODEL_CATALOG:
+        if entry["id"] == name_lower:
+            if not model_manager.is_installed(entry["id"]):
+                raise ProviderUnavailable(
+                    f"Model '{model_id}' is in the catalog but not downloaded. "
+                    "Download it from the Model Hub first."
+                )
+            resolved_id = entry["id"]
+            model_config = {
+                "model_metadata": {
+                    "runtime": "llama-server",
+                    "hf_filename": entry.get("hf_filename"),
+                }
+            }
             break
-        delta = chunk.get("choices", [{}])[0].get("delta", {})
+
+    if model_config is None:
+        for inst in model_manager.list_installed():
+            inst_id = (inst.get("id") or "").lower()
+            inst_fn = (inst.get("filename") or "").lower()
+            inst_stem = Path(inst_fn).stem.lower() if inst_fn else ""
+            inst_slug = inst_stem.replace(" ", "-")
+            candidates = {
+                inst_id,
+                inst_fn,
+                inst_stem,
+                inst_slug,
+                f"custom-{inst_slug}",
+                f"custom-{inst_id}",
+            }
+            if name_lower in candidates or stripped_custom in candidates:
+                resolved_id = inst.get("id") or inst_slug or model_id
+                model_config = {
+                    "model_metadata": {
+                        "runtime": "llama-server",
+                        "hf_filename": inst.get("filename"),
+                        "gguf_path": inst.get("path"),
+                    }
+                }
+                break
+
+    if model_config is None or resolved_id is None:
+        raise ProviderUnavailable(
+            f"Model '{model_id}' not found in local catalog or installed models. "
+            "Download or import it from the Model Hub first."
+        )
+
+    async for chunk in local_model_service.stream_chat_completion(
+        model_id=resolved_id,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        top_p=top_p,
+        stop=stop or None,
+        model_config=model_config,
+    ):
+        choice = (chunk.get("choices") or [{}])[0]
+        delta = choice.get("delta") or {}
         text = delta.get("content") or ""
-        finish_reason = chunk.get("choices", [{}])[0].get("finish_reason")
+        finish_reason = choice.get("finish_reason")
         if text:
-            content_parts.append(text)
             yield {"type": "delta", "content": text}
         if finish_reason:
             yield {

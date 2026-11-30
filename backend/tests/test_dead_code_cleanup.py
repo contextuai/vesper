@@ -68,6 +68,7 @@ REMOVED_REQUIREMENTS = [
     "slack-bolt",
     "motor",
     "pymongo",
+    "llama-cpp-python",
 ]
 
 RETAINED_REQUIREMENTS = [
@@ -108,6 +109,7 @@ def test_requirements_excludes_removed_packages_and_keeps_core():
 def test_pyinstaller_spec_excludes_asyncpg():
     spec_text = (BACKEND_ROOT / "contextuai-solo-backend.spec").read_text(encoding="utf-8")
     assert "asyncpg" not in spec_text
+    assert "llama_cpp" not in spec_text
 
 
 def test_codemorph_removed_from_repositories_and_analytics():

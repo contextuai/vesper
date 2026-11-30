@@ -51,6 +51,21 @@ def test_supports_gpu_offload_false_when_llama_unavailable(monkeypatch):
     assert lms._supports_gpu_offload() is False
 
 
+def test_supports_gpu_offload_reads_hardware_profile(monkeypatch):
+    monkeypatch.setattr(lms, "LLAMA_CPP_AVAILABLE", True)
+    monkeypatch.setattr(
+        "services.hardware.get_hardware_profile",
+        lambda: {"recommended_backend": "cuda"},
+    )
+    assert lms._supports_gpu_offload() is True
+
+    monkeypatch.setattr(
+        "services.hardware.get_hardware_profile",
+        lambda: {"recommended_backend": "cpu"},
+    )
+    assert lms._supports_gpu_offload() is False
+
+
 def test_status_reports_gpu_capability_when_idle(monkeypatch):
     monkeypatch.setattr(lms, "_supports_gpu_offload", lambda: True)
     svc = lms.LocalModelService()
@@ -59,11 +74,33 @@ def test_status_reports_gpu_capability_when_idle(monkeypatch):
     assert status["gpu_offload_supported"] is True
 
 
+class _RunningFakeRuntimeManager:
+    def __init__(self, backend: str = "cuda"):
+        self._backend = backend
+
+    @property
+    def is_running(self) -> bool:
+        return True
+
+    @property
+    def base_url(self) -> str:
+        return "http://127.0.0.1:18888"
+
+    def is_available(self) -> bool:
+        return True
+
+    def get_runtime_status(self) -> dict:
+        return {
+            "available": True,
+            "binary_path": "/usr/local/bin/llama-server",
+            "backend": self._backend,
+        }
+
+
 def test_status_reports_active_gpu_when_loaded(monkeypatch):
     monkeypatch.setattr(lms, "_supports_gpu_offload", lambda: True)
-    svc = lms.LocalModelService()
-    # Simulate a loaded model with GPU offload without touching llama-cpp.
-    svc._model = object()
+    svc = lms.LocalModelService(runtime_manager=_RunningFakeRuntimeManager("cuda"))
+    # Simulate a loaded model with GPU offload without spawning llama-server.
     svc._loaded_model_path = "/tmp/model.gguf"
     svc._loaded_model_id = "local-test"
     svc._loaded_n_ctx = 4096
@@ -73,12 +110,13 @@ def test_status_reports_active_gpu_when_loaded(monkeypatch):
     assert status["n_gpu_layers"] == -1
     assert status["gpu_active"] is True
     assert status["n_ctx"] == 4096
+    assert status["runtime_backend"] == "cuda"
 
 
 def test_status_gpu_inactive_on_cpu_load(monkeypatch):
     monkeypatch.setattr(lms, "_supports_gpu_offload", lambda: False)
-    svc = lms.LocalModelService()
-    svc._model = object()
+    svc = lms.LocalModelService(runtime_manager=_RunningFakeRuntimeManager("cpu"))
     svc._loaded_n_gpu_layers = 0
     status = svc.get_status()
+    assert status["loaded"] is True
     assert status["gpu_active"] is False

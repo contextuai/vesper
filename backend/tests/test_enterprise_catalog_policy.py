@@ -338,10 +338,8 @@ def test_sha256_verification_pass_fail_and_cache(tmp_path, monkeypatch):
         ep.verify_gguf_sha256(str(gguf_file), None)
 
 
-def test_local_model_service_integrity_block_and_n_ctx(tmp_path, monkeypatch):
-    svc = lms.LocalModelService()
-    assert svc.get_loaded_n_ctx(fallback=8192) == 8192
-
+@pytest.mark.asyncio
+async def test_local_model_service_integrity_block_and_n_ctx(tmp_path, monkeypatch):
     good_bytes = _make_gguf_bytes(b"trusted-weights-v1")
     good_sha = hashlib.sha256(good_bytes).hexdigest()
     gguf_path = tmp_path / "corp-guard-test.gguf"
@@ -360,34 +358,58 @@ def test_local_model_service_integrity_block_and_n_ctx(tmp_path, monkeypatch):
     # Tamper the file on disk after catalog registration
     gguf_path.write_bytes(_make_gguf_bytes(b"tampered-weights-evil"))
 
-    class _FailIfCalledLlama:
-        def __init__(self, *args, **kwargs):
-            raise AssertionError("Llama must never be instantiated for tampered GGUF")
+    class _FakeRuntimeManager:
+        def __init__(self, fail_on_start: bool = False):
+            self.fail_on_start = fail_on_start
+            self.started_calls = []
+            self._running = False
 
-    monkeypatch.setattr(lms, "LLAMA_CPP_AVAILABLE", True)
-    monkeypatch.setattr(lms, "Llama", _FailIfCalledLlama)
+        @property
+        def is_running(self) -> bool:
+            return self._running
+
+        @property
+        def base_url(self):
+            return "http://127.0.0.1:19999" if self._running else None
+
+        def is_available(self) -> bool:
+            return True
+
+        def get_recent_stderr(self):
+            return []
+
+        def get_runtime_status(self):
+            return {"available": True, "binary_path": "/bin/llama-server", "backend": "cpu"}
+
+        async def start(self, **kwargs):
+            if self.fail_on_start:
+                raise AssertionError("llama-server must never be launched for tampered GGUF")
+            self.started_calls.append(kwargs)
+            self._running = True
+            return "http://127.0.0.1:19999"
+
+        async def stop(self):
+            self._running = False
+
+        def stop_sync(self):
+            self._running = False
+
+    fake_mgr = _FakeRuntimeManager(fail_on_start=True)
+    svc = lms.LocalModelService(runtime_manager=fake_mgr)
+    assert svc.get_loaded_n_ctx(fallback=8192) == 8192
 
     # Must raise ModelIntegrityError outside/before retry loop
     with pytest.raises(ep.ModelIntegrityError):
-        svc._ensure_model(str(gguf_path))
+        await svc._ensure_model(str(gguf_path))
 
-    # Restore untampered file -> Llama loads and get_loaded_n_ctx reflects loaded ctx
+    # Restore untampered file -> llama-server starts and get_loaded_n_ctx reflects loaded ctx
     gguf_path.write_bytes(good_bytes)
-    loaded_instances = []
-
-    class _FakeLlama:
-        def __init__(self, **kwargs):
-            loaded_instances.append(kwargs)
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(lms, "Llama", _FakeLlama)
+    fake_mgr.fail_on_start = False
     monkeypatch.setattr(svc, "_compute_dynamic_n_ctx", lambda *a, **kw: 16384)
-    svc._ensure_model(str(gguf_path))
-    assert len(loaded_instances) == 1
+    await svc._ensure_model(str(gguf_path))
+    assert len(fake_mgr.started_calls) == 1
     assert svc.get_loaded_n_ctx() == 16384
-    svc.unload_model()
+    await svc.unload_model()
 
 
 def test_model_manager_download_url_and_sha256_tamper_unlink(tmp_path):

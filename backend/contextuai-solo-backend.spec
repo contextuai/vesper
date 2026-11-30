@@ -5,17 +5,13 @@ hiddenimports = ['uvicorn.logging', 'uvicorn.loops', 'uvicorn.loops.auto', 'uvic
 hiddenimports += collect_submodules('strands')
 hiddenimports += collect_submodules('strands_tools')
 hiddenimports += collect_submodules('pydantic')
-hiddenimports += ['llama_cpp', 'onnxruntime', 'huggingface_hub', 'tokenizers', 'tqdm']
+hiddenimports += ['onnxruntime', 'huggingface_hub', 'tokenizers', 'tqdm']
 hiddenimports += collect_submodules('huggingface_hub')
 hiddenimports += collect_submodules('tqdm')
 hiddenimports += collect_submodules('psutil')
 
-# Native libraries for llama-cpp-python and onnxruntime
+# Native libraries for onnxruntime
 extra_binaries = []
-try:
-    extra_binaries += collect_dynamic_libs('llama_cpp')
-except Exception:
-    pass
 try:
     extra_binaries += collect_dynamic_libs('onnxruntime')
 except Exception:

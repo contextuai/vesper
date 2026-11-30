@@ -25,12 +25,10 @@ Text / FIM completions (inline autocomplete):
       -d '{"model":"qwen2.5-7b","prompt":"def fib(n):\\n    ","suffix":"\\n    return result","max_tokens":128}'
 """
 
-import asyncio
 import json
 import logging
 import time
 import uuid
-from functools import partial
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -41,11 +39,7 @@ from collections import deque
 from pathlib import Path
 
 from database import get_database
-from services.local_model_service import (
-    local_model_service,
-    LLAMA_CPP_AVAILABLE,
-    _LLAMA_EXECUTOR,
-)
+from services.local_model_service import local_model_service
 from services.model_catalog import LOCAL_MODEL_CATALOG
 from services.think_tag_parser import parse_think_tags, StreamingThinkParser
 
@@ -111,7 +105,7 @@ _KNOWN_PREFIXES = ("anthropic", "google", "openai_compat", "openai", "bedrock", 
 
 class ChatMessage(BaseModel):
     role: str
-    content: str
+    content: Any
 
 class ChatCompletionRequest(BaseModel):
     model_config = {"protected_namespaces": ()}
@@ -125,6 +119,10 @@ class ChatCompletionRequest(BaseModel):
     stop: Optional[Any] = None
     frequency_penalty: Optional[float] = 0.0
     presence_penalty: Optional[float] = 0.0
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+    grammar: Optional[str] = None
+    response_format: Optional[Dict[str, Any]] = None
 
 
 class CompletionRequest(BaseModel):
@@ -287,14 +285,11 @@ def _build_fim_prompt(prompt: str, suffix: str, model_family: str) -> str:
     return f"{prompt}"
 
 
-def _resolve_model_and_load(model_name: str):
-    """Resolve a model name to catalog/custom entry + loaded Llama instance.
+async def _resolve_model_and_load(model_name: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Resolve a model name to catalog/custom entry and ensure llama-server is loaded.
 
-    Returns (llm, catalog_entry) or raises HTTPException.
+    Returns ``(catalog_entry, model_config)`` or raises ``HTTPException``.
     """
-    if not LLAMA_CPP_AVAILABLE:
-        raise HTTPException(503, "llama-cpp-python is not installed")
-
     catalog_entry = _resolve_model(model_name)
     if not catalog_entry:
         raise HTTPException(404, f"Model '{model_name}' not found in catalog or installed models")
@@ -312,17 +307,18 @@ def _resolve_model_and_load(model_name: str):
             "Download it from the Model Hub first.",
         )
 
+    if not local_model_service.is_runtime_available():
+        raise HTTPException(503, "llama-server runtime is not installed")
+
     model_config = {
         "model_metadata": {
-            "runtime": "llama-cpp",
+            "runtime": "llama-server",
             "hf_filename": catalog_entry.get("hf_filename"),
             "gguf_path": gguf_path,
         }
     }
-    model_path = local_model_service._resolve_model_path(catalog_entry["id"], model_config)
-    llm = local_model_service._ensure_model(model_path)
-    local_model_service._loaded_model_id = catalog_entry["id"]
-    return llm, catalog_entry
+    await local_model_service.ensure_loaded(catalog_entry["id"], model_config=model_config)
+    return catalog_entry, model_config
 
 
 # ── GET /v1/models ───────────────────────────────────────────────────────────
@@ -496,17 +492,23 @@ async def chat_completions(
         else:
             return await _sync_cloud_chat(stream_iter, completion_id, request.model, created)
 
-    # ── Local llama-cpp path (unchanged) ────────────────────────────────────
-    llm, catalog_entry = _resolve_model_and_load(request.model)
+    # ── Local llama-server path ──────────────────────────────────────────────
+    catalog_entry, model_config = await _resolve_model_and_load(request.model)
 
     if request.stream:
         return StreamingResponse(
-            _stream_chat(llm, messages, request, completion_id, created, catalog_entry["id"], include_thinking),
+            _stream_chat(
+                messages, request, completion_id, created, catalog_entry["id"],
+                include_thinking, model_config,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
     else:
-        return await _sync_chat(llm, messages, request, completion_id, created, catalog_entry["id"], include_thinking)
+        return await _sync_chat(
+            messages, request, completion_id, created, catalog_entry["id"],
+            include_thinking, model_config,
+        )
 
 
 async def _cloud_stream_iter(
@@ -635,30 +637,32 @@ async def _sync_cloud_chat(
 
 
 async def _sync_chat(
-    llm,
     messages: List[Dict],
     req: ChatCompletionRequest,
     completion_id: str,
     created: int,
     model_id: str,
     include_thinking: bool = False,
+    model_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Non-streaming chat completion serialized via _inference_lock and _LLAMA_EXECUTOR."""
+    """Non-streaming chat completion via managed llama-server."""
     t0 = time.monotonic()
-    loop = asyncio.get_event_loop()
-    async with local_model_service._inference_lock:
-        response = await loop.run_in_executor(
-            _LLAMA_EXECUTOR,
-            partial(
-                llm.create_chat_completion,
-                messages=messages,
-                max_tokens=req.max_tokens,
-                temperature=req.temperature,
-                top_p=req.top_p,
-            ),
-        )
+    response = await local_model_service.chat_completion(
+        model_id=model_id,
+        messages=messages,
+        max_tokens=req.max_tokens or 2048,
+        temperature=req.temperature if req.temperature is not None else 0.7,
+        top_p=req.top_p if req.top_p is not None else 1.0,
+        stop=req.stop,
+        frequency_penalty=req.frequency_penalty or 0.0,
+        presence_penalty=req.presence_penalty or 0.0,
+        tools=req.tools,
+        tool_choice=req.tool_choice,
+        grammar=req.grammar,
+        response_format=req.response_format,
+        model_config=model_config,
+    )
 
-    # llama-cpp-python returns OpenAI-format already, just patch ids
     response["id"] = completion_id
     response["created"] = created
     response["model"] = model_id
@@ -673,6 +677,8 @@ async def _sync_chat(
             msg["content"] = parsed.content
             if include_thinking and parsed.reasoning:
                 msg["reasoning"] = parsed.reasoning
+        elif include_thinking and msg.get("reasoning_content") and not msg.get("reasoning"):
+            msg["reasoning"] = msg["reasoning_content"]
 
     usage = response.get("usage") or {}
     record_v1_request(
@@ -686,84 +692,89 @@ async def _sync_chat(
 
 
 async def _stream_chat(
-    llm,
     messages: List[Dict],
     req: ChatCompletionRequest,
     completion_id: str,
     created: int,
     model_id: str,
     include_thinking: bool = False,
+    model_config: Optional[Dict[str, Any]] = None,
 ):
-    """Streaming chat completion as SSE serialized via _inference_lock and _LLAMA_EXECUTOR."""
+    """Streaming chat completion as SSE via managed llama-server."""
     t0 = time.monotonic()
-    loop = asyncio.get_event_loop()
     out_tokens = 0
+    think_parser = StreamingThinkParser()
 
-    async with local_model_service._inference_lock:
-        stream_iter = await loop.run_in_executor(
-            _LLAMA_EXECUTOR,
-            partial(
-                llm.create_chat_completion,
-                messages=messages,
-                max_tokens=req.max_tokens,
-                temperature=req.temperature,
-                top_p=req.top_p,
-                stream=True,
-            ),
-        )
+    def _make_chunk(content: str = "", finish_reason=None, delta_extra: Optional[Dict[str, Any]] = None):
+        delta: Dict[str, Any] = {}
+        if content:
+            delta["content"] = content
+        if delta_extra:
+            delta.update(delta_extra)
+        return {
+            "id": completion_id,
+            "created": created,
+            "model": model_id,
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }],
+        }
 
-        think_parser = StreamingThinkParser()
+    emitted_finish = False
+    async for chunk in local_model_service.stream_chat_completion(
+        model_id=model_id,
+        messages=messages,
+        max_tokens=req.max_tokens or 2048,
+        temperature=req.temperature if req.temperature is not None else 0.7,
+        top_p=req.top_p if req.top_p is not None else 1.0,
+        stop=req.stop,
+        frequency_penalty=req.frequency_penalty or 0.0,
+        presence_penalty=req.presence_penalty or 0.0,
+        tools=req.tools,
+        tool_choice=req.tool_choice,
+        grammar=req.grammar,
+        response_format=req.response_format,
+        model_config=model_config,
+    ):
+        choice = (chunk.get("choices") or [{}])[0]
+        delta = choice.get("delta") or {}
+        text = delta.get("content") or ""
+        finish_reason = choice.get("finish_reason")
 
-        def _next(it):
-            try:
-                return next(it)
-            except StopIteration:
-                return None
+        if delta.get("tool_calls"):
+            yield f"data: {json.dumps(_make_chunk(delta_extra={'tool_calls': delta['tool_calls']}))}\n\n"
 
-        def _make_chunk(content: str = "", finish_reason=None):
-            return {
-                "id": completion_id,
-                "created": created,
-                "model": model_id,
-                "object": "chat.completion.chunk",
-                "choices": [{
-                    "index": 0,
-                    "delta": {"content": content} if content else {},
-                    "finish_reason": finish_reason,
-                }],
-            }
+        if include_thinking and delta.get("reasoning_content"):
+            out_tokens += 1
+            yield f"data: {json.dumps(_make_chunk(delta['reasoning_content']))}\n\n"
 
-        while True:
-            chunk = await loop.run_in_executor(_LLAMA_EXECUTOR, _next, stream_iter)
-            if chunk is None:
-                # Flush remaining buffer
-                for kind, seg in think_parser.finish():
-                    if kind == "content" and seg:
-                        yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
-                    elif kind == "thinking" and seg and include_thinking:
-                        yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
-                break
+        if text:
+            out_tokens += 1
+            for kind, seg in think_parser.feed(text):
+                if kind == "content" and seg:
+                    yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
+                elif kind == "thinking" and seg and include_thinking:
+                    yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
 
-            delta = chunk.get("choices", [{}])[0].get("delta", {})
-            text = delta.get("content") or ""
-            finish_reason = chunk.get("choices", [{}])[0].get("finish_reason")
+        if finish_reason:
+            for kind, seg in think_parser.finish():
+                if kind == "content" and seg:
+                    yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
+                elif kind == "thinking" and seg and include_thinking:
+                    yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
+            yield f"data: {json.dumps(_make_chunk(finish_reason=finish_reason))}\n\n"
+            emitted_finish = True
+            break
 
-            if text:
-                out_tokens += 1
-                for kind, seg in think_parser.feed(text):
-                    if kind == "content" and seg:
-                        yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
-                    elif kind == "thinking" and seg and include_thinking:
-                        yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
-
-            if finish_reason:
-                for kind, seg in think_parser.finish():
-                    if kind == "content" and seg:
-                        yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
-                    elif kind == "thinking" and seg and include_thinking:
-                        yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
-                yield f"data: {json.dumps(_make_chunk(finish_reason=finish_reason))}\n\n"
-                break
+    if not emitted_finish:
+        for kind, seg in think_parser.finish():
+            if kind == "content" and seg:
+                yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
+            elif kind == "thinking" and seg and include_thinking:
+                yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
 
     record_v1_request(
         endpoint="/v1/chat/completions",
@@ -796,7 +807,7 @@ async def completions(request: CompletionRequest):
             detail="Local OpenAI /v1 server is disabled in Settings -> Developer.",
         )
 
-    llm, catalog_entry = _resolve_model_and_load(request.model)
+    catalog_entry, model_config = await _resolve_model_and_load(request.model)
 
     # Build the effective prompt (FIM or plain)
     if request.suffix:
@@ -830,44 +841,39 @@ async def completions(request: CompletionRequest):
     if request.stream:
         return StreamingResponse(
             _stream_completion(
-                llm, effective_prompt, request, completion_id, created, model_id, stop
+                effective_prompt, request, completion_id, created, model_id, stop, model_config
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
     else:
         return await _sync_completion(
-            llm, effective_prompt, request, completion_id, created, model_id, stop
+            effective_prompt, request, completion_id, created, model_id, stop, model_config
         )
 
 
 async def _sync_completion(
-    llm,
     prompt: str,
     req: CompletionRequest,
     completion_id: str,
     created: int,
     model_id: str,
     stop: Optional[List[str]],
+    model_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Non-streaming text completion serialized via _inference_lock and _LLAMA_EXECUTOR."""
+    """Non-streaming text completion via managed llama-server."""
     t0 = time.monotonic()
-    loop = asyncio.get_event_loop()
-    async with local_model_service._inference_lock:
-        response = await loop.run_in_executor(
-            _LLAMA_EXECUTOR,
-            partial(
-                llm.create_completion,
-                prompt=prompt,
-                max_tokens=req.max_tokens,
-                temperature=req.temperature,
-                top_p=req.top_p,
-                stop=stop,
-                echo=req.echo,
-            ),
-        )
+    response = await local_model_service.text_completion(
+        model_id=model_id,
+        prompt=prompt,
+        max_tokens=req.max_tokens or 128,
+        temperature=req.temperature if req.temperature is not None else 0.2,
+        top_p=req.top_p if req.top_p is not None else 0.95,
+        stop=stop,
+        echo=bool(req.echo),
+        model_config=model_config,
+    )
 
-    # Normalize response to OpenAI format
     text = ""
     if "choices" in response and response["choices"]:
         text = response["choices"][0].get("text", "")
@@ -899,66 +905,51 @@ async def _sync_completion(
 
 
 async def _stream_completion(
-    llm,
     prompt: str,
     req: CompletionRequest,
     completion_id: str,
     created: int,
     model_id: str,
     stop: Optional[List[str]],
+    model_config: Optional[Dict[str, Any]] = None,
 ):
-    """Streaming text completion as SSE serialized via _inference_lock and _LLAMA_EXECUTOR."""
+    """Streaming text completion as SSE via managed llama-server."""
     t0 = time.monotonic()
-    loop = asyncio.get_event_loop()
     out_tokens = 0
 
-    async with local_model_service._inference_lock:
-        stream_iter = await loop.run_in_executor(
-            _LLAMA_EXECUTOR,
-            partial(
-                llm.create_completion,
-                prompt=prompt,
-                max_tokens=req.max_tokens,
-                temperature=req.temperature,
-                top_p=req.top_p,
-                stop=stop,
-                stream=True,
-            ),
-        )
+    async for chunk in local_model_service.stream_text_completion(
+        model_id=model_id,
+        prompt=prompt,
+        max_tokens=req.max_tokens or 128,
+        temperature=req.temperature if req.temperature is not None else 0.2,
+        top_p=req.top_p if req.top_p is not None else 0.95,
+        stop=stop,
+        echo=bool(req.echo),
+        model_config=model_config,
+    ):
+        choice = (chunk.get("choices") or [{}])[0]
+        text = choice.get("text", "")
+        finish_reason = choice.get("finish_reason")
+        if text:
+            out_tokens += 1
 
-        def _next(it):
-            try:
-                return next(it)
-            except StopIteration:
-                return None
+        data = {
+            "id": completion_id,
+            "object": "text_completion",
+            "created": created,
+            "model": model_id,
+            "choices": [
+                {
+                    "text": text,
+                    "index": 0,
+                    "finish_reason": finish_reason,
+                }
+            ],
+        }
+        yield f"data: {json.dumps(data)}\n\n"
 
-        while True:
-            chunk = await loop.run_in_executor(_LLAMA_EXECUTOR, _next, stream_iter)
-            if chunk is None:
-                break
-
-            text = chunk.get("choices", [{}])[0].get("text", "")
-            finish_reason = chunk.get("choices", [{}])[0].get("finish_reason")
-            if text:
-                out_tokens += 1
-
-            data = {
-                "id": completion_id,
-                "object": "text_completion",
-                "created": created,
-                "model": model_id,
-                "choices": [
-                    {
-                        "text": text,
-                        "index": 0,
-                        "finish_reason": finish_reason,
-                    }
-                ],
-            }
-            yield f"data: {json.dumps(data)}\n\n"
-
-            if finish_reason:
-                break
+        if finish_reason:
+            break
 
     record_v1_request(
         endpoint="/v1/completions",

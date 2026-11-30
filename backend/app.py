@@ -385,7 +385,30 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    """Gracefully release database and scheduler resources."""
+    """Gracefully release database, scheduler, background tasks, and llama-server resources."""
+    import asyncio as _asyncio
+    import inspect as _inspect
+
+    try:
+        ota_task = getattr(app.state, "ota_sync_task", None)
+        if ota_task and not ota_task.done():
+            ota_task.cancel()
+            try:
+                await ota_task
+            except _asyncio.CancelledError:
+                pass
+    except Exception:
+        logger.exception("Error cancelling ota_sync_task")
+
+    try:
+        from services.local_model_service import local_model_service
+
+        res = local_model_service.unload_model()
+        if _inspect.isawaitable(res):
+            await res
+    except Exception:
+        logger.exception("Error unloading local model / stopping llama-server")
+
     try:
         await close_database_adapter()
         logger.info("Database adapter closed")

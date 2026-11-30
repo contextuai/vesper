@@ -324,9 +324,10 @@ def test_missing_api_key_returns_401(test_app_with_cloud_key):
 # ---------------------------------------------------------------------------
 
 def test_bare_model_routes_local(test_app_with_cloud_key):
-    """A bare model name (no prefix) routes to the local llama-cpp path."""
-    fake_llm = MagicMock()
-    fake_llm.create_chat_completion.return_value = {
+    """A bare model name (no prefix) routes to the local llama-server path."""
+    from unittest.mock import AsyncMock
+
+    fake_response = {
         "id": "cmpl-x",
         "object": "chat.completion",
         "created": 0,
@@ -337,7 +338,13 @@ def test_bare_model_routes_local(test_app_with_cloud_key):
 
     with patch(
         "routers.openai_compat._resolve_model_and_load",
-        return_value=(fake_llm, {"id": "qwen2.5-coder-7b"}),
+        new=AsyncMock(return_value=(
+            {"id": "qwen2.5-coder-7b"},
+            {"model_metadata": {"runtime": "llama-server"}},
+        )),
+    ), patch(
+        "services.local_model_service.local_model_service.chat_completion",
+        new=AsyncMock(return_value=fake_response),
     ):
         resp = test_app_with_cloud_key.post(
             "/v1/chat/completions",
