@@ -17,6 +17,7 @@ import copy
 import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -292,16 +293,25 @@ async def list_hf_repo_gguf_files(
         for q_entry in quant_files:
             q_entry["mmproj_filename"] = preferred_mmproj
 
-    # Choose the recommended quant for this hardware
+    # Choose the recommended quant for this hardware (prefer unsharded or shard 1)
+    shard_re = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
     recommended_filename: Optional[str] = None
     fitting = [f for f in quant_files if f["fit"]["verdict"] != "wont_fit"]
-    if fitting:
+    primary_fitting = [
+        f
+        for f in fitting
+        if not (m := shard_re.search(f["filename"])) or int(m.group(1)) == 1
+    ]
+    candidates = primary_fitting or fitting
+    if candidates:
         def _quant_rank(f: Dict[str, Any]):
             verdict_score = 2 if f["fit"]["verdict"] == "fits_gpu" else 1
             q_pref = _QUANT_PREFERENCE.get(f["quantization"], 50)
-            return (verdict_score, q_pref, -f["size_gb"])
+            is_sharded = bool(shard_re.search(f["filename"]))
+            unsharded_bonus = 0 if is_sharded else 1
+            return (verdict_score, q_pref, unsharded_bonus, -f["size_gb"])
 
-        best = max(fitting, key=_quant_rank)
+        best = max(candidates, key=_quant_rank)
         best["is_recommended_quant"] = True
         recommended_filename = best["filename"]
 

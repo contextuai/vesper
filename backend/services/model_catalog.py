@@ -118,7 +118,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "quality_tier": "good",
         "speed_tier": "fast",
         "hf_repo": "Qwen/Qwen2.5-7B-Instruct-GGUF",
-        "hf_filename": "qwen2.5-7b-instruct-q4_k_m.gguf",
+        "hf_filename": "qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf",
         "chat_template": "chatml",
     },
     {
@@ -207,7 +207,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "quality_tier": "great",
         "speed_tier": "medium",
         "hf_repo": "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF",
-        "hf_filename": "qwen2.5-coder-14b-instruct-q4_k_m-00001-of-00003.gguf",
+        "hf_filename": "qwen2.5-coder-14b-instruct-q4_k_m.gguf",
         "chat_template": "chatml",
     },
     {
@@ -229,7 +229,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "quality_tier": "best",
         "speed_tier": "medium",
         "hf_repo": "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF",
-        "hf_filename": "qwen2.5-coder-32b-instruct-q4_k_m-00001-of-00004.gguf",
+        "hf_filename": "qwen2.5-coder-32b-instruct-q4_k_m-00001-of-00003.gguf",
         "chat_template": "chatml",
     },
     # ── Google Gemma (Gemma 3 + Gemma 4) ──────────────────────────────────────
@@ -433,8 +433,8 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "supports_tools": True,
         "quality_tier": "great",
         "speed_tier": "medium",
-        "hf_repo": "microsoft/phi-4-gguf",
-        "hf_filename": "phi-4-q4.gguf",
+        "hf_repo": "bartowski/phi-4-GGUF",
+        "hf_filename": "phi-4-Q4_K_M.gguf",
         "chat_template": "phi",
     },
     # ── Meta Llama 3.2 (Community GGUF — bartowski) ─────────────────────────
