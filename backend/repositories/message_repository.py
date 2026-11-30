@@ -7,7 +7,7 @@ Uses MongoDB as the backend storage with async operations.
 
 from typing import Optional, Dict, Any, List
 from datetime import datetime
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 
 from .base_repository import BaseRepository
 

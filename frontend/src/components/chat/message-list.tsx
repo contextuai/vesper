@@ -18,7 +18,6 @@ import {
   Server,
 } from "lucide-react";
 import type { ChatCitation, ChatMessage, DlpRedactionSummary } from "@/types/chat";
-import { useEdition } from "@/config/edition";
 import { CitationPanel } from "./citation-panel";
 import { DlpIndicator } from "./dlp-indicator";
 import vesperLogoImg from "@/assets/vesper-logo.png";
@@ -391,7 +390,6 @@ function EmptyState({
   onSelectStarterPrompt?: (prompt: string) => void;
 }) {
   const navigate = useNavigate();
-  const { isLite } = useEdition();
 
   return (
     <div className="flex flex-col items-center justify-center h-full text-center px-6 py-8 overflow-y-auto">
@@ -403,12 +401,10 @@ function EmptyState({
         />
       </div>
       <h2 className="text-xl font-bold text-neutral-900 dark:text-white mb-1.5">
-        {isLite ? "Vesper Sovereign AI Workstation" : "Start a conversation"}
+        Vesper Sovereign AI Workstation
       </h2>
       <p className="text-xs sm:text-sm text-neutral-500 dark:text-neutral-400 max-w-md leading-relaxed mb-6">
-        {isLite
-          ? "Zero-telemetry local GGUF inference, private Folder RAG, and grammar-locked MCP tool execution on your metal."
-          : "Ask anything — coding, private document analysis, MCP tool calls, or strategic planning."}
+        Zero-telemetry local GGUF inference, private Folder RAG, and grammar-locked MCP tool execution on your metal.
       </p>
 
       {/* Starter Prompt Cards */}

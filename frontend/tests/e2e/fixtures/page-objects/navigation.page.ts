@@ -3,14 +3,15 @@ import { type Page, type Locator, expect } from "@playwright/test";
 /**
  * Page object for testing desktop sidebar navigation.
  *
- * Vesper v1.2.0: 5 core sidebar tabs (Chat, Local Docs, Models, Tools & MCP,
- * Settings), with Advanced Mode gating optional workforce tabs.
+ * Vesper v1.3.0: Core sidebar navigation (Chat, Local Docs, Models, Tools & MCP,
+ * Memory, Settings).
  */
 export const EXPECTED_NAV_LABELS = [
   "Chat",
   "Local Docs",
   "Models",
   "Tools & MCP",
+  "Memory",
   "Settings",
 ] as const;
 

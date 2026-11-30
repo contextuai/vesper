@@ -6,7 +6,7 @@ Provides methods for CRUD operations with filtering by enabled status.
 """
 
 from typing import List, Optional, Dict, Any
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 
 from .base_repository import BaseRepository
 

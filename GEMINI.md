@@ -3,8 +3,7 @@
 Project rules for **Vesper** (`https://github.com/contextuai/vesper`). Read `CLAUDE.md` in this repository for full architecture, commands, and subsystem details.
 
 ## Project Identity & Runtime Defaults
-- **Product**: **Vesper** (`contextuai/vesper`), a local-first AI desktop app (Tauri v2 + React 19 + FastAPI sidecar).
-- **Default edition**: `lite` (`CONTEXTUAI_EDITION="lite"`, `VITE_APP_EDITION="lite"`).
+- **Product**: **Vesper** (`contextuai/vesper`), an Apache-2.0 local-first AI desktop app (Tauri v2 + React 19 + FastAPI sidecar).
 - **Fixed ports**: Vite frontend dev server on `1420`, FastAPI backend sidecar on `18741`.
 
 ## Git & Branch Protection Rules

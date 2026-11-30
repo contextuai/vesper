@@ -16,10 +16,8 @@ import {
   Download,
   ExternalLink,
 } from "lucide-react";
-import logoImg from "@/assets/logo.png";
 import vesperLogoImg from "@/assets/vesper-logo.png";
 import { useAiMode } from "@/contexts/ai-mode-context";
-import { useEdition } from "@/config/edition";
 import {
   downloadModel,
   syncLocalModels,
@@ -278,7 +276,6 @@ function TagInput({
 export default function WizardPage() {
   const navigate = useNavigate();
   const { setAiMode } = useAiMode();
-  const { isLite, brand } = useEdition();
   const [step, setStep] = useState<WizardStep>(1);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<"success" | "error" | null>(null);
@@ -363,27 +360,17 @@ export default function WizardPage() {
           {/* Logo */}
           <div className="flex items-center justify-center gap-3 mb-8">
             <img
-              src={isLite ? vesperLogoImg : logoImg}
-              alt={brand.fullTitle}
+              src={vesperLogoImg}
+              alt="Vesper by ContextuAI"
               className="w-12 h-12 rounded-2xl shadow-lg shadow-primary-500/25 object-cover"
             />
             <span className="text-2xl font-bold text-neutral-900 dark:text-white">
-              {isLite ? (
-                <>
-                  Vesper <span className="text-primary-500">Lite</span>
-                </>
-              ) : (
-                <>
-                  ContextuAI <span className="text-primary-500">Solo</span>
-                </>
-              )}
+              Vesper <span className="text-primary-500">by ContextuAI</span>
             </span>
           </div>
 
           <p className="text-neutral-500 dark:text-neutral-400 mb-8">
-            {isLite
-              ? "Quiet, sovereign intelligence on your metal."
-              : "Your AI business assistant. Runs locally."}
+            Quiet, sovereign intelligence on your metal.
           </p>
 
           {/* Illustration area */}
@@ -502,7 +489,7 @@ export default function WizardPage() {
       <div className="min-h-screen bg-neutral-50 dark:bg-neutral-950 flex flex-col">
         {/* Title bar */}
         <div className="text-center text-xs text-neutral-400 py-3 border-b border-neutral-200 dark:border-neutral-800">
-          {brand.fullTitle}
+          Vesper by ContextuAI
         </div>
 
         <div className="flex-1 overflow-y-auto px-6 py-8">
@@ -975,7 +962,7 @@ export default function WizardPage() {
     <div className="min-h-screen bg-neutral-50 dark:bg-neutral-950 flex flex-col">
       {/* Title bar */}
       <div className="text-center text-xs text-neutral-400 py-3 border-b border-neutral-200 dark:border-neutral-800">
-        {data.name ? `${data.name}` : brand.fullTitle} — Setup Wizard
+        {data.name ? `${data.name}` : "Vesper by ContextuAI"} — Setup Wizard
       </div>
 
       <div className="flex-1 overflow-y-auto px-6 py-8">

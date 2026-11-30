@@ -1,14 +1,13 @@
 """
-Base Repository for MongoDB Operations
+Base Repository for Document Storage Operations
 
 Abstract base class providing common CRUD operations for all repositories.
-Uses motor for async MongoDB operations.
+Backed by SQLite via the motor_compat DatabaseProxy layer.
 """
 
 from typing import TypeVar, Generic, List, Optional, Dict, Any, Type
-from motor.motor_asyncio import AsyncIOMotorDatabase, AsyncIOMotorCollection
-from bson import ObjectId
-from bson.errors import InvalidId
+from typing import Any as AsyncIOMotorDatabase, Any as AsyncIOMotorCollection
+from adapters.motor_compat import ObjectId, InvalidId
 from datetime import datetime
 from abc import ABC, abstractmethod
 from pydantic import BaseModel

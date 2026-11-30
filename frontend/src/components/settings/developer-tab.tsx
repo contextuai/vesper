@@ -1,8 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
-import { Server, Copy, Check, ExternalLink, Sliders, Loader2 } from "lucide-react";
+import { Server, Copy, Check, ExternalLink, Loader2 } from "lucide-react";
 import { api } from "@/lib/transport";
-import { useAdvancedMode } from "@/hooks/use-advanced-mode";
 import { Button, Badge } from "@/components/ui";
 import { Switch } from "@/components/ui/switch";
 
@@ -16,7 +15,6 @@ interface ServerConfigResponse {
 
 export function DeveloperTab() {
   const navigate = useNavigate();
-  const { advancedMode, setAdvancedMode } = useAdvancedMode();
 
   const [serverEnabled, setServerEnabled] = useState<boolean>(true);
   const [endpointBase, setEndpointBase] = useState<string>(DEFAULT_ENDPOINT_BASE);
@@ -150,31 +148,6 @@ export function DeveloperTab() {
               Open Full Server Inspector
             </Button>
           </div>
-        </div>
-      </div>
-
-      {/* Advanced Mode Card */}
-      <div className="p-5 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900">
-        <div className="flex items-start justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 shrink-0">
-              <Sliders className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="text-sm font-semibold text-neutral-900 dark:text-white">
-                Advanced Mode
-              </h3>
-              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1">
-                Show Agents, Crews &amp; Automations in the sidebar — off by default for a clean Vesper experience
-              </p>
-            </div>
-          </div>
-
-          <Switch
-            checked={advancedMode}
-            onChange={setAdvancedMode}
-            label="Toggle Advanced Mode"
-          />
         </div>
       </div>
     </div>

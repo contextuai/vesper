@@ -6,7 +6,7 @@ import time
 import logging
 import httpx
 from datetime import datetime
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 
 # Import database and repositories
 from database import get_database
@@ -326,25 +326,6 @@ async def test_connection(request: TestConnectionRequest):
             else:
                 return {"success": False, "error": result.get("error", "MCP connection failed")}
 
-        # --- Slack persona type ---
-        if "slack" in persona_type_lower:
-            bot_token = request.credentials.get("botToken", "")
-            if not bot_token:
-                return {"success": False, "error": "Slack bot token is required"}
-
-            from services.tools.slack_tools import SlackTools
-            slack = SlackTools(persona_id=f"test-{uuid.uuid4()}", credentials=request.credentials)
-            result = await slack.test_connection()
-            if result.get("success"):
-                return {
-                    "success": True,
-                    "message": f"Connected to Slack as @{result.get('bot_name', '')} in {result.get('team', '')}",
-                    "response_time_ms": result.get("response_time_ms", 0),
-                    "details": {"bot_name": result.get("bot_name"), "team": result.get("team")},
-                }
-            else:
-                return {"success": False, "error": result.get("error", "Slack connection failed")}
-
         # --- Email persona type ---
         if "email" in persona_type_lower:
             imap_host = request.credentials.get("imap_host", "")
@@ -397,8 +378,6 @@ async def test_connection(request: TestConnectionRequest):
             "mssql": "mssql",
             "sqlserver": "mssql",
             "snowflake": "snowflake",
-            "mongodb": "mongodb",
-            "mongo": "mongodb",
         }
 
         # Find matching database type
@@ -411,34 +390,14 @@ async def test_connection(request: TestConnectionRequest):
         if not db_type:
             return {
                 "success": False,
-                "error": f"Unsupported persona type '{request.persona_type_id}'. Supported: postgresql, mysql, mssql, snowflake, mongodb, github, gitlab, mcp_server, slack, email, aws_services"
+                "error": f"Unsupported persona type '{request.persona_type_id}'. Supported: postgresql, mysql, mssql, snowflake, github, gitlab, mcp_server, email, aws_services"
             }
-
-        # Generate temporary persona_id for connection testing
-        temp_persona_id = f"test-{uuid.uuid4()}"
 
         if db_type in ("postgresql", "mysql", "mssql", "snowflake"):
             return {
                 "success": False,
                 "error": f"Legacy warehouse connector '{db_type}' has been retired in Vesper. Use an MCP server connector instead.",
             }
-
-        elif db_type == "mongodb":
-            from services.tools.mongodb_tools import MongoDBTools
-            mongo = MongoDBTools(persona_id=temp_persona_id, credentials=request.credentials)
-            result = await mongo.test_connection()
-            if result.get("success"):
-                return {
-                    "success": True,
-                    "message": f"Connected to MongoDB {result.get('server_version', '')} — database: {result.get('database', '')}",
-                    "response_time_ms": result.get("response_time_ms", 0),
-                    "details": {
-                        "server_version": result.get("server_version"),
-                        "database": result.get("database"),
-                    },
-                }
-            else:
-                return {"success": False, "error": result.get("error", "MongoDB connection failed")}
 
         else:
             return {

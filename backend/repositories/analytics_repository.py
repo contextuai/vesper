@@ -6,7 +6,7 @@ Provides methods for creating events and querying aggregated data.
 """
 
 from typing import List, Optional, Dict, Any
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 from datetime import datetime, timedelta
 import uuid
 

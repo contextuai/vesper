@@ -5,8 +5,8 @@
 [![Website](https://img.shields.io/badge/Website-contextuai.com%2Fvesper-1D5C43.svg)](https://contextuai.com/vesper)
 [![Docs](https://img.shields.io/badge/Docs-contextuai.com%2Fdocs-10B981.svg)](https://contextuai.com/docs)
 [![GitHub](https://img.shields.io/badge/GitHub-contextuai%2Fvesper-181717.svg)](https://github.com/contextuai/vesper)
-[![License](https://img.shields.io/badge/License-Apache%202.0%20with%20Commons%20Clause-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.2.0-brightgreen.svg)]()
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/version-1.3.0-brightgreen.svg)]()
 [![Tauri](https://img.shields.io/badge/Built%20with-Tauri%20v2-FFC131.svg)](https://tauri.app/)
 [![React](https://img.shields.io/badge/React-19-61DAFB.svg)](https://react.dev/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-Python%203.11+-009688.svg)](https://fastapi.tiangolo.com/)
@@ -33,23 +33,24 @@ Everything runs locally on your machine. No accounts. No cloud sync. No telemetr
 
 | | |
 |:---:|:---:|
-| ![Chat](docs/screenshots/001-dashboard-chat.png) **Chat & Workspace** | ![Model Hub](docs/screenshots/002-ModelHub-Selection.png) **Model Hub** |
+| ![Chat](docs/screenshots/001-dashboard-chat.png) **Chat** | ![Model Hub](docs/screenshots/002-ModelHub-Selection.png) **Model Hub** |
 | ![Models Installed](docs/screenshots/003-ModelsInstalled.png) **Installed Models** | ![Tools & MCP](docs/screenshots/004-Personas.png) **Tools & MCP** |
-| ![Settings](docs/screenshots/014-Settings.png) **Settings** | ![Knowledge & Agents](docs/screenshots/006-AgentLibrary.png) **Agents (Advanced Mode)** |
+| ![Settings](docs/screenshots/014-Settings.png) **Settings** | |
 
 </details>
 
 ---
 
-## Core Vesper Features (`v1.2.0`)
+## Core Vesper Features (`v1.3.0`)
 
-### Focused 5-Tab Navigation
-Vesper defaults to a clean, zero-bloat workspace:
-- **Chat** — Streaming chat with file attachments, collapsible reasoning blocks, clickable RAG citations, inline tool-approval prompts, and a built-in **Memory & Recall** drawer.
+### Focused Vesper Core Navigation
+Vesper provides a clean, zero-bloat local AI workstation:
+- **Chat** — Streaming chat with file attachments, collapsible reasoning blocks, clickable RAG citations, and a built-in **Memory & Recall** drawer.
 - **Local Docs** — Private local knowledge bases for uploaded files and auto-synced folders on disk.
 - **Models** — Hardware-aware GGUF discovery, download, SHA-256 verification, and runtime controls.
 - **Tools & MCP** — Connect Model Context Protocol (MCP) servers, REST APIs, web search, and local file/document tools.
-- **Settings** — AI providers (BYOK), Brand Voice, Appearance, Data & Export, Security & Audit, Developer (`/v1` server & Advanced Mode), and About.
+- **Memory** — Inspect, search, pin, and manage auto-recalled durable facts stored locally in SQLite.
+- **Settings** — AI providers (BYOK), Brand Voice, Appearance, Data & Export, Security & Audit, Developer (Local `/v1` server), and About.
 
 ### Smart Context Bypass & Hybrid RAG (`Local Docs`)
 - **Upload or map whole folders** (PDF, DOCX, TXT, Markdown, HTML, RTF, CSV, JSON) with scheduled auto-sync (`manual` / `1h` / `6h` / `24h`) and large-folder guardrails.
@@ -64,11 +65,6 @@ Vesper defaults to a clean, zero-bloat workspace:
 
 ### Local OpenAI-Compatible `/v1` Server
 Point **Cursor**, **Continue.dev**, **Cline**, **Aider**, **Zed**, or any OpenAI SDK client at `http://localhost:18741/v1` to power local coding and IDE autocomplete with your downloaded GGUF models or saved provider keys. Manage the server toggle in **Settings → Developer**.
-
-### Opt-In Advanced Mode & Full Solo Unlock
-Need multi-agent orchestration?
-- Enable **Advanced Mode** in **Settings → Developer** to reveal **Agents**, **Workspace (Crews)**, **Automations**, **Memory**, and **Approvals** in the sidebar.
-- Use **Unlock Full ContextuAI Solo** in **Settings → About** whenever you want the 96-agent business library, 10 workflow blueprints, and the **Coder** project mode (`Cmd/Ctrl+Shift+M`) enabled in-place with zero reinstallation.
 
 ---
 
@@ -166,13 +162,10 @@ vesper/
 │   ├── routers/        # API route handlers (chat, rag, dlp, audit, enterprise, v1)
 │   ├── services/       # Business logic, inference, RAG, DLP, audit & policy
 │   └── tests/          # Pytest unit and integration test suite
-├── agent-library/      # Built-in agent templates (unlocked in Full Solo / Advanced Mode)
-├── blueprints/         # 10 pre-built workflow templates
-├── coder-templates/    # Starter projects for Coder mode
 ├── docs/user-guide/    # Per-module user guides
 ├── run.sh              # Convenience backend launcher (Linux/macOS)
 ├── run-tests.ps1       # Test runner (backend + frontend)
-└── LICENSE             # Apache 2.0 with Commons Clause
+└── LICENSE             # Apache License 2.0
 ```
 
 </details>
@@ -250,9 +243,9 @@ Please read our [Contributing Guide](CONTRIBUTING.md) before opening a pull requ
 
 ## License
 
-Vesper is released under the [Apache License 2.0 with Commons Clause](LICENSE).
+Vesper is open-source software released under the [Apache License, Version 2.0](LICENSE).
 
-See the [LICENSE](LICENSE) file for full details.
+See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full details.
 
 ---
 

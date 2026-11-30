@@ -4,7 +4,6 @@ import { cn } from "@/lib/utils";
 import { useTheme, M3_COLOR_THEMES } from "@/components/providers/theme-provider";
 import { useSettings } from "@/hooks/use-settings";
 import { useAiMode } from "@/contexts/ai-mode-context";
-import { useEdition } from "@/config/edition";
 import { Tabs, Button, Input, Textarea, Select, Badge, Dialog, TagInput } from "@/components/ui";
 import { PROVIDER_GUIDES } from "@/data/provider-guides";
 import { ProviderCard } from "@/components/settings/provider-card";
@@ -927,7 +926,6 @@ function DataExportTab() {
 // ─── About Tab ──────────────────────────────────────────────────────────────
 
 function AboutTab() {
-  const { isLite, unlockSolo, switchToLite, switching } = useEdition();
   const [checking, setChecking] = useState(false);
   const [upToDate, setUpToDate] = useState(false);
 
@@ -944,7 +942,7 @@ function AboutTab() {
       <div className="mb-6">
         <h3 className="text-lg font-semibold text-neutral-900 dark:text-white">About</h3>
         <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1">
-          Application information, edition controls, and resources.
+          Application information and resources.
         </p>
       </div>
 
@@ -955,51 +953,15 @@ function AboutTab() {
           alt="Vesper"
           className="w-14 h-14 rounded-2xl object-cover mx-auto mb-4 shadow-md ring-1 ring-primary-500/25"
         />
-        {isLite ? (
-          <>
-            <h4 className="text-xl font-bold text-neutral-900 dark:text-white">
-              Vesper <span className="text-primary-500">by ContextuAI</span>
-            </h4>
-            <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1">
-              Lite Edition &middot; Version 1.2.0 (MIT Open-Source)
-            </p>
-            <p className="text-xs text-neutral-400 dark:text-neutral-500 mt-0.5">
-              Zero-Config Private Local AI Workstation &middot; Shared <code className="font-mono">~/.contextuai-solo/</code> storage
-            </p>
-            <div className="mt-4">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => void unlockSolo()}
-                disabled={switching}
-              >
-                {switching ? "Switching..." : "Unlock Full ContextuAI Solo"}
-              </Button>
-            </div>
-          </>
-        ) : (
-          <>
-            <h4 className="text-xl font-bold text-neutral-900 dark:text-white">
-              Vesper <span className="text-primary-500">Solo</span>
-            </h4>
-            <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1">
-              Full Solo Workstation &middot; Version 1.2.0
-            </p>
-            <p className="text-xs text-neutral-400 dark:text-neutral-500 mt-0.5">
-              Your personal AI workstation with multi-agent crews, persistent memory, and local GGUF engine
-            </p>
-            <div className="mt-4">
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => void switchToLite()}
-                disabled={switching}
-              >
-                {switching ? "Switching..." : "Switch to Vesper Lite View"}
-              </Button>
-            </div>
-          </>
-        )}
+        <h4 className="text-xl font-bold text-neutral-900 dark:text-white">
+          Vesper <span className="text-primary-500">by ContextuAI</span>
+        </h4>
+        <p className="text-sm text-neutral-500 dark:text-neutral-400 mt-1">
+          Version 1.3.0 (Apache-2.0 Open-Source)
+        </p>
+        <p className="text-xs text-neutral-400 dark:text-neutral-500 mt-0.5">
+          Zero-Config Private Local AI Workstation &middot; Shared <code className="font-mono">~/.contextuai-solo/</code> storage
+        </p>
       </div>
 
       {/* Check for Updates */}
@@ -1057,9 +1019,7 @@ function AboutTab() {
 
       {/* License */}
       <p className="text-xs text-neutral-400 dark:text-neutral-500 text-center">
-        {isLite
-          ? "Vesper by ContextuAI (Lite Edition) is open-source software released under the MIT License."
-          : "ContextuAI Solo is proprietary software. Vesper Lite core is MIT licensed."}
+        Vesper is open-source software released under the Apache License 2.0.
       </p>
     </div>
   );

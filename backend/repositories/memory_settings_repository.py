@@ -8,7 +8,7 @@ want full control over the fixed id and a merge-with-defaults read path.
 from datetime import datetime
 from typing import Any, Dict
 
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 
 from repositories.base_repository import BaseRepository
 

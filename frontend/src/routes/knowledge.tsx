@@ -17,7 +17,6 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { FoldersTab } from "@/components/knowledge/folders-tab";
-import { useEdition } from "@/config/edition";
 import { cn } from "@/lib/utils";
 import {
   createKnowledgeBase,
@@ -71,7 +70,6 @@ function StatusPill({ status }: { status: KbDocument["status"] }) {
 }
 
 export default function KnowledgePage() {
-  const { isLite } = useEdition();
   const [kbs, setKbs] = useState<KnowledgeBase[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState(true);
@@ -152,7 +150,7 @@ export default function KnowledgePage() {
               <BookOpen className="w-4 h-4" />
             </div>
             <h2 className="text-sm font-bold tracking-tight text-neutral-900 dark:text-white">
-              {isLite ? "Local Docs & RAG" : "Knowledge Bases"}
+              Local Docs &amp; RAG
             </h2>
           </div>
           <Button

@@ -16,11 +16,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from adapters.sqlite_adapter import SQLiteAdapter
 from adapters.motor_compat import (
+    ObjectId,
     _normalize_filter,
     _deep_convert,
     _apply_projection as mc_apply_projection,
 )
-from bson import ObjectId
 
 
 # =====================================================================

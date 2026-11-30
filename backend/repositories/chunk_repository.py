@@ -1,7 +1,7 @@
 """Chunk persistence — text + 384-dim embedding vector stored as JSON array."""
 from typing import Any, Dict, List
 
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 
 from repositories.base_repository import BaseRepository
 

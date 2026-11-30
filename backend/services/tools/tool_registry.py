@@ -40,8 +40,6 @@ class ToolRegistry:
         from .image_tools import ImageTools
         from .scm_tools import SCMTools
         from .mcp_tools import MCPTools
-        from .mongodb_tools import MongoDBTools
-        from .slack_tools import SlackTools
         from .email_tools import EmailTools
         from .aws_tools import AWSTools
 
@@ -83,14 +81,6 @@ class ToolRegistry:
             "scm_issues": [SCMTools],
             "scm_pull_requests": [SCMTools],
 
-            # MongoDB operations
-            "mongodb_query": [MongoDBTools],
-            "document_database": [MongoDBTools],
-
-            # Slack operations
-            "slack_messaging": [SlackTools],
-            "slack_search": [SlackTools],
-
             # Email operations
             "email_send": [EmailTools],
             "email_read": [EmailTools],
@@ -99,10 +89,6 @@ class ToolRegistry:
             "aws_s3": [AWSTools],
             "aws_lambda": [AWSTools],
             "aws_ec2": [AWSTools],
-
-            # Agent orchestration (autonomous crews)
-            "agent_discovery": [self._get_agent_tools_class()],
-            "agent_invocation": [self._get_agent_tools_class()],
         }
 
         # Map persona_type_id to tool classes (for Phase 1 Strands Tools integration)
@@ -137,10 +123,6 @@ class ToolRegistry:
             "snowflake": DatabaseTools,
             "snowflake_database": DatabaseTools,
 
-            # Database operations - MongoDB
-            "mongodb": MongoDBTools,
-            "mongodb_database": MongoDBTools,
-
             # Domain-specific database personas
             "property_management_db": DatabaseTools,
             "sales_database": DatabaseTools,
@@ -157,10 +139,6 @@ class ToolRegistry:
 
             # MCP Server
             "mcp_server": MCPTools,
-
-            # Communication - Slack
-            "slack": SlackTools,
-            "slack_integration": SlackTools,
 
             # Communication - Email
             "email_integration": EmailTools,
@@ -183,14 +161,8 @@ class ToolRegistry:
             "vision": ImageTools,
         }
 
-        logger.info(f"Initialized {len(self._capability_tool_map)} capability mappings (incl. agent orchestration)")
+        logger.info(f"Initialized {len(self._capability_tool_map)} capability mappings")
         logger.info(f"Initialized {len(self._persona_type_tool_map)} persona type mappings")
-
-    @staticmethod
-    def _get_agent_tools_class():
-        """Lazy import AgentTools to avoid circular imports."""
-        from .agent_tools import AgentTools
-        return AgentTools
 
     def get_tools_for_persona_type(
         self,
@@ -218,8 +190,8 @@ class ToolRegistry:
 
         # Tool classes that require persona-specific credentials
         _credential_tool_classes = {
-            "DatabaseTools", "SCMTools", "MCPTools", "MongoDBTools",
-            "SlackTools", "EmailTools", "AWSTools",
+            "DatabaseTools", "SCMTools", "MCPTools",
+            "EmailTools", "AWSTools",
         }
 
         # Look up tools by persona_type_id

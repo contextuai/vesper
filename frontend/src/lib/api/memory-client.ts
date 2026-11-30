@@ -24,8 +24,8 @@ export interface MemoryFact {
 export interface MemorySettings {
   enabled: boolean;
   chat_enabled: boolean;
-  crews_enabled: boolean;
-  channels_enabled: boolean;
+  crews_enabled?: boolean;
+  channels_enabled?: boolean;
   confidence_threshold: number;
 }
 

@@ -1,6 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
 import { cn } from "@/lib/utils";
-import { useEdition } from "@/config/edition";
 import {
   Sparkles,
   Plus,
@@ -186,7 +185,6 @@ const QUICK_START_PRESETS: Array<{
 ];
 
 export default function PersonasPage() {
-  const { isLite } = useEdition();
   const [personas, setPersonas] = useState<Persona[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
@@ -315,7 +313,7 @@ export default function PersonasPage() {
           </div>
           <div>
             <h1 className="text-xl font-bold tracking-tight text-neutral-900 dark:text-neutral-100">
-              {isLite ? "Connectors & MCP" : "Connectors"}
+              Connectors &amp; MCP
             </h1>
             <p className="text-xs sm:text-sm text-neutral-500 dark:text-neutral-400">
               {personas.length} connector{personas.length !== 1 ? "s" : ""} &middot; Plug in Model Context Protocol (MCP) servers, databases, and custom AI behaviors
@@ -336,7 +334,7 @@ export default function PersonasPage() {
             className="flex items-center gap-2 px-4 py-2.5 bg-primary-500 hover:bg-primary-600 text-white rounded-full text-sm font-medium shadow-sm shadow-primary-500/25 transition-all active:scale-[0.98]"
           >
             <Plus className="w-4 h-4" />
-            {isLite ? "Add MCP / Connector" : "Create Connector"}
+            Add MCP / Connector
           </button>
         </div>
       </div>

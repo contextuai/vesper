@@ -70,20 +70,6 @@ export function MemorySettingsCard({
           onChange={(v) => onUpdate({ chat_enabled: v })}
           disabled={!settings.enabled}
         />
-        <SettingRow
-          label="Crews"
-          description="Share memory with multi-agent crew runs."
-          checked={settings.crews_enabled}
-          onChange={(v) => onUpdate({ crews_enabled: v })}
-          disabled={!settings.enabled}
-        />
-        <SettingRow
-          label="Channels"
-          description="Off by default — records facts from third-party messages (Telegram, Discord, Reddit, etc.)."
-          checked={settings.channels_enabled}
-          onChange={(v) => onUpdate({ channels_enabled: v })}
-          disabled={!settings.enabled}
-        />
       </div>
     </div>
   );

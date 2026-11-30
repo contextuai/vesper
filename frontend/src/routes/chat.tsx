@@ -23,7 +23,6 @@ import ChatHeader from "@/components/chat/chat-header";
 import ChatInput, { type AttachedChatFile } from "@/components/chat/chat-input";
 import MessageList from "@/components/chat/message-list";
 import { MemoryDrawer } from "@/components/chat/memory-drawer";
-import { ToolApprovalModal } from "@/components/chat/tool-approval-modal";
 import { Dialog } from "@/components/ui/dialog";
 import { AlertTriangle } from "lucide-react";
 
@@ -523,8 +522,6 @@ export default function ChatPage() {
           noModel={modelsLoaded && !models.some((m) => m.enabled)}
           onSelectStarterPrompt={(prompt) => setInput(prompt)}
         />
-
-        <ToolApprovalModal className="mx-4 sm:mx-auto sm:w-full max-w-3xl mb-2" />
 
         <ChatInput
           value={input}

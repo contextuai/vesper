@@ -23,13 +23,68 @@ CursorProxy
 
 from __future__ import annotations
 
+import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from bson import ObjectId
-from bson.errors import InvalidId
-
 from adapters.database_adapter import DatabaseAdapter
+
+
+# ---------------------------------------------------------------------------
+# Lightweight stdlib-only ObjectId / InvalidId compatibility helpers
+# ---------------------------------------------------------------------------
+
+_HEX_24_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+
+
+class InvalidId(ValueError):
+    """Raised when an invalid 24-character hex ObjectId string is provided."""
+
+
+class ObjectId:
+    """Lightweight stdlib-only replacement for ``bson.ObjectId``."""
+
+    def __init__(self, oid: Optional[Union[str, bytes, "ObjectId"]] = None) -> None:
+        if oid is None:
+            self._id = os.urandom(12).hex()
+        elif isinstance(oid, ObjectId):
+            self._id = oid._id
+        elif isinstance(oid, bytes):
+            if len(oid) != 12:
+                raise InvalidId(f"ObjectId bytes must be 12 bytes long, got {len(oid)}")
+            self._id = oid.hex()
+        elif isinstance(oid, str):
+            if not _HEX_24_RE.match(oid):
+                raise InvalidId(f"'{oid}' is not a valid ObjectId, it must be a 24-character hex string")
+            self._id = oid.lower()
+        else:
+            raise TypeError(f"id must be an instance of (bytes, str, ObjectId), not {type(oid)}")
+
+    @classmethod
+    def is_valid(cls, oid: Any) -> bool:
+        """Return True if *oid* can be converted to an ObjectId."""
+        if isinstance(oid, ObjectId):
+            return True
+        if isinstance(oid, bytes):
+            return len(oid) == 12
+        if isinstance(oid, str):
+            return bool(_HEX_24_RE.match(oid))
+        return False
+
+    def __str__(self) -> str:
+        return self._id
+
+    def __repr__(self) -> str:
+        return f"ObjectId('{self._id}')"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, ObjectId):
+            return self._id == other._id
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._id)
 
 
 # ---------------------------------------------------------------------------

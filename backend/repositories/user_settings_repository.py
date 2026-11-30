@@ -6,7 +6,7 @@ Handles theme, notifications, privacy, chat, and language settings.
 """
 
 from typing import List, Optional, Dict, Any
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 from datetime import datetime
 
 from .base_repository import BaseRepository

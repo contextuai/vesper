@@ -3,8 +3,6 @@
 Covers:
 - ``CloudProviderService.get_credentials`` returns the unmasked config or None.
 - The credentials cache is invalidated on save.
-- ``automation_executor._call_model`` raises a clear error when no key is
-  saved, and dispatches to ``AnthropicDirectService`` (mocked) when one is.
 - ``cloud_model_seeder.sync_cloud_models_to_db`` seeds rows for a connected
   Anthropic provider and skips when none exists.
 - ``UniversalModelAdapter.from_saved_credentials`` constructs with explicit
@@ -109,83 +107,6 @@ async def test_cache_invalidated_on_create_or_update(db_proxy):
     )
     creds2 = await svc.get_credentials("openai")
     assert creds2 == {"api_key": "key-v2"}
-
-
-# ---------------------------------------------------------------------------
-# automation_executor._call_model — Anthropic dispatch
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_call_model_anthropic_without_key_raises(patched_db):
-    from services.automation_executor import AutomationExecutor
-
-    exec_ = AutomationExecutor()
-    with pytest.raises(RuntimeError) as excinfo:
-        await exec_._call_model(
-            "anthropic:claude-sonnet-4-6",
-            "test prompt",
-            system_prompt="",
-        )
-    assert "Anthropic API key not configured" in str(excinfo.value)
-
-
-@pytest.mark.asyncio
-async def test_call_model_anthropic_with_key_dispatches(patched_db):
-    db_proxy = patched_db
-    """With a saved key, _call_model invokes AnthropicDirectService.
-
-    We mock httpx.AsyncClient.post inline and assert the URL + headers + body.
-    """
-    # Save a key
-    svc = CloudProviderService(db_proxy)
-    from models.cloud_provider_models import CloudProviderCreate, CloudProviderType
-
-    await svc.create_or_update(
-        CloudProviderCreate(
-            provider_type=CloudProviderType.ANTHROPIC,
-            config={"api_key": "sk-ant-test-key"},
-        )
-    )
-
-    # Mock httpx response
-    fake_response = MagicMock()
-    fake_response.status_code = 200
-    fake_response.json.return_value = {
-        "id": "msg_x",
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "text", "text": "Hello from Claude"}],
-        "model": "claude-sonnet-4-6",
-        "stop_reason": "end_turn",
-        "usage": {"input_tokens": 5, "output_tokens": 4},
-    }
-
-    captured = {}
-
-    async def fake_post(self, url, *args, **kwargs):
-        captured["url"] = url
-        captured["headers"] = kwargs.get("headers")
-        captured["json"] = kwargs.get("json")
-        return fake_response
-
-    with patch("httpx.AsyncClient.post", new=fake_post):
-        from services.automation_executor import AutomationExecutor
-
-        result = await AutomationExecutor()._call_model(
-            "anthropic:claude-sonnet-4-6",
-            "say hi",
-            system_prompt="You are helpful.",
-        )
-
-    assert result == "Hello from Claude"
-    assert captured["url"] == "https://api.anthropic.com/v1/messages"
-    assert captured["headers"]["x-api-key"] == "sk-ant-test-key"
-    assert captured["headers"]["anthropic-version"] == "2023-06-01"
-    body = captured["json"]
-    # The "anthropic:" prefix is stripped before sending.
-    assert body["model"] == "claude-sonnet-4-6"
-    assert body["max_tokens"] == 2048
-    assert body["messages"] == [{"role": "user", "content": "say hi"}]
-    assert body["system"] == "You are helpful."
 
 
 # ---------------------------------------------------------------------------

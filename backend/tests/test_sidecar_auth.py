@@ -16,7 +16,10 @@ def test_sidecar_token_noop_when_unset(monkeypatch):
     client = TestClient(app_module.app)
     resp = client.get("/api/v1/desktop/edition")
     assert resp.status_code == 200
-    assert resp.json()["edition"] in ("solo", "lite")
+    data = resp.json()
+    assert data["edition"] == "vesper"
+    assert data["license"] == "Apache-2.0"
+    assert data["is_lite"] is True
 
 
 def test_sidecar_token_enforced_when_configured(monkeypatch):
