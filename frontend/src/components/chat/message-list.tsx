@@ -16,6 +16,8 @@ import {
   Plug,
   Sparkles,
   Server,
+  AlertTriangle,
+  Scissors,
 } from "lucide-react";
 import type { ChatCitation, ChatMessage, DlpRedactionSummary } from "@/types/chat";
 import { CitationPanel } from "./citation-panel";
@@ -201,6 +203,19 @@ function MessageBubble({
   const dlpRedaction = metadata?.dlp_redaction as
     | (DlpRedactionSummary & { total_redactions?: number })
     | undefined;
+  const trimmedCount =
+    typeof metadata?.trimmed_messages_count === "number"
+      ? metadata.trimmed_messages_count
+      : typeof metadata?.context_budget?.trimmed_messages_count === "number"
+        ? metadata.context_budget.trimmed_messages_count
+        : 0;
+  const cpuFallback = Boolean(
+    metadata?.cpu_fallback ?? metadata?.runtime_info?.cpu_fallback
+  );
+  const fallbackReason =
+    (typeof metadata?.fallback_reason === "string"
+      ? metadata.fallback_reason
+      : metadata?.runtime_info?.fallback_reason) || undefined;
   const citationIndices =
     citations.length > 0 ? new Set(citations.map((c) => c.index)) : undefined;
 
@@ -268,9 +283,35 @@ function MessageBubble({
                 __html: renderMarkdown(message.content, citationIndices),
               }}
             />
-            {dlpRedaction && (
-              <div className="mt-2">
-                <DlpIndicator summary={dlpRedaction} />
+            {(dlpRedaction || trimmedCount > 0 || cpuFallback) && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {dlpRedaction && <DlpIndicator summary={dlpRedaction} />}
+                {trimmedCount > 0 && (
+                  <span
+                    data-testid="trimmed-messages-pill"
+                    title={`${trimmedCount} earlier message${trimmedCount === 1 ? "" : "s"} trimmed to fit the model's context window`}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium border bg-neutral-50 dark:bg-neutral-700/60 text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-600"
+                  >
+                    <Scissors className="w-3 h-3 text-neutral-400 shrink-0" />
+                    <span>
+                      {trimmedCount} earlier msg{trimmedCount === 1 ? "" : "s"} trimmed
+                    </span>
+                  </span>
+                )}
+                {cpuFallback && (
+                  <span
+                    data-testid="message-cpu-fallback-pill"
+                    title={
+                      fallbackReason
+                        ? `CPU Fallback: ${fallbackReason}`
+                        : "Model ran on CPU fallback"
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium border bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-500/30"
+                  >
+                    <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
+                    <span>CPU Fallback</span>
+                  </span>
+                )}
               </div>
             )}
             {citations.length > 0 && (

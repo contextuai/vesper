@@ -1,0 +1,22 @@
+# Maintainer: ContextuAI <support@contextuai.com>
+pkgname=vesper-bin
+pkgver=1.3.0
+pkgrel=1
+pkgdesc="Open-source private local AI desktop workstation with RAG, vision, and MCP tools"
+arch=('x86_64')
+url="https://contextuai.com/vesper"
+license=('Apache-2.0')
+depends=('gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'librsvg' 'vulkan-icd-loader')
+provides=('vesper')
+conflicts=('vesper')
+options=('!strip')
+source=("${pkgname}-${pkgver}.deb::https://github.com/contextuai/vesper/releases/download/v${pkgver}/Vesper_${pkgver}_amd64.deb")
+# Replace SKIP with actual SHA-256 via `updpkgsums` before pushing to AUR
+sha256sums=('SKIP')
+
+package() {
+  bsdtar -xf "${srcdir}/data.tar."* -C "${pkgdir}"
+  if [ -f "${pkgdir}/usr/bin/contextuai-solo" ] && [ ! -e "${pkgdir}/usr/bin/vesper" ]; then
+    ln -s /usr/bin/contextuai-solo "${pkgdir}/usr/bin/vesper"
+  fi
+}

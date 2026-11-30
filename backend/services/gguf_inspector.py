@@ -223,15 +223,94 @@ def inspect_gguf_bytes(data: bytes, filename: Optional[str] = None) -> Dict[str,
     return inspect_gguf_stream(io.BytesIO(data), filename=filename)
 
 
-def inspect_gguf_file(file_path: Union[str, Path]) -> Dict[str, Any]:
+_SHARD_SUFFIX_RE = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
+_TRAILING_QUANT_RE = re.compile(
+    r"[-_.](?:UD[-_])?(?:IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|Q[2-8]|BF16|F16|F32)$",
+    re.IGNORECASE,
+)
+_VENDOR_PREFIXES_NORM = ("google-", "meta-llama-", "microsoft-", "qwen-", "mistralai-")
+_GENERIC_MMPROJ_BASES = {"", "model", "vision", "projector", "clip"}
+
+
+def _normalize_gguf_base(stem: str) -> str:
+    """Normalize a GGUF stem by stripping shard, quant, and vendor prefixes."""
+    s = _SHARD_SUFFIX_RE.sub("", (stem or "").strip().lower())
+    while True:
+        stripped = _TRAILING_QUANT_RE.sub("", s)
+        if stripped == s:
+            break
+        s = stripped
+    norm = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
+    for prefix in _VENDOR_PREFIXES_NORM:
+        if norm.startswith(prefix):
+            norm = norm[len(prefix):]
+            break
+    return norm
+
+
+def _normalize_mmproj_base(stem: str) -> str:
+    """Extract the model family/stem portion from an mmproj filename stem."""
+    s = (stem or "").strip().lower()
+    s = re.sub(r"(?:^|[-_.])mmproj(?:[-_.]|$)", "-", s)
+    return _normalize_gguf_base(s)
+
+
+def find_matching_mmproj(
+    model_path: Union[str, Path],
+    mmproj_filename: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve a companion ``mmproj`` projector strictly by metadata or normalized stem.
+
+    Never falls back blindly to ``candidates[0]``.
+    """
+    try:
+        p = Path(model_path)
+        parent = p.parent
+        if not parent.is_dir():
+            return None
+
+        if mmproj_filename:
+            explicit_name = Path(str(mmproj_filename).strip()).name
+            if not explicit_name:
+                return None
+            explicit_path = parent / explicit_name
+            return str(explicit_path) if explicit_path.is_file() else None
+
+        candidates = sorted(
+            f
+            for f in parent.iterdir()
+            if f.is_file() and "mmproj" in f.name.lower() and f.name.lower().endswith(".gguf")
+        )
+        if not candidates:
+            return None
+
+        model_base = _normalize_gguf_base(p.stem)
+        if not model_base:
+            return None
+
+        for cand in candidates:
+            cand_base = _normalize_mmproj_base(cand.stem)
+            if cand_base in _GENERIC_MMPROJ_BASES:
+                continue
+            if model_base == cand_base or model_base.startswith(f"{cand_base}-"):
+                return str(cand)
+    except Exception:
+        return None
+    return None
+
+
+def inspect_gguf_file(
+    file_path: Union[str, Path],
+    mmproj_filename: Optional[str] = None,
+) -> Dict[str, Any]:
     """Inspect a local ``.gguf`` file on disk and return its extracted metadata."""
     p = Path(file_path)
     if not p.is_file():
         raise FileNotFoundError(f"GGUF file not found: {file_path}")
     with open(p, "rb") as fh:
         info = inspect_gguf_stream(fh, filename=p.name)
-    # Check if a companion mmproj file is present in the same directory
-    mmproj_candidates = list(p.parent.glob("*mmproj*.gguf"))
-    info["has_mmproj"] = bool(mmproj_candidates)
-    info["mmproj_path"] = str(mmproj_candidates[0]) if mmproj_candidates else None
+    mmproj_path = find_matching_mmproj(p, mmproj_filename=mmproj_filename)
+    info["has_mmproj"] = bool(mmproj_path)
+    info["mmproj_path"] = mmproj_path
+    info["mmproj_filename"] = Path(mmproj_path).name if mmproj_path else None
     return info

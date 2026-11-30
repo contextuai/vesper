@@ -29,7 +29,7 @@ import json
 import logging
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -42,6 +42,11 @@ from database import get_database
 from services.local_model_service import local_model_service
 from services.model_catalog import LOCAL_MODEL_CATALOG
 from services.think_tag_parser import parse_think_tags, StreamingThinkParser
+from services.tool_call_guard import (
+    _extract_tool_name,
+    parse_and_repair_tool_calls,
+    schema_to_gbnf,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +76,7 @@ def record_v1_request(
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "tps": tps,
+        "tokens_per_second": tps,
         "latency_ms": latency_ms,
         "status": status,
     })
@@ -105,7 +111,10 @@ _KNOWN_PREFIXES = ("anthropic", "google", "openai_compat", "openai", "bedrock", 
 
 class ChatMessage(BaseModel):
     role: str
-    content: Any
+    content: Optional[Union[str, List[Dict[str, Any]]]] = None
+    name: Optional[str] = None
+    tool_call_id: Optional[str] = None
+    tool_calls: Optional[List[Dict[str, Any]]] = None
 
 class ChatCompletionRequest(BaseModel):
     model_config = {"protected_namespaces": ()}
@@ -121,8 +130,10 @@ class ChatCompletionRequest(BaseModel):
     presence_penalty: Optional[float] = 0.0
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Any] = None
+    parallel_tool_calls: Optional[bool] = None
     grammar: Optional[str] = None
     response_format: Optional[Dict[str, Any]] = None
+    stream_options: Optional[Dict[str, Any]] = None
 
 
 class CompletionRequest(BaseModel):
@@ -332,6 +343,14 @@ async def list_models(db=Depends(get_database)):
     - Cloud provider models for each saved provider key
     - Ollama models discovered from a running local Ollama server
     """
+    from routers.local_models import is_local_server_enabled
+
+    if not is_local_server_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Local OpenAI /v1 server is disabled in Settings -> Developer.",
+        )
+
     from services.model_manager import model_manager
     from services.cloud_provider_service import CloudProviderService
 
@@ -453,7 +472,16 @@ async def chat_completions(
     include_thinking = http_request.query_params.get("include_thinking", "").lower() in ("true", "1", "yes")
 
     provider, clean_model = _parse_provider(request.model)
-    messages = [{"role": m.role, "content": m.content} for m in request.messages]
+    messages: List[Dict[str, Any]] = []
+    for m in request.messages:
+        msg_dict: Dict[str, Any] = {"role": m.role, "content": m.content}
+        if m.name is not None:
+            msg_dict["name"] = m.name
+        if m.tool_call_id is not None:
+            msg_dict["tool_call_id"] = m.tool_call_id
+        if m.tool_calls is not None:
+            msg_dict["tool_calls"] = m.tool_calls
+        messages.append(msg_dict)
     completion_id = _generate_id()
     created = int(time.time())
 
@@ -636,6 +664,58 @@ async def _sync_cloud_chat(
     }
 
 
+def _resolve_local_tool_params(
+    req: ChatCompletionRequest,
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Any], Optional[str]]:
+    """Resolve tools, tool_choice, and automatic GBNF grammar for local llama-server."""
+    if not req.tools or req.tool_choice == "none":
+        return (None, "none" if req.tool_choice == "none" else None, req.grammar)
+
+    if req.grammar is not None:
+        return (req.tools, req.tool_choice, req.grammar)
+
+    forced = req.tool_choice == "required" or (
+        isinstance(req.tool_choice, dict)
+    ) or (
+        isinstance(req.tool_choice, str)
+        and req.tool_choice.strip() not in ("", "auto", "none")
+    )
+    if forced:
+        grammar = schema_to_gbnf(req.tools, allow_text=False, tool_choice=req.tool_choice)
+        return (req.tools, req.tool_choice, grammar)
+
+    return (req.tools, req.tool_choice, None)
+
+
+def _parsed_calls_to_openai(parsed_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Convert normalized ``{"tool", "arguments"}`` dicts into OpenAI ``tool_calls`` objects."""
+    return [
+        {
+            "id": f"call_{uuid.uuid4().hex[:24]}",
+            "type": "function",
+            "function": {
+                "name": tc["tool"],
+                "arguments": json.dumps(tc.get("arguments") or {}),
+            },
+        }
+        for tc in parsed_calls
+    ]
+
+
+def _maybe_tool_call_prefix(text: str) -> bool:
+    """Return True if buffered text looks like it is or could become a JSON/<tool_call> block."""
+    stripped = text.lstrip()
+    if not stripped:
+        return True
+    if stripped.startswith("{") or stripped.startswith("["):
+        return True
+    lower = stripped.lower()
+    tag = "<tool_call>"
+    if len(lower) < len(tag):
+        return tag.startswith(lower)
+    return lower.startswith("<tool_call")
+
+
 async def _sync_chat(
     messages: List[Dict],
     req: ChatCompletionRequest,
@@ -647,6 +727,8 @@ async def _sync_chat(
 ) -> Dict[str, Any]:
     """Non-streaming chat completion via managed llama-server."""
     t0 = time.monotonic()
+    eff_tools, eff_tool_choice, eff_grammar = _resolve_local_tool_params(req)
+
     response = await local_model_service.chat_completion(
         model_id=model_id,
         messages=messages,
@@ -656,9 +738,9 @@ async def _sync_chat(
         stop=req.stop,
         frequency_penalty=req.frequency_penalty or 0.0,
         presence_penalty=req.presence_penalty or 0.0,
-        tools=req.tools,
-        tool_choice=req.tool_choice,
-        grammar=req.grammar,
+        tools=eff_tools,
+        tool_choice=eff_tool_choice,
+        grammar=eff_grammar,
         response_format=req.response_format,
         model_config=model_config,
     )
@@ -668,10 +750,16 @@ async def _sync_chat(
     response["model"] = model_id
     response["object"] = "chat.completion"
 
-    # Strip <think> tags from the response content
+    allowed_names = (
+        [_extract_tool_name(t) for t in eff_tools if _extract_tool_name(t)]
+        if eff_tools
+        else None
+    )
+
+    # Strip <think> tags and apply fallback tool_call repair when small models emit text tool calls
     for choice in response.get("choices", []):
         msg = choice.get("message", {})
-        raw_content = msg.get("content", "")
+        raw_content = msg.get("content") or ""
         if raw_content and "<think>" in raw_content:
             parsed = parse_think_tags(raw_content)
             msg["content"] = parsed.content
@@ -679,6 +767,19 @@ async def _sync_chat(
                 msg["reasoning"] = parsed.reasoning
         elif include_thinking and msg.get("reasoning_content") and not msg.get("reasoning"):
             msg["reasoning"] = msg["reasoning_content"]
+
+        if msg.get("tool_calls"):
+            if choice.get("finish_reason") in (None, "stop"):
+                choice["finish_reason"] = "tool_calls"
+        elif eff_tools and msg.get("content"):
+            repaired = parse_and_repair_tool_calls(
+                msg["content"],
+                allowed_tools=allowed_names or None,
+            )
+            if repaired:
+                msg["tool_calls"] = _parsed_calls_to_openai(repaired)
+                msg["content"] = None
+                choice["finish_reason"] = "tool_calls"
 
     usage = response.get("usage") or {}
     record_v1_request(
@@ -704,6 +805,12 @@ async def _stream_chat(
     t0 = time.monotonic()
     out_tokens = 0
     think_parser = StreamingThinkParser()
+    eff_tools, eff_tool_choice, eff_grammar = _resolve_local_tool_params(req)
+    allowed_names = (
+        [_extract_tool_name(t) for t in eff_tools if _extract_tool_name(t)]
+        if eff_tools
+        else None
+    )
 
     def _make_chunk(content: str = "", finish_reason=None, delta_extra: Optional[Dict[str, Any]] = None):
         delta: Dict[str, Any] = {}
@@ -724,6 +831,18 @@ async def _stream_chat(
         }
 
     emitted_finish = False
+    saw_native_tool_calls = False
+    buffering_for_fallback = bool(eff_tools)
+    fallback_buffer: List[str] = []
+    last_finish_reason: Optional[str] = None
+
+    def _flush_fallback_text() -> str:
+        nonlocal buffering_for_fallback
+        buffering_for_fallback = False
+        joined = "".join(fallback_buffer)
+        fallback_buffer.clear()
+        return joined
+
     async for chunk in local_model_service.stream_chat_completion(
         model_id=model_id,
         messages=messages,
@@ -733,9 +852,9 @@ async def _stream_chat(
         stop=req.stop,
         frequency_penalty=req.frequency_penalty or 0.0,
         presence_penalty=req.presence_penalty or 0.0,
-        tools=req.tools,
-        tool_choice=req.tool_choice,
-        grammar=req.grammar,
+        tools=eff_tools,
+        tool_choice=eff_tool_choice,
+        grammar=eff_grammar,
         response_format=req.response_format,
         model_config=model_config,
     ):
@@ -743,8 +862,12 @@ async def _stream_chat(
         delta = choice.get("delta") or {}
         text = delta.get("content") or ""
         finish_reason = choice.get("finish_reason")
+        if finish_reason:
+            last_finish_reason = finish_reason
 
         if delta.get("tool_calls"):
+            saw_native_tool_calls = True
+            buffering_for_fallback = False
             yield f"data: {json.dumps(_make_chunk(delta_extra={'tool_calls': delta['tool_calls']}))}\n\n"
 
         if include_thinking and delta.get("reasoning_content"):
@@ -755,16 +878,45 @@ async def _stream_chat(
             out_tokens += 1
             for kind, seg in think_parser.feed(text):
                 if kind == "content" and seg:
-                    yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
+                    if buffering_for_fallback and not saw_native_tool_calls:
+                        fallback_buffer.append(seg)
+                        combined = "".join(fallback_buffer)
+                        if not _maybe_tool_call_prefix(combined):
+                            flushed = _flush_fallback_text()
+                            if flushed:
+                                yield f"data: {json.dumps(_make_chunk(flushed))}\n\n"
+                    else:
+                        yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
                 elif kind == "thinking" and seg and include_thinking:
                     yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
 
         if finish_reason:
             for kind, seg in think_parser.finish():
                 if kind == "content" and seg:
-                    yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
+                    if buffering_for_fallback and not saw_native_tool_calls:
+                        fallback_buffer.append(seg)
+                    else:
+                        yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
                 elif kind == "thinking" and seg and include_thinking:
                     yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
+
+            if buffering_for_fallback and fallback_buffer and not saw_native_tool_calls:
+                buffered_text = _flush_fallback_text()
+                repaired = parse_and_repair_tool_calls(
+                    buffered_text,
+                    allowed_tools=allowed_names or None,
+                )
+                if repaired:
+                    openai_calls = _parsed_calls_to_openai(repaired)
+                    for idx, tc in enumerate(openai_calls):
+                        tc_delta = {"index": idx, **tc}
+                        yield f"data: {json.dumps(_make_chunk(delta_extra={'tool_calls': [tc_delta]}))}\n\n"
+                    finish_reason = "tool_calls"
+                elif buffered_text:
+                    yield f"data: {json.dumps(_make_chunk(buffered_text))}\n\n"
+            elif saw_native_tool_calls and finish_reason == "stop":
+                finish_reason = "tool_calls"
+
             yield f"data: {json.dumps(_make_chunk(finish_reason=finish_reason))}\n\n"
             emitted_finish = True
             break
@@ -772,9 +924,31 @@ async def _stream_chat(
     if not emitted_finish:
         for kind, seg in think_parser.finish():
             if kind == "content" and seg:
-                yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
+                if buffering_for_fallback and not saw_native_tool_calls:
+                    fallback_buffer.append(seg)
+                else:
+                    yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
             elif kind == "thinking" and seg and include_thinking:
                 yield f"data: {json.dumps(_make_chunk(seg))}\n\n"
+
+        if buffering_for_fallback and fallback_buffer and not saw_native_tool_calls:
+            buffered_text = _flush_fallback_text()
+            repaired = parse_and_repair_tool_calls(
+                buffered_text,
+                allowed_tools=allowed_names or None,
+            )
+            if repaired:
+                openai_calls = _parsed_calls_to_openai(repaired)
+                for idx, tc in enumerate(openai_calls):
+                    tc_delta = {"index": idx, **tc}
+                    yield f"data: {json.dumps(_make_chunk(delta_extra={'tool_calls': [tc_delta]}))}\n\n"
+                yield f"data: {json.dumps(_make_chunk(finish_reason='tool_calls'))}\n\n"
+                emitted_finish = True
+            elif buffered_text:
+                yield f"data: {json.dumps(_make_chunk(buffered_text))}\n\n"
+
+    if not emitted_finish and saw_native_tool_calls:
+        yield f"data: {json.dumps(_make_chunk(finish_reason=last_finish_reason or 'tool_calls'))}\n\n"
 
     record_v1_request(
         endpoint="/v1/chat/completions",

@@ -1,5 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import type { ChatSession, ChatMessage, ChatMessageMetadata } from "@/types/chat";
+import type {
+  ChatSession,
+  ChatMessage,
+  ChatMessageMetadata,
+  ToolApprovalRequest,
+} from "@/types/chat";
 import type { ModelConfig } from "@/lib/api/models-client";
 import type { Persona } from "@/lib/api/personas-client";
 import type { KnowledgeBase } from "@/lib/api/knowledge-base-client";
@@ -23,8 +28,9 @@ import ChatHeader from "@/components/chat/chat-header";
 import ChatInput, { type AttachedChatFile } from "@/components/chat/chat-input";
 import MessageList from "@/components/chat/message-list";
 import { MemoryDrawer } from "@/components/chat/memory-drawer";
+import { InlineToolApproval } from "@/components/chat/inline-tool-approval";
 import { Dialog } from "@/components/ui/dialog";
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, X } from "lucide-react";
 
 export default function ChatPage() {
   const { aiMode } = useAiMode();
@@ -59,6 +65,10 @@ export default function ChatPage() {
   const [streamingThinking, setStreamingThinking] = useState("");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [errorModal, setErrorModal] = useState<string | null>(null);
+  const [runtimeWarning, setRuntimeWarning] = useState<string | null>(null);
+  const [pendingToolApprovals, setPendingToolApprovals] = useState<
+    Array<{ request: ToolApprovalRequest; decision: "approved" | "denied" | null }>
+  >([]);
 
   // Abort controller for stopping stream
   const abortRef = useRef(false);
@@ -218,7 +228,12 @@ export default function ChatPage() {
     setStreamingContent("");
     setStreamingThinking("");
     setInput("");
-    setAttachedFiles([]);
+    setAttachedFiles((prev) => {
+      prev.forEach((f) => f.previewUrl && URL.revokeObjectURL(f.previewUrl));
+      return [];
+    });
+    setRuntimeWarning(null);
+    setPendingToolApprovals([]);
 
     // Find session in list for title/model/persona
     const session = sessions.find(
@@ -249,7 +264,12 @@ export default function ChatPage() {
     setStreamingThinking("");
     setSessionTitle("New Chat");
     setInput("");
-    setAttachedFiles([]);
+    setAttachedFiles((prev) => {
+      prev.forEach((f) => f.previewUrl && URL.revokeObjectURL(f.previewUrl));
+      return [];
+    });
+    setRuntimeWarning(null);
+    setPendingToolApprovals([]);
   }, []);
 
   // ── File attachments ───────────────────────────────────────────
@@ -262,16 +282,29 @@ export default function ChatPage() {
       const uploaded = await Promise.all(
         fileArray.map(async (file) => {
           const res = await uploadChatFile(file);
+          const isImage =
+            file.type.startsWith("image/") ||
+            /\.(png|jpe?g|gif|webp)$/i.test(res.original_filename || file.name);
+          const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
           return {
             file_id: res.file_id,
             filename: res.original_filename || file.name,
             size: res.size ?? file.size,
+            isImage,
+            previewUrl,
           };
         })
       );
       setAttachedFiles((prev) => {
         const existing = new Set(prev.map((f) => f.file_id));
-        return [...prev, ...uploaded.filter((u) => !existing.has(u.file_id))];
+        const deduped = uploaded.filter((u) => {
+          if (existing.has(u.file_id)) {
+            if (u.previewUrl) URL.revokeObjectURL(u.previewUrl);
+            return false;
+          }
+          return true;
+        });
+        return [...prev, ...deduped];
       });
     } catch (err) {
       setErrorModal(
@@ -283,18 +316,27 @@ export default function ChatPage() {
   }, []);
 
   const handleRemoveFile = useCallback((fileId: string) => {
-    setAttachedFiles((prev) => prev.filter((f) => f.file_id !== fileId));
+    setAttachedFiles((prev) => {
+      const removed = prev.find((f) => f.file_id === fileId);
+      if (removed?.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+      return prev.filter((f) => f.file_id !== fileId);
+    });
   }, []);
 
   // ── Sending messages ───────────────────────────────────────────
 
   const handleSend = useCallback(async () => {
     const prompt = input.trim();
-    if (!prompt || isStreaming || uploadingFiles) return;
+    if ((!prompt && attachedFiles.length === 0) || isStreaming || uploadingFiles) return;
 
     const fileIds = attachedFiles.map((f) => f.file_id);
+    const displayPrompt = prompt || "Describe and analyze the attached image(s).";
+    attachedFiles.forEach((f) => {
+      if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
+    });
     setInput("");
     setAttachedFiles([]);
+    setPendingToolApprovals([]);
     abortRef.current = false;
 
     let sessionId = activeSessionId;
@@ -308,7 +350,7 @@ export default function ChatPage() {
       // Create backend session
       try {
         const created = await createSession({
-          title: prompt.slice(0, 30),
+          title: displayPrompt.slice(0, 30),
           modelId: selectedModelId || undefined,
           personaId: selectedPersonaId || undefined,
         });
@@ -316,7 +358,7 @@ export default function ChatPage() {
           created.id || created.sessionId || created.session_id || newId;
         sessionId = realId;
         setActiveSessionId(realId);
-        setSessionTitle(prompt.slice(0, 30));
+        setSessionTitle(displayPrompt.slice(0, 30));
 
         // Refresh session list from backend (avoids duplicates from optimistic add + reload)
         loadSessions();
@@ -329,7 +371,7 @@ export default function ChatPage() {
     const userMsg: ChatMessage = {
       message_id: `msg_${Date.now()}_user`,
       session_id: sessionId,
-      content: prompt,
+      content: displayPrompt,
       message_type: "user",
       timestamp: new Date().toISOString(),
     };
@@ -365,8 +407,57 @@ export default function ChatPage() {
         } else if (chunk.type === "chunk") {
           fullResponse += chunk.data;
           setStreamingContent(fullResponse);
+        } else if (chunk.type === "tool_approval_required" && chunk.toolApproval) {
+          const req = chunk.toolApproval;
+          setPendingToolApprovals((prev) =>
+            prev.some((p) => p.request.approval_id === req.approval_id)
+              ? prev
+              : [...prev, { request: req, decision: null }]
+          );
+        } else if (chunk.type === "tool_approval_resolved" && chunk.toolData) {
+          const aid = String(chunk.toolData.approval_id || "");
+          const approved = Boolean(chunk.toolData.approved);
+          if (aid) {
+            setPendingToolApprovals((prev) =>
+              prev.map((p) =>
+                p.request.approval_id === aid
+                  ? { ...p, decision: approved ? "approved" : "denied" }
+                  : p
+              )
+            );
+          }
+        } else if (chunk.type === "tool_loop_tripped" && chunk.toolData) {
+          const reason = String(chunk.toolData.reason || "Tool loop circuit breaker tripped.");
+          setRuntimeWarning(reason);
+        } else if (chunk.type === "tool_discovery_error" && chunk.toolData) {
+          const srv = String(chunk.toolData.server_name || "MCP server");
+          const errMsg = String(chunk.toolData.error || "Discovery failed");
+          setRuntimeWarning(`${srv}: ${errMsg}`);
         } else if (chunk.type === "metadata" && chunk.metadata) {
           lastMetadata = { ...(lastMetadata ?? {}), ...chunk.metadata };
+          const meta = chunk.metadata;
+          const cpuFallback = Boolean(meta.cpu_fallback ?? meta.runtime_info?.cpu_fallback);
+          const nCtxReduced = Boolean(meta.n_ctx_reduced ?? meta.runtime_info?.n_ctx_reduced);
+          if (typeof meta.runtime_warning === "string" && meta.runtime_warning.trim()) {
+            setRuntimeWarning(meta.runtime_warning.trim());
+          } else if (cpuFallback || nCtxReduced) {
+            const parts: string[] = [];
+            if (cpuFallback) {
+              const reason = meta.fallback_reason || meta.runtime_info?.fallback_reason;
+              parts.push(
+                reason ? `CPU Fallback: ${reason}` : "Model fell back to CPU inference."
+              );
+            }
+            if (nCtxReduced) {
+              const ctx = meta.n_ctx ?? meta.runtime_info?.n_ctx;
+              parts.push(
+                ctx
+                  ? `Context window reduced to ${ctx.toLocaleString()} tokens to fit memory.`
+                  : "Context window reduced to fit available memory."
+              );
+            }
+            setRuntimeWarning(parts.join(" "));
+          }
         } else if (chunk.type === "error") {
           setErrorModal(chunk.data);
         }
@@ -522,6 +613,52 @@ export default function ChatPage() {
           noModel={modelsLoaded && !models.some((m) => m.enabled)}
           onSelectStarterPrompt={(prompt) => setInput(prompt)}
         />
+
+        {runtimeWarning && (
+          <div className="px-4 pt-2">
+            <div
+              data-testid="runtime-warning-banner"
+              className="max-w-3xl mx-auto flex items-start justify-between gap-2 px-3 py-2 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/90 dark:bg-amber-500/15 text-amber-800 dark:text-amber-200 text-xs"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{runtimeWarning}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRuntimeWarning(null)}
+                className="p-0.5 rounded hover:bg-amber-200/60 dark:hover:bg-amber-500/25 shrink-0"
+                title="Dismiss warning"
+                aria-label="Dismiss runtime warning"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {pendingToolApprovals.length > 0 && (
+          <div className="px-4 pt-2 space-y-2">
+            <div className="max-w-3xl mx-auto space-y-2">
+              {pendingToolApprovals.map(({ request: apprReq, decision }) => (
+                <InlineToolApproval
+                  key={apprReq.approval_id}
+                  request={apprReq}
+                  initialDecision={decision}
+                  onResolved={(approvalId, approved) => {
+                    setPendingToolApprovals((prev) =>
+                      prev.map((p) =>
+                        p.request.approval_id === approvalId
+                          ? { ...p, decision: approved ? "approved" : "denied" }
+                          : p
+                      )
+                    );
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+        )}
 
         <ChatInput
           value={input}

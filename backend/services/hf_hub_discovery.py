@@ -177,6 +177,38 @@ async def search_hf_gguf_models(
     }
 
 
+def _extract_lfs_sha256(sibling: Dict[str, Any]) -> Optional[str]:
+    """Return a validated lowercase 64-hex SHA-256 from a HF sibling's ``lfs`` block."""
+    lfs = sibling.get("lfs") if isinstance(sibling.get("lfs"), dict) else {}
+    raw_sha = lfs.get("sha256")
+    if not isinstance(raw_sha, str):
+        return None
+    cleaned = raw_sha.strip().lower()
+    if len(cleaned) == 64 and all(c in "0123456789abcdef" for c in cleaned):
+        return cleaned
+    return None
+
+
+def _pick_preferred_mmproj(mmproj_files: List[Dict[str, Any]]) -> Optional[str]:
+    """Choose the best companion mmproj projector (prefer F16/BF16 over F32/other)."""
+    if not mmproj_files:
+        return None
+
+    def _rank(item: Dict[str, Any]) -> tuple[int, int]:
+        fn = str(item.get("filename") or "").lower()
+        if "f16" in fn and "bf16" not in fn:
+            tier = 3
+        elif "bf16" in fn:
+            tier = 2
+        elif "f32" in fn:
+            tier = 1
+        else:
+            tier = 0
+        return (tier, -int(item.get("size_bytes") or 0))
+
+    return str(max(mmproj_files, key=_rank)["filename"])
+
+
 async def list_hf_repo_gguf_files(
     repo_id: str,
     hardware_profile: Optional[Dict[str, Any]] = None,
@@ -220,13 +252,17 @@ async def list_hf_repo_gguf_files(
             size_bytes = sib["lfs"].get("size")
         size_bytes = int(size_bytes or 0)
         size_gb = round(size_bytes / (1024 ** 3), 2) if size_bytes > 0 else 4.0
+        sha256 = _extract_lfs_sha256(sib)
 
         if "mmproj" in rfilename.lower():
-            mmproj_files.append({
+            mmproj_entry: Dict[str, Any] = {
                 "filename": rfilename,
                 "size_bytes": size_bytes,
                 "size_gb": size_gb,
-            })
+            }
+            if sha256:
+                mmproj_entry["sha256"] = sha256
+            mmproj_files.append(mmproj_entry)
             continue
 
         quant = infer_quantization_from_filename(rfilename)
@@ -239,14 +275,22 @@ async def list_hf_repo_gguf_files(
             "context_window": 32768,
         }
         fit = classify_model_fit(synthetic_entry, hw)
-        quant_files.append({
+        q_entry: Dict[str, Any] = {
             "filename": rfilename,
             "size_bytes": size_bytes,
             "size_gb": size_gb,
             "quantization": quant,
             "fit": fit,
             "is_recommended_quant": False,
-        })
+        }
+        if sha256:
+            q_entry["sha256"] = sha256
+        quant_files.append(q_entry)
+
+    preferred_mmproj = _pick_preferred_mmproj(mmproj_files)
+    if preferred_mmproj:
+        for q_entry in quant_files:
+            q_entry["mmproj_filename"] = preferred_mmproj
 
     # Choose the recommended quant for this hardware
     recommended_filename: Optional[str] = None
@@ -266,6 +310,7 @@ async def list_hf_repo_gguf_files(
         "files": quant_files,
         "mmproj_files": mmproj_files,
         "recommended_filename": recommended_filename,
+        "recommended_mmproj": preferred_mmproj,
         "supports_vision": bool(mmproj_files),
     }
 
@@ -301,6 +346,15 @@ def restore_builtin_catalog() -> int:
     return len(restored)
 
 
+def _normalize_sha256_str(value: Any) -> Optional[str]:
+    if not value:
+        return None
+    sha = str(value).strip().lower()
+    if sha.startswith("sha256:"):
+        sha = sha[7:].strip()
+    return sha or None
+
+
 def _normalize_catalog_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not isinstance(entry, dict):
         return None
@@ -317,6 +371,7 @@ def _normalize_catalog_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         derived = Path(unquote(urlparse(download_url).path)).name
         hf_filename = derived if derived.lower().endswith(".gguf") else f"{mid}.gguf"
 
+    mmproj_filename = str(entry.get("mmproj_filename") or "").strip()
     hf_repo = str(entry.get("hf_repo") or "enterprise").strip()
     normalized: Dict[str, Any] = {
         "family": entry.get("family", "custom"),
@@ -330,7 +385,7 @@ def _normalize_catalog_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "description": str(entry.get("description") or entry["name"]),
         "quantization": str(entry.get("quantization") or "Q4_K_M"),
         "context_window": int(entry.get("context_window") or 32768),
-        "supports_vision": bool(entry.get("supports_vision", False)),
+        "supports_vision": bool(entry.get("supports_vision", bool(mmproj_filename))),
         "supports_tools": bool(entry.get("supports_tools", True)),
         "quality_tier": str(entry.get("quality_tier") or "great"),
         "speed_tier": str(entry.get("speed_tier") or "fast"),
@@ -340,14 +395,26 @@ def _normalize_catalog_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "id": mid,
         "hf_repo": hf_repo,
         "hf_filename": hf_filename,
+        "supports_vision": bool(
+            entry["supports_vision"]
+            if entry.get("supports_vision") is not None
+            else bool(mmproj_filename)
+        ),
     }
     if download_url:
         normalized["download_url"] = download_url
-    if entry.get("sha256"):
-        sha = str(entry["sha256"]).strip().lower()
-        if sha.startswith("sha256:"):
-            sha = sha[7:].strip()
-        normalized["sha256"] = sha
+    norm_sha = _normalize_sha256_str(entry.get("sha256"))
+    if norm_sha:
+        normalized["sha256"] = norm_sha
+    if mmproj_filename:
+        normalized["mmproj_filename"] = mmproj_filename
+    elif "mmproj_filename" in normalized:
+        normalized.pop("mmproj_filename", None)
+    norm_mmproj_sha = _normalize_sha256_str(entry.get("mmproj_sha256"))
+    if norm_mmproj_sha:
+        normalized["mmproj_sha256"] = norm_mmproj_sha
+    elif "mmproj_sha256" in normalized:
+        normalized.pop("mmproj_sha256", None)
     return normalized
 
 

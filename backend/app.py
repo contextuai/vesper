@@ -43,6 +43,7 @@ from routers.privacy import router as privacy_router
 from routers.dlp import router as dlp_router
 from routers.audit import router as audit_router
 from routers.enterprise import router as enterprise_router
+from routers.tool_approvals import router as tool_approvals_router
 import settings as app_settings
 
 # ---------------------------------------------------------------------------
@@ -86,13 +87,39 @@ _PUBLIC_PATHS = {
 
 @app.middleware("http")
 async def sidecar_token_middleware(request: Request, call_next):
-    """Require sidecar token on /api/v1/* when CONTEXTUAI_SIDECAR_TOKEN is set."""
-    expected_token = (os.getenv("CONTEXTUAI_SIDECAR_TOKEN") or "").strip()
-    if not expected_token or request.method == "OPTIONS":
+    """Enforce optional /v1/* Bearer auth and /api/v1/* sidecar token."""
+    if request.method == "OPTIONS":
         return await call_next(request)
 
     path = request.url.path
-    if path in _PUBLIC_PATHS or path.startswith("/v1/"):
+    if path in _PUBLIC_PATHS:
+        return await call_next(request)
+
+    if path.startswith("/v1/"):
+        from routers.local_models import get_v1_auth_config
+
+        v1_auth = get_v1_auth_config()
+        if v1_auth.get("require_auth") and v1_auth.get("api_key"):
+            auth_header = (request.headers.get("Authorization") or "").strip()
+            provided = (
+                auth_header[7:].strip()
+                if auth_header.lower().startswith("bearer ")
+                else ""
+            )
+            if not provided or not hmac.compare_digest(provided, str(v1_auth["api_key"])):
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": {
+                            "message": "Invalid or missing Bearer token",
+                            "type": "authentication_error",
+                        }
+                    },
+                )
+        return await call_next(request)
+
+    expected_token = (os.getenv("CONTEXTUAI_SIDECAR_TOKEN") or "").strip()
+    if not expected_token:
         return await call_next(request)
 
     if path.startswith("/api/v1/"):
@@ -135,6 +162,7 @@ app.include_router(privacy_router)
 app.include_router(dlp_router)
 app.include_router(audit_router)
 app.include_router(enterprise_router)
+app.include_router(tool_approvals_router)
 
 
 # ---------------------------------------------------------------------------
@@ -207,12 +235,16 @@ _DEFAULT_PERSONA_TYPES = [
         ],
     },
     {
-        "id": "mcp", "name": "MCP Server", "description": "Connect to Model Context Protocol servers for tools and resources",
+        "id": "mcp", "name": "MCP Server", "description": "Connect to Model Context Protocol servers (stdio, SSE, Streamable HTTP) for tools and resources",
         "category": "integration", "icon": "🔗", "enabled": True, "status": "active",
         "credentialFields": [
-            {"name": "endpoint_url", "label": "Endpoint URL", "placeholder": "http://localhost:3000/sse", "type": "text", "required": True},
-            {"name": "transport", "label": "Transport", "type": "select", "required": False, "options": ["sse", "streamable-http"]},
+            {"name": "transport", "label": "Transport", "type": "select", "required": False, "options": ["stdio", "sse", "streamable-http"]},
+            {"name": "command", "label": "Command (stdio)", "placeholder": "npx", "type": "text", "required": False},
+            {"name": "args", "label": "Arguments (stdio)", "placeholder": "-y @modelcontextprotocol/server-filesystem ./", "type": "text", "required": False},
+            {"name": "server_url", "label": "Command Line / Server URL", "placeholder": "npx -y @modelcontextprotocol/server-filesystem ./", "type": "text", "required": False},
+            {"name": "endpoint_url", "label": "Endpoint URL (SSE / Streamable HTTP)", "placeholder": "http://127.0.0.1:3000/sse", "type": "text", "required": False},
             {"name": "headers", "label": "Headers (JSON)", "placeholder": '{"Authorization": "Bearer ..."}', "type": "textarea", "required": False},
+            {"name": "env", "label": "Environment Variables (JSON)", "placeholder": '{"API_KEY": "..."}', "type": "textarea", "required": False},
         ],
     },
     {

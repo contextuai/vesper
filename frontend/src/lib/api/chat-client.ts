@@ -195,6 +195,26 @@ export async function* sendMessageStream(
       yield { type: "error", data: raw.data };
     } else if (raw.type === "thinking") {
       yield { type: "thinking", data: raw.data };
+    } else if (raw.type === "tool_approval_required") {
+      try {
+        const toolApproval = JSON.parse(raw.data);
+        yield { type: "tool_approval_required", data: raw.data, toolApproval };
+      } catch {
+        // ignore malformed approval payload
+      }
+    } else if (
+      raw.type === "tool_approval_resolved" ||
+      raw.type === "tool_executing" ||
+      raw.type === "tool_result" ||
+      raw.type === "tool_loop_tripped" ||
+      raw.type === "tool_discovery_error"
+    ) {
+      try {
+        const toolData = JSON.parse(raw.data);
+        yield { type: raw.type, data: raw.data, toolData };
+      } catch {
+        yield { type: raw.type, data: raw.data };
+      }
     } else if (raw.type === "metadata") {
       try {
         const meta = JSON.parse(raw.data);

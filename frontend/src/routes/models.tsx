@@ -611,6 +611,9 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
   const [repo, setRepo] = useState("");
   const [filename, setFilename] = useState("");
   const [repoFiles, setRepoFiles] = useState<HfRepoFile[]>([]);
+  const [mmprojFiles, setMmprojFiles] = useState<{ filename: string; size_gb: number }[]>([]);
+  const [mmprojFilename, setMmprojFilename] = useState("");
+  const [includeMmproj, setIncludeMmproj] = useState(true);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [hfQuery, setHfQuery] = useState("");
   const [hfResults, setHfResults] = useState<HfSearchModel[]>([]);
@@ -640,6 +643,19 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
     try {
       const res = await listHfRepoGgufFiles(clean);
       setRepoFiles(res.files || []);
+      const projectors = res.mmproj_files || [];
+      setMmprojFiles(projectors);
+      if (projectors.length > 0) {
+        const preferred =
+          res.recommended_mmproj ||
+          projectors.find((m) => /f16|bf16/i.test(m.filename))?.filename ||
+          projectors[0].filename;
+        setMmprojFilename(preferred);
+        setIncludeMmproj(true);
+      } else {
+        setMmprojFilename("");
+        setIncludeMmproj(false);
+      }
       if (res.recommended_filename) {
         setFilename(res.recommended_filename);
       } else if (res.files?.length > 0) {
@@ -647,6 +663,8 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
       }
     } catch {
       setRepoFiles([]);
+      setMmprojFiles([]);
+      setMmprojFilename("");
     } finally {
       setLoadingFiles(false);
     }
@@ -678,10 +696,17 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
       const token = await getSidecarToken();
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (token) headers["X-ContextuAI-Token"] = token;
+      const payload: Record<string, string> = {
+        hf_repo: repo.trim(),
+        hf_filename: filename.trim(),
+      };
+      if (includeMmproj && mmprojFilename.trim()) {
+        payload.mmproj_filename = mmprojFilename.trim();
+      }
       const response = await fetch(`${baseUrl}/local-models/download/custom`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ hf_repo: repo.trim(), hf_filename: filename.trim() }),
+        body: JSON.stringify(payload),
       });
 
       const reader = response.body?.getReader();
@@ -708,6 +733,8 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
                   setRepo("");
                   setFilename("");
                   setRepoFiles([]);
+                  setMmprojFiles([]);
+                  setMmprojFilename("");
                   onDownload();
                 }, 1000);
               } else if (parsed.status === "error") {
@@ -824,6 +851,39 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
           {downloading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "Pull"}
         </button>
       </div>
+
+      {/* Companion Vision Projector (mmproj) Auto-Pairing */}
+      {mmprojFiles.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-primary-200/80 dark:border-primary-800/50 bg-primary-50/60 dark:bg-primary-500/10 text-xs">
+          <label className="inline-flex items-center gap-2 cursor-pointer select-none text-neutral-800 dark:text-neutral-200">
+            <input
+              type="checkbox"
+              checked={includeMmproj}
+              onChange={(e) => setIncludeMmproj(e.target.checked)}
+              disabled={downloading}
+              className="rounded border-neutral-300 text-primary-500 focus:ring-primary-500"
+            />
+            <Eye className="w-3.5 h-3.5 text-primary-500" />
+            <span className="font-medium">
+              Include companion vision projector (<code className="font-mono">mmproj</code>)
+            </span>
+          </label>
+          {includeMmproj && (
+            <select
+              value={mmprojFilename}
+              onChange={(e) => setMmprojFilename(e.target.value)}
+              disabled={downloading}
+              className="px-2 py-1 text-[11px] rounded border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200"
+            >
+              {mmprojFiles.map((m) => (
+                <option key={m.filename} value={m.filename}>
+                  {m.filename} ({m.size_gb} GB)
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      )}
 
       {/* Import Local .gguf from Disk */}
       <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 flex items-end gap-2">

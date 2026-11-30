@@ -149,8 +149,11 @@ async def create_persona(
     """Create a new persona instance"""
     try:
         # Validate that the persona type exists
-        # First try by string ID field, then by ObjectId
+        # First try by string ID field, then by ObjectId (accept mcp_server alias for mcp)
+        lookup_type_id = "mcp" if persona.persona_type_id == "mcp_server" else persona.persona_type_id
         persona_type = await persona_type_repo.get_by_string_id(persona.persona_type_id)
+        if persona_type is None and lookup_type_id != persona.persona_type_id:
+            persona_type = await persona_type_repo.get_by_string_id(lookup_type_id)
         if persona_type is None:
             try:
                 persona_type = await persona_type_repo.get_by_id(persona.persona_type_id)
@@ -305,9 +308,28 @@ async def test_connection(request: TestConnectionRequest):
 
         # --- MCP Server persona type ---
         if "mcp" in persona_type_lower:
-            endpoint_url = request.credentials.get("endpoint_url", "")
-            if not endpoint_url:
-                return {"success": False, "error": "MCP Server endpoint URL is required"}
+            transport = str(request.credentials.get("transport") or "").strip().lower()
+            if transport == "streamable_http":
+                transport = "streamable-http"
+            if transport and transport not in ("stdio", "sse", "streamable-http"):
+                return {
+                    "success": False,
+                    "error": f"Unsupported MCP transport '{transport}'. Supported: stdio, sse, streamable-http",
+                }
+
+            command = str(request.credentials.get("command") or "").strip()
+            server_url = str(request.credentials.get("server_url") or "").strip()
+            endpoint_url = str(
+                request.credentials.get("endpoint_url")
+                or request.credentials.get("url")
+                or ""
+            ).strip()
+
+            if not (command or server_url or endpoint_url):
+                return {
+                    "success": False,
+                    "error": "MCP Server requires either command (stdio), server_url, or endpoint_url",
+                }
 
             from services.tools.mcp_tools import MCPTools
             mcp = MCPTools(persona_id=f"test-{uuid.uuid4()}", credentials=request.credentials)

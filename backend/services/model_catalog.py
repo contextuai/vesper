@@ -833,7 +833,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "size_gb": 0.5,
         "ram_required_gb": 1,
         "ram_recommended_gb": 2,
-        "categories": ["general", "reasoning"],
+        "categories": ["general", "reasoning", "vision"],
         "description": "Ultra-tiny with thinking mode + vision. Runs on anything. Great for fast triage.",
         "quantization": "Q4_K_M",
         "context_window": 262144,
@@ -844,6 +844,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "fast",
         "hf_repo": "unsloth/Qwen3.5-0.8B-GGUF",
         "hf_filename": "Qwen3.5-0.8B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
     {
@@ -856,7 +857,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "size_gb": 1.3,
         "ram_required_gb": 2,
         "ram_recommended_gb": 4,
-        "categories": ["general", "reasoning", "multilingual"],
+        "categories": ["general", "reasoning", "multilingual", "vision"],
         "description": "Compact thinking model with vision and 256K context. Ideal for lightweight agents.",
         "quantization": "Q4_K_M",
         "context_window": 262144,
@@ -867,6 +868,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "fast",
         "hf_repo": "unsloth/Qwen3.5-2B-GGUF",
         "hf_filename": "Qwen3.5-2B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
     {
@@ -890,6 +892,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "fast",
         "hf_repo": "unsloth/Qwen3.5-4B-GGUF",
         "hf_filename": "Qwen3.5-4B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
     {
@@ -913,6 +916,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "fast",
         "hf_repo": "unsloth/Qwen3.5-9B-GGUF",
         "hf_filename": "Qwen3.5-9B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
     {
@@ -936,6 +940,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "medium",
         "hf_repo": "unsloth/Qwen3.5-27B-GGUF",
         "hf_filename": "Qwen3.5-27B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
     {
@@ -959,6 +964,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "fast",
         "hf_repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
         "hf_filename": "Qwen3.5-35B-A3B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
 ]

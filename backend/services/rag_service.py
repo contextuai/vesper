@@ -372,9 +372,14 @@ class RAGService:
         top_k: int = 5,
         budget_ratio: float = 0.5,
         alpha: float = 0.6,
+        max_tokens: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Inject entire KB when within token budget; otherwise fall back to hybrid RAG."""
-        budget = max(0, int(n_ctx * budget_ratio))
+        budget = (
+            max(0, int(max_tokens))
+            if max_tokens is not None
+            else max(0, int(n_ctx * budget_ratio))
+        )
         chunks = await self.chunk_repo.list_for_kb(kb_id)
         chunks_sorted = sorted(
             chunks,
@@ -451,8 +456,35 @@ class RAGService:
             mode="hybrid",
             alpha=alpha,
         )
+        # Enforce token budget in hybrid_rag fallback so top_k never overflows small n_ctx (e.g. 512/4096)
+        cap: Optional[int] = (
+            max(0, int(max_tokens))
+            if max_tokens is not None
+            else (budget if budget >= 100 else None)
+        )
+        picked_citations: List[Dict[str, Any]] = []
+        if cap is not None:
+            used_tokens = 0
+            for c in raw_citations:
+                excerpt = str(c.get("excerpt") or "")
+                toks = estimate_tokens(excerpt)
+                if picked_citations and used_tokens + toks > cap:
+                    continue
+                if not picked_citations and cap > 0 and toks > cap:
+                    max_chars = max(1, cap * 4)
+                    c = {**c, "excerpt": excerpt[:max_chars]}
+                    toks = estimate_tokens(c["excerpt"])
+                elif not picked_citations and cap <= 0:
+                    break
+                picked_citations.append(c)
+                used_tokens += toks
+                if used_tokens >= cap:
+                    break
+        else:
+            picked_citations = raw_citations
+
         citations = [
-            {"index": i, **c} for i, c in enumerate(raw_citations, start=1)
+            {"index": i, **c} for i, c in enumerate(picked_citations, start=1)
         ]
         return {
             "mode": "hybrid_rag",
@@ -542,9 +574,14 @@ def build_attached_files_context(
     n_ctx: int = 8192,
     budget_ratio: float = 0.5,
     top_k: int = 6,
+    max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Smart-inject ad-hoc attached files whole or via chunked BM25 within budget."""
-    budget = max(0, int(n_ctx * budget_ratio))
+    budget = (
+        max(0, int(max_tokens))
+        if max_tokens is not None
+        else max(0, int(n_ctx * budget_ratio))
+    )
     normalized: List[Dict[str, Any]] = []
     for idx, item in enumerate(file_items or []):
         text = (item.get("text") or "").strip()

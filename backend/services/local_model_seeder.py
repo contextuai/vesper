@@ -72,6 +72,8 @@ async def sync_local_models_to_db(db) -> int:
         gguf_files.extend(chat_dir.glob("*.gguf"))
 
     for f in gguf_files:
+        if "mmproj" in f.name.lower():
+            continue
         catalog_entry = filename_to_catalog.get(f.name.lower())
 
         if catalog_entry:
@@ -124,7 +126,14 @@ async def sync_local_models_to_db(db) -> int:
 
 def _catalog_to_model_doc(entry: Dict, file_path: str) -> Dict[str, Any]:
     """Convert a catalog entry + file path into a MongoDB model document."""
+    from services.gguf_inspector import find_matching_mmproj
+
     model_id = f"local:{entry['id']}"
+    cfg_mmproj_fn = entry.get("mmproj_filename")
+    mmproj_path = find_matching_mmproj(file_path, mmproj_filename=cfg_mmproj_fn)
+    mmproj_filename = Path(mmproj_path).name if mmproj_path else cfg_mmproj_fn
+    supports_vision = bool(mmproj_path) or bool(entry.get("supports_vision", False))
+
     return {
         "id": model_id,
         "name": f"{entry['name']} (Local)",
@@ -137,7 +146,7 @@ def _catalog_to_model_doc(entry: Dict, file_path: str) -> Dict[str, Any]:
         "input_cost": 0,
         "output_cost": 0,
         "context_window": entry["context_window"],
-        "supports_vision": entry.get("supports_vision", False),
+        "supports_vision": supports_vision,
         "supports_function_calling": entry.get("supports_tools", False),
         "model_metadata": {
             "runtime": "llama-cpp",
@@ -151,6 +160,8 @@ def _catalog_to_model_doc(entry: Dict, file_path: str) -> Dict[str, Any]:
             "chat_template": entry.get("chat_template", "chatml"),
             "hf_repo": entry["hf_repo"],
             "hf_filename": entry["hf_filename"],
+            "mmproj_filename": mmproj_filename,
+            "mmproj_path": mmproj_path,
         },
     }
 
@@ -217,6 +228,7 @@ def _unknown_gguf_to_model_doc(file_path: Path) -> Dict[str, Any]:
             "chat_template": inspected.get("chat_template") or "chatml",
             "hf_repo": None,
             "hf_filename": file_path.name,
+            "mmproj_filename": inspected.get("mmproj_filename"),
             "mmproj_path": inspected.get("mmproj_path"),
         },
     }

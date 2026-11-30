@@ -10,7 +10,7 @@ import { Cpu, Zap, AlertTriangle, Loader2, CheckCircle2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ChatMessage } from "@/types/chat";
 import type { ModelConfig } from "@/lib/api/models-client";
-import { getLoadedModel, preloadLocalModel } from "@/lib/api/local-models-client";
+import { getLoadedModel, preloadLocalModel, type LoadedModelStatus } from "@/lib/api/local-models-client";
 
 interface ContextMeterProps {
   messages: ChatMessage[];
@@ -36,7 +36,7 @@ export function ContextMeter({
   draftInput,
   selectedModel,
 }: ContextMeterProps) {
-  const [loadedModelId, setLoadedModelId] = useState<string | null>(null);
+  const [loadedStatus, setLoadedStatus] = useState<LoadedModelStatus | null>(null);
   const [preloading, setPreloading] = useState(false);
 
   const isLocal = useMemo(() => {
@@ -50,16 +50,29 @@ export function ContextMeter({
 
   useEffect(() => {
     let mounted = true;
-    if (!isLocal) return;
+    if (!isLocal) {
+      setLoadedStatus(null);
+      return;
+    }
     getLoadedModel()
       .then((res) => {
-        if (mounted) setLoadedModelId(res.model_id ?? null);
+        if (mounted) setLoadedStatus(res);
       })
       .catch(() => {});
     return () => {
       mounted = false;
     };
   }, [isLocal, selectedModel?.id, messages.length]);
+
+  const cleanSelectedId = selectedModel?.id.replace(/^local:/, "") ?? "";
+  const loadedModelId = loadedStatus?.model_id ?? null;
+  const isWarm =
+    isLocal &&
+    !!loadedStatus?.loaded &&
+    !!loadedModelId &&
+    (loadedModelId === cleanSelectedId ||
+      loadedModelId === selectedModel?.id ||
+      cleanSelectedId.includes(loadedModelId));
 
   const usedTokens = useMemo(() => {
     let total = estimateTokens(draftInput);
@@ -73,32 +86,38 @@ export function ContextMeter({
   }, [messages, draftInput]);
 
   const maxContext = useMemo(() => {
+    if (isWarm && loadedStatus?.n_ctx && loadedStatus.n_ctx > 0) {
+      return loadedStatus.n_ctx;
+    }
     const raw =
       (selectedModel as unknown as { context_window?: number })?.context_window ||
       (selectedModel as unknown as { max_tokens?: number })?.max_tokens ||
       32768;
-    return raw >= 2048 ? raw : 32768;
-  }, [selectedModel]);
+    const numeric = Number(raw);
+    return Number.isFinite(numeric) && numeric >= 256 ? numeric : 32768;
+  }, [isWarm, loadedStatus?.n_ctx, selectedModel]);
 
   const ratio = Math.min(1, usedTokens / maxContext);
   const pct = Math.round(ratio * 100);
   const isNearLimit = ratio >= 0.8;
   const isWarning = ratio >= 0.6 && ratio < 0.8;
-
-  const cleanSelectedId = selectedModel?.id.replace(/^local:/, "") ?? "";
-  const isWarm =
-    isLocal &&
-    !!loadedModelId &&
-    (loadedModelId === cleanSelectedId ||
-      loadedModelId === selectedModel?.id ||
-      cleanSelectedId.includes(loadedModelId));
+  const isCpuFallback = Boolean(isWarm && loadedStatus?.cpu_fallback);
 
   const handlePreload = async () => {
     if (!selectedModel || preloading) return;
     setPreloading(true);
     try {
       const res = await preloadLocalModel(selectedModel.id);
-      setLoadedModelId(res.model_id || cleanSelectedId);
+      const fresh = await getLoadedModel().catch(() => null);
+      if (fresh) {
+        setLoadedStatus(fresh);
+      } else {
+        setLoadedStatus({
+          loaded: true,
+          model_id: res.model_id || cleanSelectedId,
+          n_ctx: res.context_window,
+        });
+      }
     } catch {
       // ignore if llama-cpp not installed in test env
     } finally {
@@ -145,6 +164,22 @@ export function ContextMeter({
         </button>
       )}
 
+      {/* CPU Fallback Badge */}
+      {isCpuFallback && (
+        <span
+          data-testid="cpu-fallback-badge"
+          title={
+            loadedStatus?.fallback_reason
+              ? `CPU Fallback: ${loadedStatus.fallback_reason}`
+              : "GPU offload failed or was unavailable — running on CPU"
+          }
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-500/30"
+        >
+          <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
+          <span>CPU Fallback</span>
+        </span>
+      )}
+
       {/* Context Window Usage Pill */}
       <div
         className={cn(
@@ -156,6 +191,10 @@ export function ContextMeter({
               : "bg-neutral-50 dark:bg-neutral-800/80 text-neutral-600 dark:text-neutral-400 border-neutral-200 dark:border-neutral-700"
         )}
         title={`Estimated context usage: ~${usedTokens.toLocaleString()} of ${maxContext.toLocaleString()} tokens (${pct}%).${
+          loadedStatus?.n_ctx_reduced
+            ? " Context window was reduced during model load to fit available memory."
+            : ""
+        }${
           isNearLimit
             ? " Context window is over 80% full — older messages may be truncated."
             : ""

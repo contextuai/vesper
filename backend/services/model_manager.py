@@ -143,10 +143,12 @@ class ModelManager:
         chat_dir = models_path / "chat"
         if chat_dir.exists():
             gguf_files.extend(sorted(chat_dir.glob("*.gguf")))
-        # Dedupe by filename (prefer root over chat/)
+        # Dedupe by filename (prefer root over chat/), excluding companion mmproj projectors
         seen: set = set()
         unique_files = []
         for f in gguf_files:
+            if "mmproj" in f.name.lower():
+                continue
             if f.name.lower() not in seen:
                 seen.add(f.name.lower())
                 unique_files.append(f)
@@ -247,6 +249,35 @@ class ModelManager:
 
     # ── Download ────────────────────────────────────────────────────────────
 
+    async def _resolve_mmproj_for_entry(
+        self,
+        entry: Dict[str, Any],
+        repo_id: str,
+        download_url: Optional[str],
+        hf_token: Optional[str],
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Return ``(mmproj_filename, mmproj_sha256)`` from catalog entry or HF discovery."""
+        mmproj_fn = (entry.get("mmproj_filename") or "").strip() or None
+        mmproj_sha = (entry.get("mmproj_sha256") or "").strip().lower() or None
+        if mmproj_sha and mmproj_sha.startswith("sha256:"):
+            mmproj_sha = mmproj_sha[7:].strip() or None
+
+        if not mmproj_fn and entry.get("supports_vision") and not download_url and repo_id != "enterprise":
+            try:
+                from services.hf_hub_discovery import list_hf_repo_gguf_files
+
+                repo_info = await list_hf_repo_gguf_files(repo_id, hf_token=hf_token)
+                mmproj_fn = (repo_info.get("recommended_mmproj") or "").strip() or None
+                if mmproj_fn and not mmproj_sha:
+                    for mf in repo_info.get("mmproj_files") or []:
+                        if mf.get("filename") == mmproj_fn and mf.get("sha256"):
+                            mmproj_sha = str(mf["sha256"]).strip().lower()
+                            break
+            except Exception as exc:
+                logger.debug("HF mmproj discovery skipped for %s: %s", repo_id, exc)
+
+        return mmproj_fn, mmproj_sha
+
     async def download_model(
         self, model_id: str, hf_token: Optional[str] = None
     ) -> AsyncGenerator[Dict[str, Any], None]:
@@ -262,8 +293,13 @@ class ModelManager:
         filename = entry["hf_filename"]
         download_url = (entry.get("download_url") or "").strip() or None
         dest_path = os.path.join(self.models_dir, filename)
+        mmproj_fn, mmproj_sha = await self._resolve_mmproj_for_entry(
+            entry, repo_id, download_url, hf_token
+        )
+        mmproj_dest = os.path.join(self.models_dir, mmproj_fn) if mmproj_fn else None
 
         if os.path.isfile(dest_path):
+            expected_sha = None
             try:
                 from services.enterprise_policy import (
                     ModelIntegrityError,
@@ -285,17 +321,39 @@ class ModelManager:
             except Exception:
                 pass
 
-            size = os.path.getsize(dest_path)
-            logger.info("Model %s already exists at %s (%.2f GB)", model_id, dest_path, size / (1024**3))
-            yield {
-                "status": "done",
-                "path": dest_path,
-                "completed": size,
-                "total": size,
-                "percent": 100.0,
-                "already_exists": True,
-            }
-            return
+            if mmproj_dest and os.path.isfile(mmproj_dest) and mmproj_sha:
+                try:
+                    from services.enterprise_policy import ModelIntegrityError, verify_gguf_sha256
+                    verify_gguf_sha256(mmproj_dest, mmproj_sha, require_checksum=False)
+                except ModelIntegrityError as exc:
+                    try:
+                        os.unlink(mmproj_dest)
+                    except OSError:
+                        pass
+                    self._audit_integrity_failed(model_id, mmproj_dest, str(exc), mmproj_sha)
+                    yield {"status": "error", "detail": str(exc)}
+                    return
+                except Exception:
+                    pass
+
+            mmproj_missing = bool(mmproj_fn and mmproj_dest and not os.path.isfile(mmproj_dest))
+            if not mmproj_missing:
+                size = os.path.getsize(dest_path)
+                logger.info("Model %s already exists at %s (%.2f GB)", model_id, dest_path, size / (1024**3))
+                yield {
+                    "status": "done",
+                    "path": dest_path,
+                    "completed": size,
+                    "total": size,
+                    "percent": 100.0,
+                    "already_exists": True,
+                }
+                return
+            logger.info(
+                "Main GGUF for %s exists, but companion mmproj '%s' is missing — downloading projector",
+                model_id,
+                mmproj_fn,
+            )
 
         egress_target = download_url or f"https://huggingface.co/{repo_id}"
         if egress_target.startswith(("http://", "https://")):
@@ -373,7 +431,14 @@ class ModelManager:
 
         try:
             async for event in self._run_and_stream(
-                repo_id, filename, model_id, dest_path, hf_token=hf_token, download_url=download_url
+                repo_id,
+                filename,
+                model_id,
+                dest_path,
+                hf_token=hf_token,
+                download_url=download_url,
+                mmproj_filename=mmproj_fn,
+                mmproj_sha256=mmproj_sha,
             ):
                 yield event
         except Exception as exc:
@@ -452,6 +517,8 @@ class ModelManager:
         dest_path: str,
         hf_token: Optional[str] = None,
         download_url: Optional[str] = None,
+        mmproj_filename: Optional[str] = None,
+        mmproj_sha256: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Run the blocking downloader in a thread and yield its progress events."""
         import queue as _queue
@@ -461,7 +528,14 @@ class ModelManager:
         download_future = loop.run_in_executor(
             None,
             self._download_files,
-            repo_id, filename, model_id, progress_queue, hf_token, download_url,
+            repo_id,
+            filename,
+            model_id,
+            progress_queue,
+            hf_token,
+            download_url,
+            mmproj_filename,
+            mmproj_sha256,
         )
         # The worker checks the cancel flag between chunks, so it always
         # terminates; clear its slot whenever it does (including after the
@@ -507,6 +581,8 @@ class ModelManager:
         progress_queue,
         hf_token: Optional[str] = None,
         download_url: Optional[str] = None,
+        mmproj_filename: Optional[str] = None,
+        mmproj_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Blocking download via plain HTTPS GET from enterprise mirror or HuggingFace (runs in thread).
 
@@ -554,10 +630,17 @@ class ModelManager:
             else:
                 filenames = [filename]
 
-            # Check if catalog entry specifies a paired multimodal projector (mmproj)
-            mmproj_fn = entry.get("mmproj_filename") if entry else None
+            # Check if catalog entry or caller specifies a paired multimodal projector (mmproj)
+            mmproj_fn = (
+                (mmproj_filename or (entry.get("mmproj_filename") if entry else None) or "")
+                .strip()
+                or None
+            )
             if mmproj_fn and mmproj_fn not in filenames:
                 filenames.append(mmproj_fn)
+
+            mmproj_dest: Optional[str] = os.path.join(self.models_dir, mmproj_fn) if mmproj_fn else None
+            newly_downloaded_paths: List[str] = []
 
             # Support local file:// URI or filesystem path for air-gapped enterprise mirrors
             if download_url and not is_http_source:
@@ -573,6 +656,7 @@ class ModelManager:
                 shutil.copy2(src_path, dest)
                 total_size = os.path.getsize(dest)
                 downloaded_paths = [dest]
+                newly_downloaded_paths = [dest]
             else:
                 session = requests.Session()
                 parsed_target = urlparse(egress_target)
@@ -587,12 +671,17 @@ class ModelManager:
 
                 # Resolve sizes up front for overall progress + disk-space check
                 jobs = []  # (url, dest_path, size_or_None)
+                all_dests = []
                 for name in filenames:
+                    dest_item = os.path.join(self.models_dir, name)
+                    all_dests.append(dest_item)
+                    # Skip files already fully present on disk (e.g. main GGUF exists, only mmproj missing)
+                    if os.path.isfile(dest_item) and not os.path.isfile(dest_item + ".part"):
+                        continue
                     if download_url and name == filename:
                         url = download_url
                     else:
                         url = f"https://huggingface.co/{repo_id}/resolve/main/{quote(name)}"
-                    dest = os.path.join(self.models_dir, name)
                     size = None
                     try:
                         head = session.head(url, allow_redirects=True, timeout=30)
@@ -604,7 +693,7 @@ class ModelManager:
                                 return {"error": err}
                     except requests.RequestException:
                         pass  # let the GET below surface the real error
-                    jobs.append((url, dest, size))
+                    jobs.append((url, dest_item, size))
 
                 total_bytes = sum(s for (_u, _d, s) in jobs if s) or None
                 if total_bytes:
@@ -622,18 +711,19 @@ class ModelManager:
                         )}
 
                 completed_offset = 0
-                for url, dest, _size in jobs:
+                for url, dest_item, _size in jobs:
                     result = self._stream_one(
-                        session, url, dest, model_id, progress_queue,
+                        session, url, dest_item, model_id, progress_queue,
                         completed_offset, total_bytes,
                     )
                     if result.get("cancelled") or result.get("error"):
                         return result
                     completed_offset += result["size"]
+                    newly_downloaded_paths.append(dest_item)
 
-                dest = jobs[0][1]
-                downloaded_paths = [d for (_u, d, _s) in jobs]
-                total_size = sum(os.path.getsize(d) for d in downloaded_paths)
+                dest = all_dests[0]
+                downloaded_paths = all_dests
+                total_size = sum(os.path.getsize(d) for d in downloaded_paths if os.path.isfile(d))
 
             # Verify SHA-256 checksum against catalog entry / enterprise policy
             from services.enterprise_policy import (
@@ -648,8 +738,17 @@ class ModelManager:
             )
             try:
                 verification = verify_gguf_sha256(dest, expected_sha256)
+                expected_mmproj_sha = (
+                    (mmproj_sha256 or (entry.get("mmproj_sha256") if entry else None) or "")
+                    .strip()
+                    .lower()
+                )
+                if expected_mmproj_sha.startswith("sha256:"):
+                    expected_mmproj_sha = expected_mmproj_sha[7:].strip()
+                if expected_mmproj_sha and mmproj_dest and os.path.isfile(mmproj_dest):
+                    verify_gguf_sha256(mmproj_dest, expected_mmproj_sha, require_checksum=False)
             except ModelIntegrityError as exc:
-                for p in downloaded_paths:
+                for p in newly_downloaded_paths:
                     try:
                         if os.path.isfile(p):
                             os.unlink(p)
@@ -811,44 +910,105 @@ class ModelManager:
 
     # ── Delete ──────────────────────────────────────────────────────────────
 
+    def _is_mmproj_shared(self, mmproj_name: str, deleting_paths: set) -> bool:
+        """Return True if another installed model (outside ``deleting_paths``) still uses ``mmproj_name``."""
+        from .model_catalog import LOCAL_MODEL_CATALOG
+        from .gguf_inspector import find_matching_mmproj
+        from .local_model_seeder import _strip_vendor_prefix
+
+        filename_to_catalog = {}
+        for cat in LOCAL_MODEL_CATALOG:
+            fn = cat["hf_filename"].lower()
+            filename_to_catalog[fn] = cat
+            stripped = _strip_vendor_prefix(fn)
+            if stripped != fn:
+                filename_to_catalog[stripped] = cat
+
+        for item in self.list_installed():
+            item_path = Path(item["path"]).resolve()
+            if item_path in deleting_paths:
+                continue
+            cat = filename_to_catalog.get(Path(item["filename"]).name.lower())
+            if cat and (cat.get("mmproj_filename") or "").strip().lower() == mmproj_name.lower():
+                return True
+            matched = find_matching_mmproj(item_path)
+            if matched and Path(matched).name.lower() == mmproj_name.lower():
+                return True
+        return False
+
     def delete_model(self, model_id: str) -> Dict[str, Any]:
-        """Delete a downloaded model file."""
+        """Delete a downloaded model file along with any shards and unshared companion mmproj."""
         from .model_catalog import get_model
+        from .gguf_inspector import find_matching_mmproj
 
         entry = get_model(model_id)
         if not entry:
+            model_path = None
             for m in self.list_installed():
                 if m["id"] == model_id:
-                    path = m["path"]
-                    os.remove(path)
-                    return {"status": "deleted", "model_id": model_id, "path": path}
-            return {"status": "error", "detail": f"Model '{model_id}' not found"}
+                    model_path = m["path"]
+                    break
+            if not model_path:
+                return {"status": "error", "detail": f"Model '{model_id}' not found"}
+        else:
+            model_path = self.get_model_path(model_id)
+            if not model_path:
+                return {"status": "error", "detail": f"Model '{model_id}' is not installed"}
 
-        model_path = self.get_model_path(model_id)
-        if not model_path:
-            return {"status": "error", "detail": f"Model '{model_id}' is not installed"}
         path = Path(model_path)
+        targets: List[Path] = []
+        if self._is_sharded_filename(path.name):
+            targets.extend(sorted(path.parent.glob(self._shard_pattern(path.name))))
+        if path not in targets:
+            targets.append(path)
 
-        freed_gb = round(path.stat().st_size / (1024 ** 3), 2)
-        os.remove(path)
-        logger.info("Deleted model: %s (freed %.2f GB)", path, freed_gb)
+        deleting_resolved = {p.resolve() for p in targets}
+        cfg_mmproj = (entry.get("mmproj_filename") or "").strip() if entry else None
+        mmproj_match = find_matching_mmproj(path, mmproj_filename=cfg_mmproj or None)
+        if mmproj_match:
+            mmproj_path = Path(mmproj_match)
+            if mmproj_path.is_file() and not self._is_mmproj_shared(mmproj_path.name, deleting_resolved):
+                targets.append(mmproj_path)
+
+        freed_bytes = 0
+        deleted_paths: List[str] = []
+        for target in targets:
+            if target.is_file() or target.is_symlink():
+                try:
+                    freed_bytes += target.stat().st_size
+                except OSError:
+                    pass
+                os.remove(target)
+                deleted_paths.append(str(target))
+            part = Path(str(target) + ".part")
+            if part.is_file():
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+
+        freed_gb = round(freed_bytes / (1024 ** 3), 2)
+        logger.info("Deleted model: %s (%d file(s), freed %.2f GB)", path, len(deleted_paths), freed_gb)
 
         return {
             "status": "deleted",
             "model_id": model_id,
+            "path": str(path),
+            "deleted_files": deleted_paths,
             "freed_gb": freed_gb,
         }
 
     # ── Disk usage ──────────────────────────────────────────────────────────
 
     def get_disk_usage(self) -> Dict[str, Any]:
-        """Report total disk space used by downloaded models."""
+        """Report total disk space used by downloaded models (excluding mmproj from count)."""
         models_path = Path(self.models_dir)
         if not models_path.exists():
             return {"models_gb": 0, "model_count": 0, "disk_free_gb": 0, "disk_total_gb": 0}
 
-        total = sum(f.stat().st_size for f in models_path.glob("*.gguf"))
-        count = len(list(models_path.glob("*.gguf")))
+        gguf_files = list(models_path.glob("*.gguf"))
+        total = sum(f.stat().st_size for f in gguf_files)
+        count = sum(1 for f in gguf_files if "mmproj" not in f.name.lower())
 
         disk = shutil.disk_usage(self.models_dir)
         return {
@@ -861,12 +1021,19 @@ class ModelManager:
     # ── Custom model download & local import ────────────────────────────────
 
     async def download_custom(
-        self, hf_repo: str, hf_filename: str, hf_token: Optional[str] = None
+        self,
+        hf_repo: str,
+        hf_filename: str,
+        hf_token: Optional[str] = None,
+        mmproj_filename: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """Download any GGUF file from HuggingFace by repo + filename."""
+        """Download any GGUF file from HuggingFace by repo + filename (and optional mmproj)."""
         dest_path = os.path.join(self.models_dir, hf_filename)
+        mmproj_fn = (mmproj_filename or "").strip() or None
+        mmproj_dest = os.path.join(self.models_dir, mmproj_fn) if mmproj_fn else None
+        mmproj_missing = bool(mmproj_fn and mmproj_dest and not os.path.isfile(mmproj_dest))
 
-        if os.path.isfile(dest_path):
+        if os.path.isfile(dest_path) and not mmproj_missing:
             size = os.path.getsize(dest_path)
             yield {"status": "done", "path": dest_path, "completed": size, "total": size, "percent": 100.0}
             return
@@ -890,7 +1057,12 @@ class ModelManager:
 
         try:
             async for event in self._run_and_stream(
-                hf_repo, hf_filename, model_id, dest_path, hf_token=hf_token
+                hf_repo,
+                hf_filename,
+                model_id,
+                dest_path,
+                hf_token=hf_token,
+                mmproj_filename=mmproj_fn,
             ):
                 yield event
         except Exception as exc:

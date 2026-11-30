@@ -138,6 +138,7 @@ class ToolRegistry:
             "gitlab_scm": SCMTools,
 
             # MCP Server
+            "mcp": MCPTools,
             "mcp_server": MCPTools,
 
             # Communication - Email

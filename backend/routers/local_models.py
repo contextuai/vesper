@@ -7,11 +7,13 @@ models, and manage installed models. Desktop-only (protected by sidecar token
 middleware when configured).
 """
 
+import hmac
 import json
 import logging
 import os
+import secrets
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -50,6 +52,7 @@ class DownloadRequest(BaseModel):
 class CustomDownloadRequest(BaseModel):
     hf_repo: str
     hf_filename: str
+    mmproj_filename: Optional[str] = None
 
 
 class CancelRequest(BaseModel):
@@ -68,7 +71,8 @@ class CatalogRefreshRequest(BaseModel):
 
 
 class ServerConfigRequest(BaseModel):
-    enabled: bool
+    enabled: Optional[bool] = None
+    require_auth: Optional[bool] = None
 
 
 class RuntimeInstallRequest(BaseModel):
@@ -85,34 +89,99 @@ def _developer_settings_path() -> Path:
     return Path.home() / ".contextuai-solo" / "data" / "developer_settings.json"
 
 
-def is_local_server_enabled() -> bool:
-    """Return whether the OpenAI-compatible /v1 local server is enabled (default True)."""
+def _read_developer_settings() -> Dict[str, object]:
     path = _developer_settings_path()
     try:
         if path.is_file():
             data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and "local_server_enabled" in data:
-                return bool(data["local_server_enabled"])
+            if isinstance(data, dict):
+                return data
     except Exception as exc:
         logger.warning("Failed to read developer settings from %s: %s", path, exc)
+    return {}
+
+
+def _write_developer_settings(payload: Dict[str, object]) -> None:
+    path = _developer_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _mask_api_key(api_key: Optional[str]) -> Optional[str]:
+    if not api_key:
+        return None
+    if len(api_key) <= 12:
+        return "***"
+    return f"{api_key[:8]}...{api_key[-4:]}"
+
+
+def is_local_server_enabled() -> bool:
+    """Return whether the OpenAI-compatible /v1 local server is enabled (default True)."""
+    data = _read_developer_settings()
+    if "local_server_enabled" in data:
+        return bool(data["local_server_enabled"])
     return True
 
 
 def set_local_server_enabled(enabled: bool) -> bool:
     """Persist the local_server_enabled toggle to developer_settings.json."""
-    path = _developer_settings_path()
-    payload: dict = {}
-    try:
-        if path.is_file():
-            existing = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(existing, dict):
-                payload = existing
-    except Exception:
-        payload = {}
+    payload = _read_developer_settings()
     payload["local_server_enabled"] = bool(enabled)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    _write_developer_settings(payload)
     return bool(enabled)
+
+
+def get_v1_auth_config() -> Dict[str, object]:
+    """Return optional Bearer auth configuration for ``/v1/*`` endpoints."""
+    data = _read_developer_settings()
+    raw_key = data.get("v1_api_key")
+    api_key = str(raw_key).strip() if isinstance(raw_key, str) and raw_key.strip() else None
+    return {
+        "require_auth": bool(data.get("v1_require_auth", False)),
+        "api_key": api_key,
+    }
+
+
+def set_v1_auth_config(
+    require_auth: Optional[bool] = None,
+    api_key: Optional[str] = None,
+) -> Dict[str, object]:
+    """Persist optional ``/v1/*`` Bearer auth settings to developer_settings.json."""
+    payload = _read_developer_settings()
+    if require_auth is not None:
+        payload["v1_require_auth"] = bool(require_auth)
+        if bool(require_auth) and not payload.get("v1_api_key") and api_key is None:
+            payload["v1_api_key"] = f"vsp_{secrets.token_hex(16)}"
+    if api_key is not None:
+        payload["v1_api_key"] = api_key
+    _write_developer_settings(payload)
+    return get_v1_auth_config()
+
+
+def rotate_v1_api_key() -> str:
+    """Generate and persist a fresh ``vsp_<32 hex>`` Bearer token for ``/v1/*``."""
+    new_key = f"vsp_{secrets.token_hex(16)}"
+    payload = _read_developer_settings()
+    payload["v1_api_key"] = new_key
+    _write_developer_settings(payload)
+    return new_key
+
+
+def verify_v1_bearer_token(auth_header: Optional[str]) -> bool:
+    """Verify an Authorization Bearer header against the configured /v1 key."""
+    cfg = get_v1_auth_config()
+    if not cfg.get("require_auth"):
+        return True
+    expected = cfg.get("api_key")
+    if not expected or not isinstance(expected, str):
+        return True
+    header = (auth_header or "").strip()
+    if not header.lower().startswith("bearer "):
+        return False
+    provided = header[7:].strip()
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, expected)
 
 
 async def _resolve_hf_token() -> Optional[str]:
@@ -350,7 +419,10 @@ async def download_custom_model(request: CustomDownloadRequest):
 
     async def event_stream():
         async for progress in model_manager.download_custom(
-            request.hf_repo, request.hf_filename, hf_token=hf_token
+            request.hf_repo,
+            request.hf_filename,
+            hf_token=hf_token,
+            mmproj_filename=request.mmproj_filename,
         ):
             yield f"data: {json.dumps(progress)}\n\n"
             if progress.get("status") == "done":
@@ -413,25 +485,61 @@ async def get_local_server_stats():
     }
 
 
-@router.get("/server-config")
-async def get_local_server_config():
-    """Return whether the local OpenAI-compatible /v1 server is enabled."""
+def _build_server_config_payload() -> Dict[str, object]:
     enabled = is_local_server_enabled()
+    auth_cfg = get_v1_auth_config()
+    api_key = auth_cfg.get("api_key")
+    api_key_str = str(api_key) if isinstance(api_key, str) else None
     return {
         "enabled": enabled,
         "server_enabled": enabled,
         "endpoint_base": _DEFAULT_V1_ENDPOINT_BASE,
+        "require_auth": bool(auth_cfg.get("require_auth", False)),
+        "has_api_key": bool(api_key_str),
+        "api_key_masked": _mask_api_key(api_key_str),
     }
+
+
+@router.get("/server-config")
+async def get_local_server_config():
+    """Return local OpenAI /v1 server configuration (enabled state + masked auth info)."""
+    return _build_server_config_payload()
 
 
 @router.post("/server-config")
 async def update_local_server_config(request: ServerConfigRequest):
-    """Enable or disable the local OpenAI-compatible /v1 server."""
-    enabled = set_local_server_enabled(request.enabled)
+    """Enable/disable the local OpenAI /v1 server or toggle optional Bearer auth."""
+    if request.enabled is not None:
+        set_local_server_enabled(request.enabled)
+    if request.require_auth is not None:
+        set_v1_auth_config(require_auth=request.require_auth)
+    return _build_server_config_payload()
+
+
+@router.get("/server-config/key")
+async def get_local_server_api_key():
+    """Return the full local /v1 Bearer key (protected by sidecar auth on /api/v1/*)."""
+    auth_cfg = get_v1_auth_config()
+    api_key = auth_cfg.get("api_key")
+    api_key_str = str(api_key) if isinstance(api_key, str) else None
     return {
-        "enabled": enabled,
-        "server_enabled": enabled,
-        "endpoint_base": _DEFAULT_V1_ENDPOINT_BASE,
+        "api_key": api_key_str,
+        "has_api_key": bool(api_key_str),
+        "api_key_masked": _mask_api_key(api_key_str),
+        "require_auth": bool(auth_cfg.get("require_auth", False)),
+    }
+
+
+@router.post("/server-config/rotate-key")
+async def rotate_local_server_api_key():
+    """Generate and persist a new ``vsp_<32 hex>`` Bearer token for ``/v1/*``."""
+    new_key = rotate_v1_api_key()
+    auth_cfg = get_v1_auth_config()
+    return {
+        "api_key": new_key,
+        "has_api_key": True,
+        "api_key_masked": _mask_api_key(new_key),
+        "require_auth": bool(auth_cfg.get("require_auth", False)),
     }
 
 

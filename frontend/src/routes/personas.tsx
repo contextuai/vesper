@@ -129,10 +129,13 @@ const QUICK_START_PRESETS: Array<{
     form: {
       name: "Local Filesystem MCP",
       description: "Read & inspect files in your workspace via the Model Context Protocol",
-      type: "mcp_server",
+      type: "mcp",
       category: "Technical",
       system_prompt: "Use the attached MCP filesystem tools to inspect files accurately before answering.",
       credentials: {
+        transport: "stdio",
+        command: "npx",
+        args: "-y @modelcontextprotocol/server-filesystem ./",
         server_url: "npx -y @modelcontextprotocol/server-filesystem ./",
       },
     },
@@ -144,10 +147,13 @@ const QUICK_START_PRESETS: Array<{
     form: {
       name: "Git Repository Inspector",
       description: "Inspect git history, diffs, and branches using MCP",
-      type: "mcp_server",
+      type: "mcp",
       category: "Technical",
       system_prompt: "Analyze git commits, diffs, and branch state before proposing code changes.",
       credentials: {
+        transport: "stdio",
+        command: "npx",
+        args: "-y @modelcontextprotocol/server-git",
         server_url: "npx -y @modelcontextprotocol/server-git",
       },
     },
@@ -517,8 +523,23 @@ export default function PersonasPage() {
 
       {/* Create/Edit Wizard */}
       {wizardOpen && (() => {
-        const selectedType = personaTypes.find((pt) => pt.id === form.type);
-        const credFields = selectedType?.credentialFields ?? [];
+        const selectedType = personaTypes.find(
+          (pt) => pt.id === form.type || (form.type === "mcp_server" && pt.id === "mcp")
+        );
+        const isMcpType = form.type === "mcp" || form.type === "mcp_server";
+        const mcpTransport =
+          form.credentials.transport ||
+          (form.credentials.endpoint_url ? "sse" : "stdio");
+        const rawCredFields = selectedType?.credentialFields ?? [];
+        const credFields = isMcpType
+          ? rawCredFields.filter((f) => {
+              if (f.name === "transport") return true;
+              if (mcpTransport === "stdio") {
+                return ["command", "args", "server_url", "env"].includes(f.name);
+              }
+              return ["endpoint_url", "headers"].includes(f.name);
+            })
+          : rawCredFields;
         const isEdit = !!editingId;
 
         const filteredTypes = personaTypes.filter(
@@ -711,7 +732,7 @@ export default function PersonasPage() {
 
                   {/* Type-specific credential fields */}
                   {credFields.length > 0 && (() => {
-                    const testableTypes = ["postgresql", "mysql", "mssql", "snowflake", "mongodb", "mcp"];
+                    const testableTypes = ["postgresql", "mysql", "mssql", "snowflake", "mongodb", "mcp", "mcp_server"];
                     const canTest = testableTypes.includes(form.type);
 
                     async function handleTestConnection() {

@@ -236,10 +236,24 @@ export async function* streamRequest(
           }
           if (parsed.status === "error" || parsed.error) {
             yield { type: "error", data: parsed.message || parsed.chunk || "An unexpected error occurred" };
+          } else if (parsed.tool_approval_required) {
+            yield { type: "tool_approval_required", data: JSON.stringify(parsed.tool_approval_required) };
+          } else if (parsed.tool_approval_resolved) {
+            yield { type: "tool_approval_resolved", data: JSON.stringify(parsed.tool_approval_resolved) };
+          } else if (parsed.tool_executing) {
+            yield { type: "tool_executing", data: JSON.stringify(parsed.tool_executing) };
+          } else if (parsed.tool_result) {
+            yield { type: "tool_result", data: JSON.stringify(parsed.tool_result) };
+          } else if (parsed.tool_loop_tripped) {
+            yield { type: "tool_loop_tripped", data: JSON.stringify(parsed.tool_loop_tripped) };
+          } else if (parsed.tool_discovery_error) {
+            yield { type: "tool_discovery_error", data: JSON.stringify(parsed.tool_discovery_error) };
           } else if (parsed.chunk) {
             yield { type: "chunk", data: parsed.chunk };
           } else if (parsed.is_final) {
             yield { type: "metadata", data: JSON.stringify(parsed.metadata || {}) };
+          } else if (parsed.metadata) {
+            yield { type: "metadata", data: JSON.stringify(parsed.metadata) };
           }
         } catch {
           yield { type: "chunk", data: content };

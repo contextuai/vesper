@@ -17,7 +17,20 @@ interface V1RequestEntry {
   prompt_tokens: number;
   completion_tokens: number;
   latency_ms: number;
-  tokens_per_second: number;
+  tokens_per_second?: number;
+  tps?: number;
+}
+
+interface ServerConfigResponse {
+  enabled?: boolean;
+  server_enabled?: boolean;
+  endpoint_base?: string;
+  require_auth?: boolean;
+  has_api_key?: boolean;
+}
+
+interface ServerKeyResponse {
+  api_key?: string | null;
 }
 
 interface LoadedModelInfo {
@@ -40,8 +53,10 @@ interface ServerStatsResponse {
 
 export default function LocalServerPage() {
   const [stats, setStats] = useState<ServerStatsResponse | null>(null);
+  const [requireAuth, setRequireAuth] = useState(false);
+  const [bearerKey, setBearerKey] = useState<string>("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [activeSnippet, setActiveSnippet] = useState<"continue" | "cursor" | "claude_mcp" | "python" | "curl">("continue");
+  const [activeSnippet, setActiveSnippet] = useState<"continue" | "cursor" | "spark_cline" | "python" | "curl">("continue");
   const [pingResult, setPingResult] = useState<string | null>(null);
   const [pinging, setPinging] = useState(false);
   const [testPrompt, setTestPrompt] = useState("Reply in one sentence: confirm that the local /v1 OpenAI server is operational.");
@@ -54,8 +69,19 @@ export default function LocalServerPage() {
 
   const fetchStats = useCallback(async () => {
     try {
-      const { data } = await api.get<ServerStatsResponse>("/local-models/server-stats");
+      const [{ data }, cfgRes] = await Promise.all([
+        api.get<ServerStatsResponse>("/local-models/server-stats"),
+        api.get<ServerConfigResponse>("/local-models/server-config").catch(() => ({ data: null })),
+      ]);
       setStats(data);
+      const authReq = Boolean(cfgRes?.data?.require_auth);
+      setRequireAuth(authReq);
+      if (authReq && cfgRes?.data?.has_api_key) {
+        const keyRes = await api.get<ServerKeyResponse>("/local-models/server-config/key").catch(() => ({ data: null }));
+        if (keyRes?.data?.api_key) {
+          setBearerKey(keyRes.data.api_key);
+        }
+      }
     } catch {
       // ignore
     }
@@ -80,13 +106,29 @@ export default function LocalServerPage() {
   const modelId = activeModelName ? `local:${activeModelName}` : "local:qwen2.5-coder-7b";
   const baseUrl = stats?.endpoint_base || "http://127.0.0.1:18741/v1";
 
+  const effectiveApiKey = requireAuth && bearerKey ? bearerKey : "sk-local";
+
+  const authHeaders = (): Record<string, string> => {
+    const h: Record<string, string> = {};
+    if (requireAuth && bearerKey) {
+      h["Authorization"] = `Bearer ${bearerKey}`;
+    }
+    return h;
+  };
+
   const testV1ModelsEndpoint = async () => {
     setPinging(true);
     try {
-      const resp = await fetch(`${baseUrl}/models`);
+      const resp = await fetch(`${baseUrl}/models`, {
+        headers: authHeaders(),
+      });
       const json = await resp.json();
-      const count = Array.isArray(json?.data) ? json.data.length : 0;
-      setPingResult(`200 OK · ${count} model(s) exposed on ${baseUrl}/models`);
+      if (!resp.ok) {
+        setPingResult(`HTTP ${resp.status}: ${json?.error?.message || json?.detail || JSON.stringify(json)}`);
+      } else {
+        const count = Array.isArray(json?.data) ? json.data.length : 0;
+        setPingResult(`200 OK · ${count} model(s) exposed on ${baseUrl}/models`);
+      }
     } catch (err) {
       setPingResult(`Failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -102,7 +144,10 @@ export default function LocalServerPage() {
     try {
       const resp = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(),
+        },
         body: JSON.stringify({
           model: modelId,
           messages: [{ role: "user", content: testPrompt.trim() }],
@@ -113,7 +158,7 @@ export default function LocalServerPage() {
       const latencyMs = Math.round(performance.now() - t0);
       if (!resp.ok) {
         setTestChatOutput({
-          reply: `HTTP ${resp.status}: ${json?.detail || JSON.stringify(json)}`,
+          reply: `HTTP ${resp.status}: ${json?.error?.message || json?.detail || JSON.stringify(json)}`,
           latencyMs,
           model: modelId,
         });
@@ -150,7 +195,7 @@ export default function LocalServerPage() {
               provider: "openai",
               model: modelId,
               apiBase: baseUrl,
-              apiKey: "sk-local",
+              apiKey: effectiveApiKey,
             },
           ],
           tabAutocompleteModel: {
@@ -158,7 +203,7 @@ export default function LocalServerPage() {
             provider: "openai",
             model: modelId,
             apiBase: baseUrl,
-            apiKey: "sk-local",
+            apiKey: effectiveApiKey,
           },
         },
         null,
@@ -167,18 +212,17 @@ export default function LocalServerPage() {
     },
     cursor: {
       label: "Cursor / Aider / OpenAI-Compatible IDE",
-      code: `# Base URL: ${baseUrl}\n# API Key: sk-local\n# Model: ${modelId}\n\naider --openai-api-base ${baseUrl} --openai-api-key sk-local --model openai/${modelId}`,
+      code: `# Base URL: ${baseUrl}\n# API Key: ${effectiveApiKey}\n# Model: ${modelId}\n\naider --openai-api-base ${baseUrl} --openai-api-key ${effectiveApiKey} --model openai/${modelId}`,
     },
-    claude_mcp: {
-      label: "Claude Code / Cursor MCP Server (Local Docs & Memory)",
+    spark_cline: {
+      label: "Hey Spark / Cline / Cursor /v1 OpenAI-Compatible Provider",
       code: JSON.stringify(
         {
-          mcpServers: {
-            "vesper-local-engine": {
-              url: "http://127.0.0.1:18741/api/v1/mcp",
-              description: "Query local GGUF models, Folder RAG knowledge base, and local memory",
-            },
-          },
+          provider: "openai-compatible",
+          baseUrl: baseUrl,
+          apiKey: effectiveApiKey,
+          modelId: modelId,
+          supportsTools: true,
         },
         null,
         2
@@ -186,11 +230,13 @@ export default function LocalServerPage() {
     },
     python: {
       label: "OpenAI Python SDK",
-      code: `from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${baseUrl}",\n    api_key="sk-local",\n)\n\nresp = client.chat.completions.create(\n    model="${modelId}",\n    messages=[{"role": "user", "content": "Write a fast binary search in Rust."}],\n)\nprint(resp.choices[0].message.content)`,
+      code: `from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${baseUrl}",\n    api_key="${effectiveApiKey}",\n)\n\nresp = client.chat.completions.create(\n    model="${modelId}",\n    messages=[{"role": "user", "content": "Write a fast binary search in Rust."}],\n)\nprint(resp.choices[0].message.content)`,
     },
     curl: {
-      label: "cURL (Chat & FIM Completion)",
-      code: `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${modelId}", "messages": [{"role": "user", "content": "Hello!"}]}'`,
+      label: "cURL (Chat & Tool Calling)",
+      code: requireAuth && bearerKey
+        ? `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${effectiveApiKey}" \\\n  -d '{"model": "${modelId}", "messages": [{"role": "user", "content": "Hello!"}]}'`
+        : `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${modelId}", "messages": [{"role": "user", "content": "Hello!"}]}'`,
     },
   };
 
@@ -298,7 +344,7 @@ export default function LocalServerPage() {
               1-Click IDE & SDK Configuration Snippets
             </h2>
             <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-2xl bg-neutral-100/80 dark:bg-neutral-950/70 border border-neutral-200/70 dark:border-neutral-800">
-              {(["continue", "cursor", "claude_mcp", "python", "curl"] as const).map((k) => (
+              {(["continue", "cursor", "spark_cline", "python", "curl"] as const).map((k) => (
                 <button
                   key={k}
                   type="button"
@@ -314,8 +360,8 @@ export default function LocalServerPage() {
                     ? "Continue.dev"
                     : k === "cursor"
                       ? "Cursor / Aider"
-                      : k === "claude_mcp"
-                        ? "Claude / MCP"
+                      : k === "spark_cline"
+                        ? "Hey Spark / Cline"
                         : k === "python"
                           ? "Python SDK"
                           : "cURL"}
@@ -417,7 +463,7 @@ export default function LocalServerPage() {
                 </div>
                 <div className="flex items-center gap-4 text-neutral-500 tabular-nums">
                   <span>{req.prompt_tokens} in / {req.completion_tokens} out</span>
-                  <span>{req.tokens_per_second} tok/s</span>
+                  <span>{req.tokens_per_second ?? req.tps ?? 0} tok/s</span>
                   <span>{req.latency_ms} ms</span>
                 </div>
               </div>

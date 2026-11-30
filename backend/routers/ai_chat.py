@@ -1,7 +1,8 @@
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 from typing import Dict, Any, Optional, AsyncGenerator, List
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, model_validator
+import base64
 import logging
 import os
 import json
@@ -48,8 +49,8 @@ AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
 class ChatRequest(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
 
-    # Core field
-    prompt: str = Field(..., min_length=1, max_length=10000, description="User's message/prompt")
+    # Core field (may be empty when file_ids are attached)
+    prompt: str = Field("", max_length=10000, description="User's message/prompt")
 
     # Support both naming conventions for session
     session: Optional[str] = Field(None, description="Session ID from frontend (camelCase)")
@@ -93,6 +94,36 @@ class ChatRequest(BaseModel):
         default=None,
         description="Attached KB id; top-k retrieved chunks are injected into the prompt"
     )
+
+    @model_validator(mode="after")
+    def _validate_prompt_or_files(self) -> "ChatRequest":
+        if not (self.prompt or "").strip() and not (self.file_ids and len(self.file_ids) > 0):
+            raise ValueError("prompt is required when no files are attached")
+        return self
+
+
+_IMAGE_MIME_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
+def _encode_images_as_data_uris(image_paths: List[str]) -> List[str]:
+    """Read local image files and encode them as base64 data URIs for vision models."""
+    uris: List[str] = []
+    for path in image_paths or []:
+        try:
+            ext = os.path.splitext(path)[1].lower()
+            mime = _IMAGE_MIME_TYPES.get(ext, "image/png")
+            with open(path, "rb") as fh:
+                encoded = base64.b64encode(fh.read()).decode("ascii")
+            uris.append(f"data:{mime};base64,{encoded}")
+        except Exception as exc:
+            logger.warning("Failed to encode image %s for vision: %s", path, exc)
+    return uris
 
 # Helper function to load file contents for context
 async def load_file_contents(file_ids: List[str]) -> tuple[str, List[str]]:
@@ -476,7 +507,9 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
         except Exception as e:
             logger.warning(f"⚠️ Error resolving model config: {e}, using model_id as-is")
 
+        from services.context_budgeter import ContextBudgeter
         from services.local_model_service import LocalModelService, local_model_service
+
         _is_local = (model_config and LocalModelService.is_local_model(model_config)) or \
             str(model_id).startswith("local:") or str(model_id).startswith("local-")
         _default_n_ctx = 8192 if _is_local else 32768
@@ -486,12 +519,91 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 model_config.get("context_window")
                 or (model_config.get("model_metadata") or {}).get("context_window")
             )
+
+        local_runtime_status: Optional[Dict[str, Any]] = None
         if _is_local:
-            n_ctx = local_model_service.get_loaded_n_ctx(
-                fallback=int(_cfg_n_ctx) if _cfg_n_ctx else _default_n_ctx
+            # If model_config is missing (sync not yet run), build a minimal
+            # config from the catalog BEFORE ensure_loaded so the file resolves cleanly.
+            if not model_config:
+                from services.model_catalog import get_model as get_catalog_model
+                catalog_id = model_id.replace("local:", "").replace("local-", "")
+                catalog_entry = get_catalog_model(catalog_id)
+                if catalog_entry:
+                    model_config = {
+                        "id": model_id,
+                        "name": catalog_entry.get("name", model_id),
+                        "provider": "local",
+                        "model_metadata": {
+                            "runtime": "llama-cpp",
+                            "hf_filename": catalog_entry.get("hf_filename"),
+                            "mmproj_filename": catalog_entry.get("mmproj_filename"),
+                            "gguf_path": None,
+                        },
+                    }
+                    logger.info(f"🖥️ Built model_config from catalog for {model_id}")
+                else:
+                    model_config = {
+                        "id": model_id,
+                        "name": model_id,
+                        "provider": "local",
+                        "model_metadata": {"runtime": "llama-cpp"},
+                    }
+                    logger.warning(f"⚠️ No catalog entry for {catalog_id}, using minimal config")
+
+            try:
+                local_runtime_status = await local_model_service.ensure_loaded(
+                    model_id, model_config=model_config
+                )
+            except Exception as load_exc:
+                logger.error("❌ Failed to load local model %s: %s", model_id, load_exc)
+                if request.stream:
+                    err_msg = str(load_exc)
+
+                    async def _load_err_stream() -> AsyncGenerator[str, None]:
+                        yield f"data: {json.dumps({'status': 'error', 'error': True, 'message': err_msg})}\n\n"
+                        yield "data: [DONE]\n\n"
+
+                    return StreamingResponse(_load_err_stream(), media_type="text/plain")
+                raise HTTPException(status_code=500, detail=str(load_exc)) from load_exc
+
+            n_ctx = int(
+                (local_runtime_status or {}).get("n_ctx")
+                or local_model_service.get_loaded_n_ctx(
+                    fallback=int(_cfg_n_ctx) if _cfg_n_ctx else _default_n_ctx
+                )
             )
         else:
             n_ctx = int(_cfg_n_ctx) if _cfg_n_ctx else _default_n_ctx
+
+        # ── Attached Files pre-scan (to detect images & support image-only prompts) ──
+        file_items: List[Dict[str, Any]] = []
+        image_file_paths: List[str] = []
+        if request.file_ids:
+            try:
+                file_items, image_file_paths = await load_file_items(request.file_ids)
+            except Exception as e:
+                logger.warning(f"⚠️ Attached files load failed (continuing without): {e}")
+
+        raw_prompt = (request.prompt or "").strip()
+        effective_user_prompt = raw_prompt or "Describe and analyze the attached image(s)."
+
+        # Build persona context up front so ContextBudgeter accounts for system_prompt
+        persona_context: Optional[Dict[str, Any]] = None
+        if request.persona_id:
+            try:
+                persona_service = PersonaService()
+                persona_context = await persona_service.build_persona_context(request.persona_id)
+            except Exception as e:
+                logger.warning(f"⚠️ Failed to build persona context: {e}")
+        system_prompt_str = str((persona_context or {}).get("system_prompt") or "")
+
+        budgeter = ContextBudgeter()
+        planned_budgets = budgeter.compute_budgets(
+            n_ctx=n_ctx,
+            max_tokens=request.max_tokens,
+            has_rag=bool(request.knowledge_base_id),
+            has_files=bool(file_items),
+        )
 
         # ── Knowledge Base (Smart Context + Hybrid RAG) retrieval ──────
         rag_citations: List[Dict[str, Any]] = []
@@ -511,9 +623,10 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 )
                 rag_res = await _rag.smart_retrieve(
                     request.knowledge_base_id,
-                    request.prompt,
+                    effective_user_prompt,
                     n_ctx=n_ctx,
                     top_k=5,
+                    max_tokens=planned_budgets["rag_budget"],
                 )
                 rag_citations = list(rag_res.get("citations") or [])
                 rag_context = rag_res.get("context_block") or ""
@@ -530,29 +643,29 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
         # ── Attached Files (Smart Context / BM25) across ALL paths ─────
         file_citations: List[Dict[str, Any]] = []
         file_context = ""
-        image_file_paths: List[str] = []
-        if request.file_ids:
+        if file_items:
             try:
                 from services.rag_service import build_attached_files_context
 
-                file_items, image_file_paths = await load_file_items(request.file_ids)
-                if file_items:
-                    files_res = build_attached_files_context(
-                        file_items,
-                        request.prompt,
-                        n_ctx=n_ctx,
+                rag_used_tokens = budgeter.count_tokens(rag_context)
+                file_max_tokens = max(0, planned_budgets["rag_and_files_cap"] - rag_used_tokens)
+                files_res = build_attached_files_context(
+                    file_items,
+                    effective_user_prompt,
+                    n_ctx=n_ctx,
+                    max_tokens=file_max_tokens,
+                )
+                file_context = files_res.get("context_block") or ""
+                file_citations = list(files_res.get("citations") or [])
+                file_mode = files_res.get("mode")
+                if file_citations or file_context:
+                    if rag_mode is None:
+                        rag_mode = file_mode
+                    elif file_mode and rag_mode != file_mode:
+                        rag_mode = "hybrid_rag"
+                    logger.info(
+                        f"📎 Attached files ({file_mode}): {len(file_citations)} citation(s)"
                     )
-                    file_context = files_res.get("context_block") or ""
-                    file_citations = list(files_res.get("citations") or [])
-                    file_mode = files_res.get("mode")
-                    if file_citations or file_context:
-                        if rag_mode is None:
-                            rag_mode = file_mode
-                        elif file_mode and rag_mode != file_mode:
-                            rag_mode = "hybrid_rag"
-                        logger.info(
-                            f"📎 Attached files ({file_mode}): {len(file_citations)} citation(s)"
-                        )
             except Exception as e:
                 logger.warning(f"⚠️ Attached files context failed (continuing without): {e}")
 
@@ -573,7 +686,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 MemorySettingsRepository(db),
             )
             mem_block = await _mem_svc.recall_for_prompt(
-                query=request.prompt,
+                query=effective_user_prompt,
                 surface="chat",
                 scopes=["global"],
             )
@@ -582,33 +695,12 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
         except Exception as e:
             logger.warning(f"⚠️ Memory recall failed (continuing without): {e}")
 
-        # Build effective prompt for all 4 inference paths (local, Ollama, cloud dispatcher, Bedrock)
-        _context_parts = [p for p in (mem_block, rag_context, file_context) if p]
-        if rag_context or file_context:
-            effective_prompt = "\n\n".join(_context_parts) + f"\n\nUser question: {request.prompt}"
-        elif mem_block:
-            effective_prompt = f"{mem_block}\n\n{request.prompt}"
-        else:
-            effective_prompt = request.prompt
-
-        base_metadata: Dict[str, Any] = {}
-        if merged_citations:
-            base_metadata["citations"] = merged_citations
-        if rag_mode:
-            base_metadata["rag_mode"] = rag_mode
-
-        def _build_response_metadata(dlp_redaction: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-            meta = dict(base_metadata)
-            if dlp_redaction:
-                meta["dlp_redaction"] = dlp_redaction
-            return meta
-
-        # Load conversation history for context
+        # Load recent conversation history (limit=60) for dynamic trimming
         history_messages = []
         if not is_first_message:
             try:
                 message_repo = MessageRepository(db)
-                context_messages = await message_repo.get_context_messages(session_id, limit=10)
+                context_messages = await message_repo.get_context_messages(session_id, limit=60)
                 for msg in context_messages:
                     role = msg.get("message_type", "user")
                     if role in ("user", "assistant") and msg.get("content"):
@@ -620,51 +712,97 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
             except Exception as e:
                 logger.warning(f"⚠️ Failed to load conversation history: {e}")
 
+        # Apply unified dynamic token budget across memory, RAG+files, and history
+        budget_alloc = budgeter.allocate(
+            n_ctx=n_ctx,
+            max_tokens=request.max_tokens,
+            system_prompt=system_prompt_str,
+            current_prompt=effective_user_prompt,
+            image_count=len(image_file_paths),
+            memory_block=mem_block,
+            rag_context=rag_context,
+            file_context=file_context,
+            history_messages=history_messages,
+        )
+        mem_block = budget_alloc["memory_block"]
+        rag_context = budget_alloc["rag_context"]
+        file_context = budget_alloc["file_context"]
+        history_messages = budget_alloc["history_messages"]
+
+        # Build effective prompt for all 4 inference paths (local, Ollama, cloud dispatcher, Bedrock)
+        _context_parts = [p for p in (mem_block, rag_context, file_context) if p]
+        if rag_context or file_context:
+            effective_prompt = "\n\n".join(_context_parts) + f"\n\nUser question: {effective_user_prompt}"
+        elif mem_block:
+            effective_prompt = f"{mem_block}\n\n{effective_user_prompt}"
+        else:
+            effective_prompt = effective_user_prompt
+
+        base_metadata: Dict[str, Any] = {
+            "context_budget": budget_alloc["summary"],
+            "trimmed_messages_count": budget_alloc["trimmed_messages_count"],
+        }
+        if merged_citations:
+            base_metadata["citations"] = merged_citations
+        if rag_mode:
+            base_metadata["rag_mode"] = rag_mode
+
+        local_image_urls: List[str] = []
+        if _is_local:
+            status = local_runtime_status or local_model_service.get_status()
+            vision_supported = bool(status.get("supports_vision", False))
+            runtime_info = {
+                "cpu_fallback": bool(status.get("cpu_fallback", False)),
+                "fallback_reason": status.get("fallback_reason"),
+                "n_ctx_reduced": bool(status.get("n_ctx_reduced", False)),
+                "n_ctx": status.get("n_ctx") or n_ctx,
+                "runtime_backend": status.get("runtime_backend"),
+                "supports_vision": vision_supported,
+            }
+            base_metadata["runtime_info"] = runtime_info
+            base_metadata["cpu_fallback"] = runtime_info["cpu_fallback"]
+            if runtime_info["fallback_reason"]:
+                base_metadata["fallback_reason"] = runtime_info["fallback_reason"]
+            base_metadata["n_ctx_reduced"] = runtime_info["n_ctx_reduced"]
+            base_metadata["n_ctx"] = runtime_info["n_ctx"]
+
+            warnings: List[str] = []
+            if runtime_info["cpu_fallback"]:
+                reason_suffix = (
+                    f": {runtime_info['fallback_reason']}"
+                    if runtime_info.get("fallback_reason")
+                    else "."
+                )
+                warnings.append(f"Model fell back to CPU inference{reason_suffix}")
+            if runtime_info["n_ctx_reduced"]:
+                warnings.append(
+                    f"Context window was reduced to {runtime_info['n_ctx']} tokens due to memory constraints."
+                )
+            if image_file_paths:
+                if vision_supported:
+                    local_image_urls = _encode_images_as_data_uris(image_file_paths)
+                else:
+                    warnings.append(
+                        "Images were attached, but the loaded local model does not have a vision projector (mmproj) loaded and cannot see the image(s)."
+                    )
+            if warnings:
+                base_metadata["runtime_warning"] = " ".join(warnings)
+
+        def _build_response_metadata(dlp_redaction: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            meta = dict(base_metadata)
+            if dlp_redaction:
+                meta["dlp_redaction"] = dlp_redaction
+            return meta
+
         # ── Local GGUF model intercept ─────────────────────────────────
         # If the resolved model config is a local GGUF model, use
-        # LocalModelService (llama-cpp-python) directly.
-        # Also detect by model_id prefix when model_config lookup failed.
+        # LocalModelService (llama-server) directly (and run local_tool_loop
+        # when MCP servers/tools are active).
         if _is_local:
-            # If model_config is missing (sync not yet run), build a minimal
-            # config from the catalog so LocalModelService can resolve the file.
-            if not model_config:
-                from services.model_catalog import get_model as get_catalog_model
-                catalog_id = model_id.replace("local:", "").replace("local-", "")
-                catalog_entry = get_catalog_model(catalog_id)
-                if catalog_entry:
-                    model_config = {
-                        "id": model_id,
-                        "name": catalog_entry.get("name", model_id),
-                        "provider": "local",
-                        "model_metadata": {
-                            "runtime": "llama-cpp",
-                            "hf_filename": catalog_entry.get("hf_filename"),
-                            "gguf_path": None,
-                        },
-                    }
-                    logger.info(f"🖥️ Built model_config from catalog for {model_id}")
-                else:
-                    # No catalog entry — still try with minimal config
-                    model_config = {
-                        "id": model_id,
-                        "name": model_id,
-                        "provider": "local",
-                        "model_metadata": {"runtime": "llama-cpp"},
-                    }
-                    logger.warning(f"⚠️ No catalog entry for {catalog_id}, using minimal config")
             logger.info(f"🖥️ ROUTING: Local model detected ({model_config.get('name')}), using LocalModelService")
 
             # Store user message
-            user_message_id = await store_message(session_id, "user", request.prompt)
-
-            # Build persona context
-            persona_context = None
-            if request.persona_id:
-                try:
-                    persona_service = PersonaService()
-                    persona_context = await persona_service.build_persona_context(request.persona_id)
-                except Exception as e:
-                    logger.warning(f"⚠️ Failed to build persona context: {e}")
+            user_message_id = await store_message(session_id, "user", effective_user_prompt)
 
             # Convert history_messages from Strands format to simple format
             simple_history = []
@@ -675,35 +813,127 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 if text:
                     simple_history.append({"role": role, "content": text})
 
+            local_mcp_servers: List[Dict[str, Any]] = []
+            if request.persona_id or (request.enabled_tools and any("mcp" in str(t).lower() for t in request.enabled_tools)):
+                try:
+                    from repositories.persona_repository import PersonaRepository
+                    _p_repo = PersonaRepository(db)
+                    _seen_mcp_ids: set[str] = set()
+                    if request.persona_id:
+                        _inst = await _p_repo.get_by_id_with_credentials(request.persona_id)
+                        if _inst and "mcp" in str(_inst.get("persona_type_id") or "").lower():
+                            _seen_mcp_ids.add(str(_inst.get("id") or request.persona_id))
+                            local_mcp_servers.append({
+                                "name": _inst.get("name") or request.persona_id,
+                                "credentials": _inst.get("credentials") or {},
+                            })
+                    if request.enabled_tools and any("mcp" in str(t).lower() for t in request.enabled_tools):
+                        _all_p = await _p_repo.get_all(
+                            filter={"user_id": user_id} if user_id else None,
+                            limit=50,
+                        )
+                        for _p in _all_p:
+                            _pid = str(_p.get("id") or "")
+                            if not _pid or _pid in _seen_mcp_ids:
+                                continue
+                            if "mcp" in str(_p.get("persona_type_id") or "").lower():
+                                _full_p = await _p_repo.get_by_id_with_credentials(_pid)
+                                if _full_p:
+                                    _seen_mcp_ids.add(_pid)
+                                    local_mcp_servers.append({
+                                        "name": _full_p.get("name") or _pid,
+                                        "credentials": _full_p.get("credentials") or {},
+                                    })
+                except Exception as _mcp_exc:
+                    logger.warning("⚠️ Failed to resolve local MCP servers: %s", _mcp_exc)
+
+            def _build_tool_loop_messages() -> List[Dict[str, Any]]:
+                msgs: List[Dict[str, Any]] = []
+                if system_prompt_str:
+                    msgs.append({"role": "system", "content": system_prompt_str})
+                for hm in simple_history:
+                    msgs.append({"role": hm["role"], "content": hm["content"]})
+                if local_image_urls:
+                    parts: List[Dict[str, Any]] = [{"type": "text", "text": effective_prompt}]
+                    for uri in local_image_urls:
+                        parts.append({"type": "image_url", "image_url": {"url": uri}})
+                    msgs.append({"role": "user", "content": parts})
+                else:
+                    msgs.append({"role": "user", "content": effective_prompt})
+                return msgs
+
             if request.stream:
                 logger.info("🚀 Starting Local model streaming response...")
 
                 async def local_event_generator() -> AsyncGenerator[str, None]:
                     collected_response = []
                     disconnected = False
+                    early_meta = _build_response_metadata()
+                    if early_meta:
+                        yield f"data: {json.dumps({'is_final': False, 'metadata': early_meta})}\n\n"
                     try:
-                        gen = await local_model_service.call_model(
-                            prompt=effective_prompt,
-                            model_id=model_id,
-                            persona_context=persona_context,
-                            conversation_history=simple_history,
-                            max_tokens=request.max_tokens,
-                            temperature=request.temperature,
-                            stream=True,
-                            model_config=model_config,
-                        )
-                        async for chunk in gen:
-                            text = chunk.get("chunk", "")
-                            thinking = chunk.get("thinking", "")
-                            if text or thinking:
-                                if text:
-                                    collected_response.append(text)
-                                payload: dict = {}
-                                if text:
-                                    payload["chunk"] = text
-                                if thinking:
-                                    payload["thinking"] = thinking
-                                yield f"data: {json.dumps(payload)}\n\n"
+                        if local_mcp_servers:
+                            from services.local_tool_loop import run_local_chat_with_tools
+                            tool_messages = _build_tool_loop_messages()
+                            async for event in run_local_chat_with_tools(
+                                model_id=model_id,
+                                messages=tool_messages,
+                                mcp_servers=local_mcp_servers,
+                                model_config=model_config,
+                                require_approval=True,
+                                max_tokens=request.max_tokens or 2048,
+                                temperature=request.temperature if request.temperature is not None else 0.7,
+                            ):
+                                forwarded = False
+                                for evt_key in (
+                                    "tool_approval_required",
+                                    "tool_approval_resolved",
+                                    "tool_executing",
+                                    "tool_result",
+                                    "tool_loop_tripped",
+                                    "tool_discovery_error",
+                                ):
+                                    if evt_key in event:
+                                        yield f"data: {json.dumps({evt_key: event[evt_key]})}\n\n"
+                                        forwarded = True
+                                        break
+                                if forwarded:
+                                    continue
+                                text = event.get("chunk", "")
+                                thinking = event.get("thinking", "")
+                                if text or thinking:
+                                    if text:
+                                        collected_response.append(text)
+                                    payload: dict = {}
+                                    if text:
+                                        payload["chunk"] = text
+                                    if thinking:
+                                        payload["thinking"] = thinking
+                                    yield f"data: {json.dumps(payload)}\n\n"
+                        else:
+                            gen = await local_model_service.call_model(
+                                prompt=effective_prompt,
+                                model_id=model_id,
+                                persona_context=persona_context,
+                                conversation_history=simple_history,
+                                max_tokens=request.max_tokens,
+                                temperature=request.temperature,
+                                stream=True,
+                                model_config=model_config,
+                                image_urls=local_image_urls or None,
+                            )
+                            async for chunk in gen:
+                                text = chunk.get("chunk", "")
+                                thinking = chunk.get("thinking", "")
+                                if text or thinking:
+                                    if text:
+                                        collected_response.append(text)
+                                    payload: dict = {}
+                                    if text:
+                                        payload["chunk"] = text
+                                    if thinking:
+                                        payload["thinking"] = thinking
+                                    yield f"data: {json.dumps(payload)}\n\n"
                     except (GeneratorExit, asyncio.CancelledError):
                         disconnected = True
                         logger.info("Client disconnected during local model streaming")
@@ -729,7 +959,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                             )
                         await update_session_stats(session_id)
                         if is_first_message and full_response:
-                            await update_session_title_from_first_message(session_id, request.prompt, max_length=20)
+                            await update_session_title_from_first_message(session_id, effective_user_prompt, max_length=20)
                     except Exception:
                         pass
 
@@ -738,7 +968,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                         await capture_chat_analytics(
                             user_id=user_id, session_id=session_id, model_id=model_id,
                             persona_id=request.persona_id,
-                            input_tokens=len(request.prompt.split()) * 2,
+                            input_tokens=len(effective_user_prompt.split()) * 2,
                             output_tokens=len(full_response.split()) * 2,
                             response_time_ms=response_time_ms, is_streaming=True,
                             status=EventStatus.SUCCESS,
@@ -748,17 +978,37 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
 
                 return StreamingResponse(local_event_generator(), media_type="text/plain")
             else:
-                result = await local_model_service.call_model(
-                    prompt=effective_prompt,
-                    model_id=model_id,
-                    persona_context=persona_context,
-                    conversation_history=simple_history,
-                    max_tokens=request.max_tokens,
-                    temperature=request.temperature,
-                    stream=False,
-                    model_config=model_config,
-                )
-                response_str = result.get("content", "")
+                if local_mcp_servers:
+                    from services.local_tool_loop import run_local_chat_with_tools
+                    tool_messages = _build_tool_loop_messages()
+                    collected_chunks: List[str] = []
+                    async for event in run_local_chat_with_tools(
+                        model_id=model_id,
+                        messages=tool_messages,
+                        mcp_servers=local_mcp_servers,
+                        model_config=model_config,
+                        require_approval=False,
+                        max_tokens=request.max_tokens or 2048,
+                        temperature=request.temperature if request.temperature is not None else 0.7,
+                    ):
+                        if event.get("chunk"):
+                            collected_chunks.append(event["chunk"])
+                    response_str = "".join(collected_chunks)
+                    tokens_used = {}
+                else:
+                    result = await local_model_service.call_model(
+                        prompt=effective_prompt,
+                        model_id=model_id,
+                        persona_context=persona_context,
+                        conversation_history=simple_history,
+                        max_tokens=request.max_tokens,
+                        temperature=request.temperature,
+                        stream=False,
+                        model_config=model_config,
+                        image_urls=local_image_urls or None,
+                    )
+                    response_str = result.get("content", "")
+                    tokens_used = result.get("tokens_used", {})
                 ollama_meta = _build_response_metadata()
                 await store_message(
                     session_id,
@@ -769,12 +1019,11 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 await update_session_stats(session_id)
                 if is_first_message and response_str:
                     try:
-                        await update_session_title_from_first_message(session_id, request.prompt, max_length=20)
+                        await update_session_title_from_first_message(session_id, effective_user_prompt, max_length=20)
                     except Exception:
                         pass
 
                 response_time_ms = int((time.time() - request_start_time) * 1000)
-                tokens_used = result.get("tokens_used", {})
                 await capture_chat_analytics(
                     user_id=user_id, session_id=session_id, model_id=model_id,
                     persona_id=request.persona_id,
@@ -818,16 +1067,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 logger.warning(f"⚠️ Could not resolve saved Ollama base_url: {_e}")
 
             # Store user message
-            user_message_id = await store_message(session_id, "user", request.prompt)
-
-            # Build persona context
-            persona_context = None
-            if request.persona_id:
-                try:
-                    persona_service = PersonaService()
-                    persona_context = await persona_service.build_persona_context(request.persona_id)
-                except Exception as e:
-                    logger.warning(f"⚠️ Failed to build persona context: {e}")
+            user_message_id = await store_message(session_id, "user", effective_user_prompt)
 
             # Convert history_messages from Strands format to simple format
             simple_history = []
@@ -843,6 +1083,9 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
 
                 async def ollama_event_generator() -> AsyncGenerator[str, None]:
                     collected_response = []
+                    early_meta = _build_response_metadata()
+                    if early_meta:
+                        yield f"data: {json.dumps({'is_final': False, 'metadata': early_meta})}\n\n"
                     try:
                         gen = await ollama_svc.call_model(
                             prompt=effective_prompt,
@@ -878,7 +1121,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                     await update_session_stats(session_id)
                     if is_first_message and full_response:
                         try:
-                            await update_session_title_from_first_message(session_id, request.prompt, max_length=20)
+                            await update_session_title_from_first_message(session_id, effective_user_prompt, max_length=20)
                         except Exception:
                             pass
 
@@ -886,7 +1129,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                     await capture_chat_analytics(
                         user_id=user_id, session_id=session_id, model_id=model_id,
                         persona_id=request.persona_id,
-                        input_tokens=len(request.prompt.split()) * 2,
+                        input_tokens=len(effective_user_prompt.split()) * 2,
                         output_tokens=len(full_response.split()) * 2,
                         response_time_ms=response_time_ms, is_streaming=True,
                         status=EventStatus.SUCCESS,
@@ -915,7 +1158,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 await update_session_stats(session_id)
                 if is_first_message and response_str:
                     try:
-                        await update_session_title_from_first_message(session_id, request.prompt, max_length=20)
+                        await update_session_title_from_first_message(session_id, effective_user_prompt, max_length=20)
                     except Exception:
                         pass
 
@@ -956,16 +1199,9 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
         if _disp_provider in ("openai", "openai_compat", "anthropic", "google"):
             logger.info(f"🌐 ROUTING: {_disp_provider} via model_dispatcher ({model_id})")
 
-            user_message_id = await store_message(session_id, "user", request.prompt)
+            user_message_id = await store_message(session_id, "user", effective_user_prompt)
 
-            sys_prompt = None
-            if request.persona_id:
-                try:
-                    persona_service = PersonaService()
-                    pctx = await persona_service.build_persona_context(request.persona_id)
-                    sys_prompt = (pctx or {}).get("system_prompt")
-                except Exception as e:
-                    logger.warning(f"⚠️ Failed to build persona context: {e}")
+            sys_prompt = system_prompt_str or None
 
             disp_messages: list = []
             if sys_prompt:
@@ -982,6 +1218,9 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 async def dispatcher_event_generator() -> AsyncGenerator[str, None]:
                     collected: list = []
                     dlp_redaction: Optional[Dict[str, Any]] = None
+                    early_meta = _build_response_metadata()
+                    if early_meta:
+                        yield f"data: {json.dumps({'is_final': False, 'metadata': early_meta})}\n\n"
                     try:
                         async for evt in _dispatch_stream(
                             model_id, disp_messages, db=db,
@@ -1014,7 +1253,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                     await update_session_stats(session_id)
                     if is_first_message and full_response:
                         try:
-                            await update_session_title_from_first_message(session_id, request.prompt, max_length=20)
+                            await update_session_title_from_first_message(session_id, effective_user_prompt, max_length=20)
                         except Exception:
                             pass
 
@@ -1164,7 +1403,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
             )
 
         # Store user message before processing
-        user_message_id = await store_message(session_id, "user", request.prompt)
+        user_message_id = await store_message(session_id, "user", effective_user_prompt)
 
         # Auto-add image_reader tool if attached images are present on Bedrock path
         if image_file_paths:
@@ -1273,13 +1512,13 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                         )
                     await update_session_stats(session_id)
                     if is_first_message and full_response:
-                        await update_session_title_from_first_message(session_id, request.prompt, max_length=20)
+                        await update_session_title_from_first_message(session_id, effective_user_prompt, max_length=20)
                 except Exception:
                     pass
 
                 try:
                     response_time_ms = int((time.time() - request_start_time) * 1000)
-                    input_tokens = len(request.prompt.split()) * 2
+                    input_tokens = len(effective_user_prompt.split()) * 2
                     output_tokens = len(full_response.split()) * 2 if full_response else 0
                     await capture_chat_analytics(
                         user_id=user_id, session_id=session_id, model_id=model_id,
@@ -1312,7 +1551,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
             # Generate title if first message
             if is_first_message and response_str:
                 try:
-                    await update_session_title_from_first_message(session_id, request.prompt, max_length=20)
+                    await update_session_title_from_first_message(session_id, effective_user_prompt, max_length=20)
                     logger.info(f"✅ Session title generated for first message")
                 except Exception as e:
                     logger.error(f"⚠️ Title generation failed (non-critical): {e}")
@@ -1320,7 +1559,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
             # Capture chat analytics (non-blocking)
             response_time_ms = int((time.time() - request_start_time) * 1000)
             # Estimate tokens (rough calculation - actual would come from model response)
-            input_tokens = len(request.prompt.split()) * 2  # Rough estimate
+            input_tokens = len(effective_user_prompt.split()) * 2  # Rough estimate
             output_tokens = len(response_str.split()) * 2 if response_str else 0
 
             await capture_chat_analytics(

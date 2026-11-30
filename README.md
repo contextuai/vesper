@@ -45,12 +45,12 @@ Everything runs locally on your machine. No accounts. No cloud sync. No telemetr
 
 ### Focused Vesper Core Navigation
 Vesper provides a clean, zero-bloat local AI workstation:
-- **Chat** — Streaming chat with file attachments, collapsible reasoning blocks, clickable RAG citations, and a built-in **Memory & Recall** drawer.
+- **Chat** — Streaming chat with file & image attachments (local vision via `--mmproj`), collapsible reasoning blocks, clickable RAG citations, inline MCP tool approvals, and a built-in **Memory & Recall** drawer.
 - **Local Docs** — Private local knowledge bases for uploaded files and auto-synced folders on disk.
-- **Models** — Hardware-aware GGUF discovery, download, SHA-256 verification, and runtime controls.
-- **Tools & MCP** — Connect Model Context Protocol (MCP) servers, REST APIs, web search, and local file/document tools.
+- **Models** — Hardware-aware GGUF discovery, download, SHA-256 verification, and managed `llama-server` GPU runtime controls.
+- **Tools & MCP** — Connect native offline Model Context Protocol (MCP) servers (`stdio`, `sse`, `streamable-http`), REST APIs, web search, and local file/document tools.
 - **Memory** — Inspect, search, pin, and manage auto-recalled durable facts stored locally in SQLite.
-- **Settings** — AI providers (BYOK), Brand Voice, Appearance, Data & Export, Security & Audit, Developer (Local `/v1` server), and About.
+- **Settings** — AI providers (BYOK), Brand Voice, Appearance, Data & Export, Security & Audit, Developer (Local `/v1` server + optional Bearer key), and About.
 
 ### Smart Context Bypass & Hybrid RAG (`Local Docs`)
 - **Upload or map whole folders** (PDF, DOCX, TXT, Markdown, HTML, RTF, CSV, JSON) with scheduled auto-sync (`manual` / `1h` / `6h` / `24h`) and large-folder guardrails.
@@ -70,7 +70,7 @@ Point **Cursor**, **Continue.dev**, **Cline**, **Aider**, **Zed**, or any OpenAI
 
 ## Hardware & Local Model Fit
 
-Vesper inspects your system RAM and GPU automatically to score model fit and recommend compatible GGUF quantizations. Pre-built **macOS (Apple Silicon)** releases use **Apple Metal**; pre-built **Windows and Linux** release binaries currently run CPU inference (CUDA and Vulkan offload are available when building `llama-cpp-python` from source):
+Vesper inspects your system RAM and GPU automatically to score model fit, select the best `llama-server` hardware backend (**CUDA 12** on NVIDIA, **Vulkan** on AMD/Intel iGPUs, **Apple Metal** on Apple Silicon, or CPU fallback), and configure Flash Attention + KV-cache quantization (`q8_0`) with dynamic `n_ctx` headroom:
 
 | Your RAM | Example Local Models |
 |----------|----------------------|

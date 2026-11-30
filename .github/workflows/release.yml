@@ -196,11 +196,13 @@ jobs:
             os: ubuntu-22.04
             rust-target: x86_64-unknown-linux-gnu
             sidecar-bin: contextuai-solo-backend
-            tauri-bundles: deb,rpm
+            tauri-bundles: deb,rpm,appimage
 
     runs-on: ${{ matrix.platform.os }}
     env:
       RELEASE_TAG: ${{ needs.compute.outputs.release_tag }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
 
     steps:
       - uses: actions/checkout@v4
@@ -276,7 +278,132 @@ jobs:
           fi
           ls -la "$SIDECAR_DIR/${{ matrix.platform.sidecar-bin }}"
 
-      # ── Step 2: Build Tauri desktop app ────────────────────────────────
+      - name: Fetch baseline llama-server binary
+        shell: bash
+        run: |
+          LLAMA_TAG="b12864"
+          BASE_URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}"
+          RUNTIMES_ROOT="frontend/src-tauri/sidecar/runtimes"
+          rm -rf "$RUNTIMES_ROOT"
+
+          case "${{ matrix.platform.rust-target }}" in
+            aarch64-apple-darwin)
+              ARCHIVE="llama-${LLAMA_TAG}-bin-macos-arm64.tar.gz"
+              DEST="$RUNTIMES_ROOT/metal"
+              ;;
+            x86_64-pc-windows-msvc)
+              ARCHIVE="llama-${LLAMA_TAG}-bin-win-vulkan-x64.zip"
+              DEST="$RUNTIMES_ROOT/vulkan"
+              ;;
+            x86_64-unknown-linux-gnu)
+              ARCHIVE="llama-${LLAMA_TAG}-bin-ubuntu-vulkan-x64.tar.gz"
+              DEST="$RUNTIMES_ROOT/vulkan"
+              ;;
+            *)
+              echo "::error::Unsupported target ${{ matrix.platform.rust-target }}"
+              exit 1
+              ;;
+          esac
+
+          mkdir -p "$DEST"
+          TMP_ARCHIVE="${RUNNER_TEMP:-/tmp}/${ARCHIVE}"
+          echo "Downloading ${BASE_URL}/${ARCHIVE} -> ${DEST}"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$TMP_ARCHIVE" "${BASE_URL}/${ARCHIVE}"
+
+          if [[ "$ARCHIVE" == *.zip ]]; then
+            python -m zipfile -e "$TMP_ARCHIVE" "$DEST"
+          else
+            tar -xzf "$TMP_ARCHIVE" -C "$DEST"
+            find "$DEST" -type f \( -name "llama-server" -o -name "*.dylib" -o -name "*.so" -o -name "*.so.*" \) -exec chmod +x {} +
+          fi
+          rm -f "$TMP_ARCHIVE"
+
+          if ! find "$DEST" -type f \( -name "llama-server" -o -name "llama-server.exe" \) | grep -q .; then
+            echo "::error::llama-server binary missing after extracting ${ARCHIVE}"
+            exit 1
+          fi
+          find "$DEST" -maxdepth 3 -ls
+
+      # ── Step 2: Code signing prep & Build Tauri desktop app ────────────
+      - name: Import Apple certificate and sign sidecar binaries (macOS)
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY_INPUT: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/vesper-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          CERT_PATH="${RUNNER_TEMP}/apple-cert.p12"
+
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+
+          SIGNING_ID="$APPLE_SIGNING_IDENTITY_INPUT"
+          if [ -z "$SIGNING_ID" ]; then
+            SIGNING_ID=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/{print $2; exit}')
+          fi
+          if [ -z "$SIGNING_ID" ]; then
+            echo "::error::Could not resolve Apple Developer ID Application signing identity."
+            exit 1
+          fi
+          echo "APPLE_SIGNING_IDENTITY=$SIGNING_ID" >> "$GITHUB_ENV"
+          echo "VESPER_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+          # Recursively sign PyInstaller sidecar + llama-server shared libs first, then Mach-O executables
+          ENTITLEMENTS="frontend/src-tauri/entitlements.plist"
+          find frontend/src-tauri/sidecar -type f \( -name "*.dylib" -o -name "*.so" -o -name "*.so.*" \) -print0 | while IFS= read -r -d '' lib; do
+            codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGNING_ID" "$lib"
+          done
+          find frontend/src-tauri/sidecar -type f ! -name "*.dylib" ! -name "*.so" ! -name "*.so.*" -print0 | while IFS= read -r -d '' bin; do
+            if file -b "$bin" | grep -q "Mach-O"; then
+              codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGNING_ID" "$bin"
+            fi
+          done
+
+      - name: Import Windows certificate and sign sidecar binaries (Windows)
+        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $certPath = Join-Path $env:RUNNER_TEMP "vesper-win-cert.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $securePwd = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $certPath -CertStoreLocation "Cert:\CurrentUser\My" -Password $securePwd
+          $thumbprint = $cert.Thumbprint
+          Remove-Item $certPath -Force -ErrorAction SilentlyContinue
+
+          "VESPER_WIN_CERT_THUMBPRINT=$thumbprint" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            Write-Error "signtool.exe not found in Windows Kits"
+            exit 1
+          }
+          Get-ChildItem -Path "frontend\src-tauri\sidecar" -Recurse -Include *.exe,*.dll | ForEach-Object {
+            & $signtool sign /sha1 $thumbprint /fd sha256 /tr http://timestamp.digicert.com /td sha256 $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $signCfgPath = Join-Path $env:RUNNER_TEMP "tauri.win-sign.json"
+          @{
+            bundle = @{
+              windows = @{
+                certificateThumbprint = $thumbprint
+                digestAlgorithm = "sha256"
+                timestampUrl = "http://timestamp.digicert.com"
+              }
+            }
+          } | ConvertTo-Json -Depth 5 | Out-File -FilePath $signCfgPath -Encoding utf8
+          "TAURI_WIN_SIGN_CONFIG=$signCfgPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
@@ -291,9 +418,90 @@ jobs:
 
       - name: Build Tauri app
         working-directory: frontend
+        shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: npm run tauri build -- --target ${{ matrix.platform.rust-target }} ${{ matrix.platform.tauri-bundles && format('--bundles {0}', matrix.platform.tauri-bundles) || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          CONFIG_ARGS=()
+          if [ -n "${TAURI_WIN_SIGN_CONFIG:-}" ]; then
+            CONFIG_ARGS+=(--config "$TAURI_WIN_SIGN_CONFIG")
+          fi
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is empty — skipping OTA updater artifact signing for this build."
+            NO_UPDATER_CFG="${RUNNER_TEMP}/tauri.no-updater.json"
+            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$NO_UPDATER_CFG"
+            CONFIG_ARGS+=(--config "$NO_UPDATER_CFG")
+          fi
+          npm run tauri build -- --target "${{ matrix.platform.rust-target }}" ${{ matrix.platform.tauri-bundles && format('--bundles {0}', matrix.platform.tauri-bundles) || '' }} "${CONFIG_ARGS[@]}"
+
+      - name: Verify signature, notarize, and staple (macOS)
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          BUNDLE_DIR="frontend/src-tauri/target/${{ matrix.platform.rust-target }}/release/bundle"
+          APP_PATH=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name "*.app" | head -n 1)
+          DMG_PATH=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1)
+
+          if [ -n "$APP_PATH" ]; then
+            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          fi
+
+          if [ -z "$DMG_PATH" ]; then
+            echo "::warning::No .dmg found for notarization."
+            exit 0
+          fi
+
+          if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+            API_KEY_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY_ID}.p8"
+            if printf '%s' "$APPLE_API_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+              printf '%s\n' "$APPLE_API_KEY" > "$API_KEY_PATH"
+            else
+              printf '%s' "$APPLE_API_KEY" | base64 --decode > "$API_KEY_PATH"
+            fi
+            xcrun notarytool submit "$DMG_PATH" --key "$API_KEY_PATH" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait
+            rm -f "$API_KEY_PATH"
+            xcrun stapler staple "$DMG_PATH"
+          elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            xcrun notarytool submit "$DMG_PATH" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+            xcrun stapler staple "$DMG_PATH"
+          else
+            echo "::notice::Apple notarization credentials not configured; skipping notarytool."
+          fi
+
+      - name: Clean up temporary Apple keychain (macOS)
+        if: always() && runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        shell: bash
+        run: |
+          if [ -n "${VESPER_KEYCHAIN_PATH:-}" ] && [ -f "${VESPER_KEYCHAIN_PATH}" ]; then
+            security delete-keychain "$VESPER_KEYCHAIN_PATH" || true
+          fi
+
+      - name: Verify Authenticode signatures and clean up certificate (Windows)
+        if: always() && runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
+        shell: pwsh
+        run: |
+          $bundleDir = "frontend\src-tauri\target\${{ matrix.platform.rust-target }}\release\bundle"
+          if (Test-Path $bundleDir) {
+            Get-ChildItem -Path $bundleDir -Recurse -Include *.exe,*.msi | ForEach-Object {
+              $sig = Get-AuthenticodeSignature $_.FullName
+              Write-Host "$($_.Name): $($sig.Status)"
+              if ($sig.Status -ne 'Valid') {
+                Write-Error "Invalid Authenticode signature on $($_.FullName): $($sig.StatusMessage)"
+                exit 1
+              }
+            }
+          }
+          if ($env:VESPER_WIN_CERT_THUMBPRINT) {
+            Remove-Item "Cert:\CurrentUser\My\$($env:VESPER_WIN_CERT_THUMBPRINT)" -Force -ErrorAction SilentlyContinue
+          }
 
       # ── Step 3: Collect installers ─────────────────────────────────────
       - name: Collect Windows installers
@@ -393,16 +601,20 @@ jobs:
           version, base_url, pub_date, notes = sys.argv[1:5]
           assets_dir = Path("release-assets")
           candidates = {
-              "windows-x86_64": f"Vesper_{version}_x64-setup.exe",
-              "darwin-aarch64": "Vesper.app.tar.gz",
-              "linux-x86_64": f"Vesper_{version}_amd64.AppImage",
+              "windows-x86_64": (f"Vesper_{version}_x64-setup.exe", "*_x64-setup.exe"),
+              "darwin-aarch64": ("Vesper.app.tar.gz", "*.app.tar.gz"),
+              "linux-x86_64": (f"Vesper_{version}_amd64.AppImage", "*_amd64.AppImage"),
           }
 
           platforms = {}
-          for platform, filename in candidates.items():
+          for platform, (filename, fallback_glob) in candidates.items():
               artifact_path = assets_dir / filename
               if not artifact_path.is_file():
-                  continue
+                  matched = sorted(assets_dir.glob(fallback_glob))
+                  if not matched:
+                      continue
+                  artifact_path = matched[0]
+                  filename = artifact_path.name
               sig_path = assets_dir / f"{filename}.sig"
               signature = sig_path.read_text(encoding="utf-8").strip() if sig_path.is_file() else ""
               platforms[platform] = {

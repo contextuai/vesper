@@ -31,10 +31,48 @@ export interface DlpRedactionSummary {
   categories: string[];
 }
 
+export interface ContextBudgetSummary {
+  n_ctx: number;
+  reserved_output: number;
+  available_input: number;
+  system_tokens: number;
+  prompt_tokens: number;
+  image_tokens: number;
+  memory_tokens: number;
+  memory_budget?: number;
+  rag_tokens: number;
+  file_tokens: number;
+  rag_budget: number;
+  file_budget: number;
+  rag_and_files_cap?: number;
+  history_tokens: number;
+  total_input_tokens: number;
+  dropped_memory: boolean;
+  trimmed_messages_count: number;
+  kept_messages_count?: number;
+}
+
+export interface RuntimeInfo {
+  cpu_fallback?: boolean;
+  fallback_reason?: string | null;
+  n_ctx_reduced?: boolean;
+  n_ctx?: number;
+  runtime_backend?: string | null;
+  supports_vision?: boolean;
+}
+
 export interface ChatMessageMetadata {
   citations?: ChatCitation[];
   rag_mode?: "full_context" | "hybrid_rag";
   dlp_redaction?: DlpRedactionSummary;
+  context_budget?: ContextBudgetSummary;
+  runtime_info?: RuntimeInfo;
+  runtime_warning?: string;
+  cpu_fallback?: boolean;
+  fallback_reason?: string | null;
+  n_ctx_reduced?: boolean;
+  n_ctx?: number;
+  trimmed_messages_count?: number;
   [key: string]: unknown;
 }
 
@@ -48,17 +86,33 @@ export interface ChatMessage {
   metadata?: ChatMessageMetadata;
 }
 
+export interface ToolApprovalRequest {
+  approval_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  server_name?: string;
+}
+
 export interface StreamChunk {
-  type: "chunk" | "thinking" | "tool" | "metadata" | "error";
+  type:
+    | "chunk"
+    | "thinking"
+    | "tool"
+    | "tool_approval_required"
+    | "tool_approval_resolved"
+    | "tool_executing"
+    | "tool_result"
+    | "tool_loop_tripped"
+    | "tool_discovery_error"
+    | "metadata"
+    | "error";
   data: string;
-  metadata?: {
+  toolApproval?: ToolApprovalRequest;
+  toolData?: Record<string, unknown>;
+  metadata?: ChatMessageMetadata & {
     model_used?: string;
     tokens_used?: number;
     processing_time?: number;
-    citations?: ChatCitation[];
-    rag_mode?: "full_context" | "hybrid_rag";
-    dlp_redaction?: DlpRedactionSummary;
-    [key: string]: unknown;
   };
 }
 

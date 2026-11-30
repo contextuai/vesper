@@ -193,14 +193,18 @@ export async function listHfRepoGgufFiles(repoId: string): Promise<{
   repo_id: string;
   files: HfRepoFile[];
   recommended_filename: string | null;
-  mmproj_files: { filename: string; size_gb: number }[];
+  recommended_mmproj?: string | null;
+  mmproj_files: { filename: string; size_bytes?: number; size_gb: number; sha256?: string | null }[];
+  supports_vision?: boolean;
 }> {
   const params = new URLSearchParams({ repo_id: repoId });
   const { data } = await api.get<{
     repo_id: string;
     files: HfRepoFile[];
     recommended_filename: string | null;
-    mmproj_files: { filename: string; size_gb: number }[];
+    recommended_mmproj?: string | null;
+    mmproj_files: { filename: string; size_bytes?: number; size_gb: number; sha256?: string | null }[];
+    supports_vision?: boolean;
   }>(`${BASE}/hf-repo-files?${params.toString()}`);
   return data;
 }
@@ -260,17 +264,23 @@ export async function getDiskUsage(): Promise<DiskUsage> {
   return data;
 }
 
-export async function getLoadedModel(): Promise<{
+export interface LoadedModelStatus {
   loaded: boolean;
   model_id?: string;
   idle_seconds?: number;
-}> {
-  const { data } = await api.get<{
-    loaded?: boolean;
-    model_id?: string;
-    idle_seconds?: number;
-  }>(`${BASE}/loaded`);
-  return { loaded: !!data.model_id, ...data };
+  n_ctx?: number;
+  gpu_active?: boolean;
+  n_gpu_layers?: number;
+  cpu_fallback?: boolean;
+  fallback_reason?: string | null;
+  n_ctx_reduced?: boolean;
+  supports_vision?: boolean;
+  runtime_backend?: string | null;
+}
+
+export async function getLoadedModel(): Promise<LoadedModelStatus> {
+  const { data } = await api.get<LoadedModelStatus>(`${BASE}/loaded`);
+  return { ...data, loaded: Boolean(data.loaded ?? data.model_id) };
 }
 
 // ── Download with SSE progress ─────────────────────────────────────────

@@ -190,20 +190,13 @@ class LocalModelService:
         )
 
     @staticmethod
-    def _find_mmproj_for_model(model_path: str) -> Optional[str]:
-        """Find a companion mmproj-*.gguf file in the same directory if present."""
-        try:
-            parent = pathlib.Path(model_path).parent
-            stem_prefix = pathlib.Path(model_path).stem.split("-")[0].lower()
-            candidates = sorted(parent.glob("*mmproj*.gguf"))
-            for c in candidates:
-                if stem_prefix and stem_prefix in c.name.lower():
-                    return str(c)
-            if candidates:
-                return str(candidates[0])
-        except Exception:
-            pass
-        return None
+    def _find_mmproj_for_model(
+        model_path: str, mmproj_filename: Optional[str] = None
+    ) -> Optional[str]:
+        """Find a companion mmproj projector strictly via metadata or normalized stem."""
+        from services.gguf_inspector import find_matching_mmproj
+
+        return find_matching_mmproj(model_path, mmproj_filename=mmproj_filename)
 
     @staticmethod
     def _compute_dynamic_n_ctx(file_size_gb: float, model_path: str = "") -> int:
@@ -348,10 +341,11 @@ class LocalModelService:
 
         meta = (model_config or {}).get("model_metadata") or {}
         cfg_mmproj = meta.get("mmproj_path")
+        cfg_mmproj_fn = meta.get("mmproj_filename") or (catalog_entry or {}).get("mmproj_filename")
         mmproj_path = (
             cfg_mmproj
             if (cfg_mmproj and os.path.isfile(cfg_mmproj))
-            else self._find_mmproj_for_model(model_path)
+            else self._find_mmproj_for_model(model_path, mmproj_filename=cfg_mmproj_fn)
         )
 
         # Retry cascade: GPU+FA -> CPU -> 4096 CPU -> 512 CPU
@@ -658,6 +652,7 @@ class LocalModelService:
         prompt: Union[str, List[Dict[str, Any]]],
         persona_context: Optional[Dict[str, Any]] = None,
         conversation_history: Optional[List[Dict[str, Any]]] = None,
+        image_urls: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         messages: List[Dict[str, Any]] = []
 
@@ -675,7 +670,18 @@ class LocalModelService:
                 if content:
                     messages.append({"role": role, "content": content})
 
-        messages.append({"role": "user", "content": prompt})
+        if image_urls:
+            if isinstance(prompt, list):
+                user_content: Union[str, List[Dict[str, Any]]] = list(prompt)
+            else:
+                user_content = [{"type": "text", "text": str(prompt or "")}]
+            for url in image_urls:
+                if url:
+                    user_content.append({"type": "image_url", "image_url": {"url": url}})
+        else:
+            user_content = prompt
+
+        messages.append({"role": "user", "content": user_content})
         return messages
 
     # ------------------------------------------------------------------
@@ -967,7 +973,10 @@ class LocalModelService:
 
         Signature and return shapes intentionally match ``OllamaService.call_model``.
         """
-        messages = self._build_messages(prompt, persona_context, conversation_history)
+        image_urls = kwargs.get("image_urls")
+        messages = self._build_messages(
+            prompt, persona_context, conversation_history, image_urls=image_urls
+        )
 
         tools = kwargs.get("tools")
         tool_choice = kwargs.get("tool_choice")
