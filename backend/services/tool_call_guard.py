@@ -84,8 +84,8 @@ class _SchemaGBNFCompiler:
         return cur if isinstance(cur, dict) else None
 
     def compile_tool_args(self, tool_idx: int, parameters: Optional[Dict[str, Any]]) -> str:
-        """Compile a tool's parameters schema into ``tool_<idx>_args`` and return its rule name."""
-        rule_name = f"tool_{tool_idx}_args"
+        """Compile a tool's parameters schema into ``tool-<idx>-args`` and return its rule name."""
+        rule_name = f"tool-{tool_idx}-args"
         if not isinstance(parameters, dict) or not parameters:
             self.rules[rule_name] = "object"
             return rule_name
@@ -128,7 +128,7 @@ class _SchemaGBNFCompiler:
             variants = schema.get(comb)
             if isinstance(variants, list) and variants:
                 sub_rules = [
-                    self._compile_schema(v, f"{rule_prefix}_v{i}", root_schema, depth + 1)
+                    self._compile_schema(v, f"{rule_prefix}-v{i}", root_schema, depth + 1)
                     for i, v in enumerate(variants)
                     if isinstance(v, dict)
                 ]
@@ -139,7 +139,7 @@ class _SchemaGBNFCompiler:
         stype = schema.get("type")
         if isinstance(stype, list):
             sub_rules = [
-                self._compile_type(t, schema, f"{rule_prefix}_t{i}", root_schema, depth + 1)
+                self._compile_type(t, schema, f"{rule_prefix}-t{i}", root_schema, depth + 1)
                 for i, t in enumerate(stype)
                 if isinstance(t, str)
             ]
@@ -174,7 +174,7 @@ class _SchemaGBNFCompiler:
         if stype == "array":
             items = schema.get("items")
             if isinstance(items, dict) and items:
-                item_rule = self._compile_schema(items, f"{rule_prefix}_item", root_schema, depth + 1)
+                item_rule = self._compile_schema(items, f"{rule_prefix}-item", root_schema, depth + 1)
                 self.rules[rule_prefix] = f'"[" ws ( {item_rule} ( ws "," ws {item_rule} )* )? ws "]"'
                 return rule_prefix
             return "array"
@@ -190,9 +190,9 @@ class _SchemaGBNFCompiler:
 
             for idx, (prop_name, prop_schema) in enumerate(props.items()):
                 val_rule = self._compile_schema(
-                    prop_schema, f"{rule_prefix}_p{idx}", root_schema, depth + 1
+                    prop_schema, f"{rule_prefix}-p{idx}", root_schema, depth + 1
                 )
-                kv_rule = f"{rule_prefix}_kv{idx}"
+                kv_rule = f"{rule_prefix}-kv{idx}"
                 key_lit = _json_str_to_gbnf_literal(str(prop_name))
                 self.rules[kv_rule] = f'{key_lit} ws ":" ws {val_rule}'
                 if prop_name in required_set:
@@ -206,7 +206,7 @@ class _SchemaGBNFCompiler:
                     body_parts.append(f'( ws "," ws {okv} )?')
                 self.rules[rule_prefix] = f'"{{" ws {" ".join(body_parts)} ws "}}"'
             else:
-                opt_names = [f"{rule_prefix}_opt{i}" for i in range(len(opt_pairs))]
+                opt_names = [f"{rule_prefix}-opt{i}" for i in range(len(opt_pairs))]
                 for i in range(len(opt_pairs) - 1, -1, -1):
                     if i == len(opt_pairs) - 1:
                         self.rules[opt_names[i]] = opt_pairs[i]
@@ -227,7 +227,7 @@ _BASE_GBNF_RULES = (
     'value ::= string | number | object | array | boolean | "null"\n'
     'boolean ::= "true" | "false"\n'
     'integer ::= "-"? ([0-9] | [1-9] [0-9]*)\n'
-    r'string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F]{4} ) )* "\""'
+    r'string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] ) )* "\""'
     "\n"
     'number ::= ("-"? ([0-9] | [1-9] [0-9]*)) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?\n'
     r"ws ::= ([ \t\n\r])*"
@@ -300,7 +300,7 @@ def schema_to_gbnf(
         name = _extract_tool_name(tdef)
         params = _extract_tool_parameters(tdef)
         args_rule = compiler.compile_tool_args(idx, params)
-        t_rule = f"tool_{idx}"
+        t_rule = f"tool-{idx}"
         tool_lit = _json_str_to_gbnf_literal(name)
         tool_rule_names.append(t_rule)
         tool_dispatch_lines.append(

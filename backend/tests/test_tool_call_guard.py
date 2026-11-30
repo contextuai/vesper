@@ -74,8 +74,12 @@ def test_schema_to_gbnf_compiles_parameter_schemas_and_fallbacks():
         },
     ]
     grammar = schema_to_gbnf(tools)
-    assert "tool_0_args ::=" in grammar
-    assert "tool_1_args ::= object" in grammar
+    assert "tool-0-args ::=" in grammar
+    assert "tool-1-args ::= object" in grammar
+    for line in grammar.splitlines():
+        if "::=" in line:
+            lhs = line.split("::=", 1)[0].strip()
+            assert lhs and all(c.isalnum() or c == "-" for c in lhs), f"Invalid GBNF rule name: {lhs!r}"
     assert '"\\"query\\""' in grammar
     assert '"\\"limit\\""' in grammar
     assert '"\\"fast\\""' in grammar
