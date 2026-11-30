@@ -664,25 +664,27 @@ async def _sync_cloud_chat(
     }
 
 
+def _is_forced_tool_choice(tool_choice: Optional[Any]) -> bool:
+    if tool_choice == "required" or isinstance(tool_choice, dict):
+        return True
+    if isinstance(tool_choice, str) and tool_choice.strip() not in ("", "auto", "none"):
+        return True
+    return False
+
+
 def _resolve_local_tool_params(
     req: ChatCompletionRequest,
 ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Any], Optional[str]]:
-    """Resolve tools, tool_choice, and automatic GBNF grammar for local llama-server."""
+    """Resolve tools, tool_choice, and optional custom grammar for llama-server.
+
+    Note: ``llama-server --jinja`` generates its own internal grammar from ``tools`` +
+    ``tool_choice`` and rejects requests containing both ``tools`` and ``grammar``.
+    """
     if not req.tools or req.tool_choice == "none":
         return (None, "none" if req.tool_choice == "none" else None, req.grammar)
 
     if req.grammar is not None:
-        return (req.tools, req.tool_choice, req.grammar)
-
-    forced = req.tool_choice == "required" or (
-        isinstance(req.tool_choice, dict)
-    ) or (
-        isinstance(req.tool_choice, str)
-        and req.tool_choice.strip() not in ("", "auto", "none")
-    )
-    if forced:
-        grammar = schema_to_gbnf(req.tools, allow_text=False, tool_choice=req.tool_choice)
-        return (req.tools, req.tool_choice, grammar)
+        return (None, None, req.grammar)
 
     return (req.tools, req.tool_choice, None)
 
@@ -771,11 +773,35 @@ async def _sync_chat(
         if msg.get("tool_calls"):
             if choice.get("finish_reason") in (None, "stop"):
                 choice["finish_reason"] = "tool_calls"
-        elif eff_tools and msg.get("content"):
-            repaired = parse_and_repair_tool_calls(
-                msg["content"],
-                allowed_tools=allowed_names or None,
+        elif eff_tools:
+            repaired = (
+                parse_and_repair_tool_calls(
+                    msg["content"],
+                    allowed_tools=allowed_names or None,
+                )
+                if msg.get("content")
+                else []
             )
+            if not repaired and _is_forced_tool_choice(eff_tool_choice):
+                # Grammar-locked fallback retry when --jinja failed to emit a required tool call
+                gbnf = schema_to_gbnf(eff_tools, allow_text=False, tool_choice=eff_tool_choice)
+                retry_resp = await local_model_service.chat_completion(
+                    model_id=model_id,
+                    messages=messages,
+                    max_tokens=req.max_tokens or 2048,
+                    temperature=min(req.temperature if req.temperature is not None else 0.7, 0.2),
+                    top_p=req.top_p if req.top_p is not None else 1.0,
+                    stop=req.stop,
+                    grammar=gbnf,
+                    model_config=model_config,
+                )
+                retry_msg = ((retry_resp.get("choices") or [{}])[0]).get("message") or {}
+                retry_content = parse_think_tags(retry_msg.get("content") or "").content
+                if retry_content:
+                    repaired = parse_and_repair_tool_calls(
+                        retry_content,
+                        allowed_tools=allowed_names or None,
+                    )
             if repaired:
                 msg["tool_calls"] = _parsed_calls_to_openai(repaired)
                 msg["content"] = None

@@ -32,15 +32,51 @@ _SAMPLE_TOOLS = [
 ]
 
 
-def test_sync_chat_forwards_tools_and_required_gbnf_grammar(test_app, isolated_dev_settings):
-    captured: Dict[str, Any] = {}
+def test_sync_chat_forwards_tools_without_conflicting_grammar_and_falls_back_to_gbnf(
+    test_app, isolated_dev_settings
+):
+    from services.local_model_service import LocalModelService
+
+    # Guardrail: _build_chat_payload must never emit both tools and grammar
+    payload = LocalModelService._build_chat_payload(
+        "qwen2.5-coder-7b",
+        [{"role": "user", "content": "hi"}],
+        stream=False,
+        max_tokens=128,
+        temperature=0.1,
+        top_p=1.0,
+        tools=_SAMPLE_TOOLS,
+        tool_choice="required",
+        grammar="root ::= object",
+    )
+    assert "tools" in payload
+    assert "grammar" not in payload
+
+    calls: List[Dict[str, Any]] = []
 
     async def _fake_chat_completion(**kwargs):
-        captured.update(kwargs)
+        calls.append(kwargs)
+        if len(calls) == 1:
+            # First call uses native tools (no grammar alongside tools), returns plain text
+            return {
+                "id": "cmpl-local",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "qwen2.5-coder-7b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Let me check."},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 4},
+            }
+        # Second call is GBNF fallback (tools=None, grammar=...)
         return {
-            "id": "cmpl-local",
+            "id": "cmpl-local-retry",
             "object": "chat.completion",
-            "created": 1,
+            "created": 2,
             "model": "qwen2.5-coder-7b",
             "choices": [
                 {
@@ -80,14 +116,18 @@ def test_sync_chat_forwards_tools_and_required_gbnf_grammar(test_app, isolated_d
         )
 
     assert resp.status_code == 200, resp.text
-    assert captured["tools"] == _SAMPLE_TOOLS
-    assert captured["tool_choice"] == "required"
-    assert captured["grammar"] is not None
-    assert "get_weather" in captured["grammar"]
-    assert captured["stop"] == ["END"]
-    assert captured["frequency_penalty"] == 0.2
-    assert captured["presence_penalty"] == 0.1
-    assert captured["response_format"] == {"type": "json_object"}
+    assert len(calls) == 2
+    assert calls[0]["tools"] == _SAMPLE_TOOLS
+    assert calls[0]["tool_choice"] == "required"
+    assert calls[0]["grammar"] is None
+    assert calls[0]["stop"] == ["END"]
+    assert calls[0]["frequency_penalty"] == 0.2
+    assert calls[0]["presence_penalty"] == 0.1
+    assert calls[0]["response_format"] == {"type": "json_object"}
+
+    assert calls[1].get("tools") is None
+    assert calls[1]["grammar"] is not None
+    assert "get_weather" in calls[1]["grammar"]
 
     body = resp.json()
     choice = body["choices"][0]

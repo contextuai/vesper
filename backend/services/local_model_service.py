@@ -721,10 +721,17 @@ class LocalModelService:
             payload["presence_penalty"] = presence_penalty
         if tools is not None:
             payload["tools"] = tools
-        if tool_choice is not None:
-            payload["tool_choice"] = tool_choice
-        if grammar is not None:
-            payload["grammar"] = grammar
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+            if grammar is not None:
+                logger.debug(
+                    "Omitting custom grammar because tools is present (llama-server rejects both)."
+                )
+        else:
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+            if grammar is not None:
+                payload["grammar"] = grammar
         if response_format is not None:
             payload["response_format"] = response_format
         return payload
