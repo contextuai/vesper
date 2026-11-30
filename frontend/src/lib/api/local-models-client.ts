@@ -386,6 +386,82 @@ export async function benchmarkLocalModel(
   return data;
 }
 
+export interface RuntimeStatus {
+  available: boolean;
+  binary_path?: string | null;
+  tag?: string;
+  backend?: string;
+  requested_backend?: string;
+  recommended_backend?: string;
+  supports_gpu_offload?: boolean;
+  running?: boolean;
+  base_url?: string | null;
+  port?: number | null;
+  cache_dir?: string;
+  last_error?: string | null;
+}
+
+export async function getRuntimeStatus(): Promise<RuntimeStatus> {
+  const { data } = await api.get<RuntimeStatus>(`${BASE}/runtime/status`);
+  return data;
+}
+
+export async function unloadLocalModel(): Promise<{ status: string }> {
+  const { data } = await api.post<{ status: string }>(`${BASE}/unload`, {});
+  return data;
+}
+
+export async function installRuntime(
+  backend: string | undefined,
+  onProgress: (progress: DownloadProgress) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const baseUrl = await getApiBaseUrl();
+  const url = `${baseUrl}${BASE}/runtime/install`;
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(backend ? { backend } : {}),
+    signal,
+  });
+
+  if (!response.ok) {
+    onProgress({ status: "error", detail: `HTTP ${response.status}` });
+    return;
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    onProgress({ status: "error", detail: "No response body" });
+    return;
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("data: ")) {
+        try {
+          const parsed = JSON.parse(trimmed.substring(6)) as DownloadProgress;
+          onProgress(parsed);
+        } catch {
+          // skip malformed lines
+        }
+      }
+    }
+  }
+}
+
 /** Refresh curated catalog from OTA manifest cache (SPEC-34). */
 export async function refreshModelCatalog(): Promise<{
   status?: string;
