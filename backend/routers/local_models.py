@@ -229,11 +229,14 @@ _FAMILY_DEFAULT_LOGOS = {
 async def get_model_catalog(
     category: Optional[str] = Query(None, description="Filter by category"),
     max_ram_gb: Optional[int] = Query(None, description="Max RAM budget in GB"),
+    sort: str = Query("recent", description="Sort order: recent | best_fit | size_asc | size_desc | params_desc | name"),
 ):
     """
     Get the curated local model catalog enriched with Hardware X-Ray fit badges
     and the single best model recommendation for this machine (SPEC-27).
     """
+    from services.model_catalog import sort_catalog_models
+
     raw_models = get_catalog(max_ram_gb=max_ram_gb, category=category)
     hw = get_hardware_profile()
 
@@ -251,6 +254,8 @@ async def get_model_catalog(
         item["is_recommended"] = item["id"] in rec_ids
         item["fit"] = classify_model_fit(item, hw)
         models.append(item)
+
+    models = sort_catalog_models(models, sort_by=sort)
 
     best_for_machine = select_best_model_for_machine(models, hw, category=category)
     if best_for_machine:

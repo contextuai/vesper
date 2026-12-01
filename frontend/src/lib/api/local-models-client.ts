@@ -67,6 +67,10 @@ export interface CatalogModel {
   chat_template: string;
   installed: boolean;
   is_recommended?: boolean;
+  is_new?: boolean;
+  released_at?: string;
+  catalog_source?: string;
+  ota_order?: number;
   fit?: ModelFit;
 }
 

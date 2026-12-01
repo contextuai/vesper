@@ -401,6 +401,7 @@ def _normalize_catalog_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "speed_tier": str(entry.get("speed_tier") or "fast"),
         "chat_template": str(entry.get("chat_template") or "chatml"),
         "is_new": True,
+        "catalog_source": str(entry.get("catalog_source") or "ota"),
         **entry,
         "id": mid,
         "hf_repo": hf_repo,
@@ -459,7 +460,9 @@ def merge_catalog_entries(
         restore_builtin_catalog()
 
     added_or_updated = 0
-    for normalized in validated:
+    for idx, normalized in enumerate(validated, start=1):
+        normalized.setdefault("catalog_source", "ota")
+        normalized["ota_order"] = idx
         mid = str(normalized["id"])
         if mid in model_catalog._CATALOG_BY_ID:
             existing = model_catalog._CATALOG_BY_ID[mid]

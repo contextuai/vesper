@@ -427,6 +427,9 @@ def sync_catalog(
         param_str, param_num = _infer_params(repo_id)
         ram_req = max(2, int(round(size_gb * 1.25)))
         display_name = repo_id.split("/")[-1].replace("-GGUF", "").replace("_", " ").replace("-", " ")
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        raw_mod = str(info.get("lastModified") or item.get("lastModified") or info.get("createdAt") or now_iso)
+        released_at = raw_mod[:10] if len(raw_mod) >= 10 else now_iso[:10]
 
         entry: Dict[str, Any] = {
             "id": mid,
@@ -455,6 +458,8 @@ def sync_catalog(
             "speed_tier": "fast" if param_num <= 9 else "medium",
             "chat_template": "chatml",
             "is_new": True,
+            "released_at": released_at,
+            "added_at": now_iso,
         }
         if sha256:
             entry["sha256"] = sha256
