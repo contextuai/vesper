@@ -28,14 +28,25 @@ Everything runs locally on your machine. No accounts. No cloud sync. No telemetr
 
 ![Vesper Preview](docs/solo-preview.gif)
 
+<details open>
+<summary><strong>Feature Demos (Animated GIFs)</strong></summary>
+
+| Chat Projects, `#tags` & Live `tok/s` Metrics | Connectors Multi-Auth & Allow/Block Governance |
+|:---:|:---:|
+| ![Chat Projects and Speed Metrics](docs/gif-chat-projects-tps.gif) | ![Connector Auth and Tool Governance](docs/gif-connectors-governance.gif) |
+
+</details>
+
 <details>
 <summary><strong>View screenshots</strong></summary>
 
 | | |
 |:---:|:---:|
-| ![Chat](docs/screenshots/001-dashboard-chat.png) **Chat** | ![Model Hub](docs/screenshots/002-ModelHub-Selection.png) **Model Hub** |
+| ![Chat](docs/screenshots/001-dashboard-chat.png) **Chat (`tok/s` Telemetry & Tags)** | ![Chat Projects](docs/screenshots/006-ChatProjects.png) **Chat Projects Popover** |
+| ![Local Docs](docs/screenshots/007-LocalDocs.png) **Local Docs (Hybrid BM25 + Vector RAG)** | ![Model Hub](docs/screenshots/002-ModelHub-Selection.png) **Model Hub (Hardware X-Ray)** |
 | ![Models Installed](docs/screenshots/003-ModelsInstalled.png) **Installed Models** | ![Tools & MCP](docs/screenshots/004-Personas.png) **Tools & MCP** |
-| ![Settings](docs/screenshots/014-Settings.png) **Settings** | |
+| ![Add Connector Governance](docs/screenshots/005-CreatePersona.png) **Connector Discovery & Allow/Block** | ![Memory](docs/screenshots/008-Memory.png) **Local Memory & Recall** |
+| ![Settings Security & Audit](docs/screenshots/014-Settings.png) **Settings (Security, DLP & ABOM)** | |
 
 </details>
 
@@ -45,10 +56,10 @@ Everything runs locally on your machine. No accounts. No cloud sync. No telemetr
 
 ### Focused Vesper Core Navigation
 Vesper provides a clean, zero-bloat local AI workstation:
-- **Chat** — Streaming chat with file & image attachments (local vision via `--mmproj`), collapsible reasoning blocks, clickable RAG citations, inline MCP tool approvals, and a built-in **Memory & Recall** drawer.
+- **Chat** — Streaming chat with **Chat Projects & `#tags`** (inline header `Add to Project` Create & Assign popover plus sidebar filtering), **live & persisted `tok/s` speed telemetry** (real-time streaming speed plus exact engine `tok/s`, output tokens, and TTFT per message), file & image attachments (local vision via `--mmproj`), collapsible reasoning blocks, clickable RAG citations, inline MCP tool approvals, and a built-in **Memory & Recall** drawer.
 - **Local Docs** — Private local knowledge bases for uploaded files and auto-synced folders on disk.
 - **Models** — Hardware-aware GGUF discovery, download, SHA-256 verification, and managed `llama-server` GPU runtime controls.
-- **Tools & MCP** — Connect native offline Model Context Protocol (MCP) servers (`stdio`, `sse`, `streamable-http`), REST APIs, web search, and local file/document tools.
+- **Tools & MCP** — Connect native offline **Model Context Protocol (MCP)** servers (`stdio`, `sse`, `streamable-http`), **REST API Endpoints**, **A2A Agents**, **OpenAPI Specs**, **GraphQL Endpoints**, **Snowflake SQL REST v2**, **Web Search**, SQL databases (**PostgreSQL**, **MySQL**, **MSSQL**), and **Custom Assistants** — with expanded auth types (API Key, Bearer, Basic, OAuth2, Key-Pair JWT, PAT, mTLS, custom headers) and post-test **per-tool & HTTP method (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) Allow/Block governance** enforced at runtime.
 - **Memory** — Inspect, search, pin, and manage auto-recalled durable facts stored locally in SQLite.
 - **Settings** — AI providers (BYOK), Brand Voice, Appearance, Data & Export, Security & Audit, Developer (Local `/v1` server + optional Bearer key), and About.
 

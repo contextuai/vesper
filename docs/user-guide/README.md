@@ -6,10 +6,10 @@ Welcome to **Vesper** (by ContextuAI), your private, local-first, Apache-2.0 ope
 
 | # | Module | What it does |
 |---|--------|-------------|
-| 1 | [Chat](01-chat.md) | Stream conversations with local GGUF or cloud models, attach files with Smart Context Bypass, and inspect your built-in **Memory & Recall** drawer |
+| 1 | [Chat](01-chat.md) | Stream conversations with **Chat Projects & `#tags`**, **live & persisted `tok/s` metrics**, file attachments with Smart Context Bypass, and a built-in **Memory & Recall** drawer |
 | 2 | Local Docs (`/knowledge`) | Upload files or map local folders for hybrid BM25 + vector RAG with clickable `[1]`, `[2]` citations |
 | 3 | [Models](02-model-hub.md) | Hardware-aware GGUF model downloads, GPU acceleration, and BYOK cloud AI providers |
-| 4 | [Tools & MCP](03-personas.md) | Connect Model Context Protocol (MCP) servers, REST APIs, web search, and custom tool behaviors |
+| 4 | [Tools & MCP](03-personas.md) | Connect MCP servers, REST APIs, A2A agents, OpenAPI/GraphQL specs, SQL databases, and web search with multi-auth and Allow/Block governance |
 | 5 | Memory (`/memory`) | Inspect, search, pin, and manage durable facts stored locally in SQLite |
 | 6 | [Settings](09-settings.md) | AI providers, Brand Voice, Appearance, Data & Export, **Security & Audit** (Local DLP, SQLite Audit Log, ABOM Export, Enterprise Policy), **Developer** (`/v1` server), and **About** |
 | 7 | [IDE & OpenAI `/v1` Server](10-openai-endpoint.md) | Use Vesper as the local model backend for Cursor, Continue.dev, Cline, Aider, or Zed |
@@ -35,8 +35,12 @@ Screenshots referenced in these guides are located in [`docs/screenshots/`](../s
 
 | Screenshot | Module |
 |-----------|--------|
-| ![Chat](../screenshots/001-dashboard-chat.png) | Chat |
+| ![Chat](../screenshots/001-dashboard-chat.png) | Chat (`tok/s` & Tags) |
+| ![Chat Projects](../screenshots/006-ChatProjects.png) | Chat Projects Popover |
+| ![Local Docs](../screenshots/007-LocalDocs.png) | Local Docs & RAG |
 | ![Model Hub](../screenshots/002-ModelHub-Selection.png) | Model Hub |
-| ![Models Installed](../screenshots/003-ModelsInstalled.png) | Model Hub |
+| ![Models Installed](../screenshots/003-ModelsInstalled.png) | Model Hub (Installed) |
 | ![Tools & MCP](../screenshots/004-Personas.png) | Tools & MCP |
-| ![Settings](../screenshots/014-Settings.png) | Settings |
+| ![Add Connector Governance](../screenshots/005-CreatePersona.png) | Connector Governance |
+| ![Memory](../screenshots/008-Memory.png) | Memory |
+| ![Settings](../screenshots/014-Settings.png) | Settings (Security & Audit) |
