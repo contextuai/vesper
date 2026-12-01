@@ -4,6 +4,7 @@ import type {
   ChatSession,
   ChatMessage,
   ChatMessageMetadata,
+  StreamingStats,
   ToolApprovalRequest,
 } from "@/types/chat";
 import type { ModelConfig } from "@/lib/api/models-client";
@@ -73,6 +74,7 @@ export default function ChatPage() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingContent, setStreamingContent] = useState("");
   const [streamingThinking, setStreamingThinking] = useState("");
+  const [streamingStats, setStreamingStats] = useState<StreamingStats | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [errorModal, setErrorModal] = useState<string | null>(null);
   const [runtimeWarning, setRuntimeWarning] = useState<string | null>(null);
@@ -417,6 +419,7 @@ export default function ChatPage() {
     setIsStreaming(true);
     setStreamingContent("");
     setStreamingThinking("");
+    setStreamingStats(null);
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -424,6 +427,27 @@ export default function ChatPage() {
     let fullResponse = "";
     let fullThinking = "";
     let lastMetadata: ChatMessageMetadata | undefined = undefined;
+    const streamStart = performance.now();
+    let firstTokenAt: number | null = null;
+    let lastStatsPaint = 0;
+
+    const updateLiveStats = () => {
+      const now = performance.now();
+      if (firstTokenAt !== null && (lastStatsPaint === 0 || now - lastStatsPaint >= 150)) {
+        lastStatsPaint = now;
+        const approxTokens = Math.max(
+          1,
+          Math.round((fullResponse.length + fullThinking.length) / 4)
+        );
+        const genSec = Math.max((now - firstTokenAt) / 1000, 0.05);
+        setStreamingStats({
+          tokensPerSecond: Math.round((approxTokens / genSec) * 10) / 10,
+          outputTokens: approxTokens,
+          ttftMs: Math.round(firstTokenAt - streamStart),
+          elapsedMs: Math.round(now - streamStart),
+        });
+      }
+    };
 
     try {
       for await (const chunk of sendMessageStream(
@@ -438,11 +462,19 @@ export default function ChatPage() {
         if (abortRef.current) break;
 
         if (chunk.type === "thinking") {
+          if (chunk.data && firstTokenAt === null) {
+            firstTokenAt = performance.now();
+          }
           fullThinking += chunk.data;
           setStreamingThinking(fullThinking);
+          updateLiveStats();
         } else if (chunk.type === "chunk") {
+          if (chunk.data && firstTokenAt === null) {
+            firstTokenAt = performance.now();
+          }
           fullResponse += chunk.data;
           setStreamingContent(fullResponse);
+          updateLiveStats();
         } else if (chunk.type === "tool_approval_required" && chunk.toolApproval) {
           const req = chunk.toolApproval;
           setPendingToolApprovals((prev) =>
@@ -509,6 +541,23 @@ export default function ChatPage() {
 
     // Finalize: add assistant message
     if (fullResponse || fullThinking) {
+      let finalMetadata = lastMetadata;
+      if (finalMetadata?.tokens_per_second == null && firstTokenAt !== null) {
+        const now = performance.now();
+        const approxTokens = Math.max(
+          1,
+          Math.round((fullResponse.length + fullThinking.length) / 4)
+        );
+        const genSec = Math.max((now - firstTokenAt) / 1000, 0.05);
+        finalMetadata = {
+          ...(finalMetadata ?? {}),
+          tokens_per_second: Math.round((approxTokens / genSec) * 10) / 10,
+          output_tokens: approxTokens,
+          tokens_estimated: true,
+          ttft_ms: Math.round(firstTokenAt - streamStart),
+          total_time_ms: Math.round(now - streamStart),
+        };
+      }
       const assistantMsg: ChatMessage = {
         message_id: `msg_${Date.now()}_assistant`,
         session_id: sessionId,
@@ -516,7 +565,7 @@ export default function ChatPage() {
         reasoning: fullThinking || undefined,
         message_type: "assistant",
         timestamp: new Date().toISOString(),
-        metadata: lastMetadata,
+        metadata: finalMetadata,
       };
       setMessages((prev) => [...prev, assistantMsg]);
     }
@@ -524,6 +573,7 @@ export default function ChatPage() {
     setIsStreaming(false);
     setStreamingContent("");
     setStreamingThinking("");
+    setStreamingStats(null);
 
     // Refresh session list to update message counts & backend smart title
     loadSessions(sessionId);
@@ -600,16 +650,16 @@ export default function ChatPage() {
   // ── Project & Tag management ───────────────────────────────────
 
   const handleCreateProject = useCallback(
-    async (opts: { name: string; color: string }): Promise<boolean> => {
+    async (opts: { name: string; color: string }): Promise<ChatProject | null> => {
       try {
         const created = await createProject(opts);
         setProjects((prev) =>
           [...prev, created].sort((a, b) => a.name.localeCompare(b.name))
         );
-        return true;
+        return created;
       } catch (err) {
         console.warn("Failed to create project:", err);
-        return false;
+        return null;
       }
     },
     []
@@ -775,6 +825,7 @@ export default function ChatPage() {
           projects={projects}
           currentProjectId={headerProjectId}
           onChangeProject={handleActiveHeaderProjectChange}
+          onCreateProject={handleCreateProject}
           currentTags={headerTags}
           onUpdateTags={handleActiveHeaderTagsChange}
           messages={messages}
@@ -791,6 +842,7 @@ export default function ChatPage() {
           messages={messages}
           streamingContent={streamingContent}
           streamingThinking={streamingThinking}
+          streamingStats={streamingStats}
           isStreaming={isStreaming}
           noModel={modelsLoaded && !models.some((m) => m.enabled)}
           onSelectStarterPrompt={(prompt) => setInput(prompt)}

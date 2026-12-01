@@ -87,7 +87,19 @@ export interface ChatMessageMetadata {
   n_ctx_reduced?: boolean;
   n_ctx?: number;
   trimmed_messages_count?: number;
+  tokens_per_second?: number;
+  output_tokens?: number;
+  tokens_estimated?: boolean;
+  ttft_ms?: number;
+  total_time_ms?: number;
   [key: string]: unknown;
+}
+
+export interface StreamingStats {
+  tokensPerSecond: number;
+  outputTokens: number;
+  ttftMs: number | null;
+  elapsedMs: number;
 }
 
 export interface ChatMessage {

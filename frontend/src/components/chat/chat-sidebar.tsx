@@ -35,7 +35,7 @@ interface ChatSidebarProps {
   activeTag: string | null;
   onSelectProject: (projectId: string | null) => void;
   onSelectTag: (tag: string | null) => void;
-  onCreateProject: (opts: { name: string; color: string }) => Promise<boolean> | boolean | Promise<void> | void;
+  onCreateProject: (opts: { name: string; color: string }) => Promise<ChatProject | boolean | null | void> | boolean | void;
   onRenameProject: (projectId: string, name: string) => Promise<void> | void;
   onDeleteProject: (projectId: string) => Promise<void> | void;
   onMoveSessionToProject: (sessionId: string, projectId: string | null) => Promise<void> | void;
@@ -195,7 +195,7 @@ export default function ChatSidebar({
     if (!name) return;
     setProjectError(null);
     const res = await onCreateProject({ name, color: newProjectColor });
-    if (res === false) {
+    if (res === false || res === null) {
       setProjectError("Failed to create project");
       return;
     }
