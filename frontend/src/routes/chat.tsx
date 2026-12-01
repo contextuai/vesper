@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import type {
+  ChatProject,
   ChatSession,
   ChatMessage,
   ChatMessageMetadata,
@@ -22,6 +23,10 @@ import {
   archiveSession,
   updateSession,
   uploadChatFile,
+  listProjects,
+  createProject,
+  updateProject,
+  deleteProject,
 } from "@/lib/api/chat-client";
 import ChatSidebar from "@/components/chat/chat-sidebar";
 import ChatHeader from "@/components/chat/chat-header";
@@ -46,10 +51,15 @@ export default function ChatPage() {
   const [personas, setPersonas] = useState<Persona[]>([]);
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([]);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [projects, setProjects] = useState<ChatProject[]>([]);
 
-  // ── Active session state ───────────────────────────────────────
+  // ── Active session & grouping state ────────────────────────────
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionTitle, setSessionTitle] = useState("New Chat");
+  const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
+  const [draftTags, setDraftTags] = useState<string[]>([]);
+  const [activeFilterProjectId, setActiveFilterProjectId] = useState<string | null>(null);
+  const [activeFilterTag, setActiveFilterTag] = useState<string | null>(null);
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
   const [selectedPersonaId, setSelectedPersonaId] = useState<string | null>(null);
   const [selectedKnowledgeBaseId, setSelectedKnowledgeBaseId] = useState<string | null>(null);
@@ -100,6 +110,7 @@ export default function ChatPage() {
       loadPersonas();
       loadKnowledgeBases();
       loadSessions();
+      loadProjects();
     }
 
     waitForBackend();
@@ -206,17 +217,35 @@ export default function ChatPage() {
     }
   }
 
-  async function loadSessions() {
+  async function loadSessions(syncActiveSessionId?: string | null) {
     try {
       const response = await listUserSessions({
-        limit: 50,
+        limit: 100,
         status: "active",
         sortBy: "updated_at",
         sortOrder: "desc",
       });
-      setSessions(response.sessions || []);
+      const list = response.sessions || [];
+      setSessions(list);
+      const targetId = syncActiveSessionId ?? activeSessionId;
+      if (targetId) {
+        const match = list.find(
+          (s) => (s.id || s.sessionId || s.session_id) === targetId
+        );
+        if (match?.title) {
+          setSessionTitle(match.title);
+        }
+      }
     } catch (err) {
       console.warn("Failed to load sessions:", err);
+    }
+  }
+
+  async function loadProjects() {
+    try {
+      setProjects(await listProjects());
+    } catch (err) {
+      console.warn("Failed to load chat projects:", err);
     }
   }
 
@@ -243,6 +272,8 @@ export default function ChatPage() {
       setSessionTitle(session.title || "New Chat");
       if (session.modelId) setSelectedModelId(session.modelId);
       if (session.personaId) setSelectedPersonaId(session.personaId);
+      setDraftProjectId(session.projectId ?? session.project_id ?? null);
+      setDraftTags(session.tags || []);
     }
 
     // Load messages
@@ -257,12 +288,14 @@ export default function ChatPage() {
     }
   }, [sessions]);
 
-  const handleNewChat = useCallback(() => {
+  const handleNewChat = useCallback((projectId?: string | null) => {
     setActiveSessionId(null);
     setMessages([]);
     setStreamingContent("");
     setStreamingThinking("");
     setSessionTitle("New Chat");
+    setDraftProjectId(projectId ?? null);
+    setDraftTags([]);
     setInput("");
     setAttachedFiles((prev) => {
       prev.forEach((f) => f.previewUrl && URL.revokeObjectURL(f.previewUrl));
@@ -353,6 +386,8 @@ export default function ChatPage() {
           title: displayPrompt.slice(0, 30),
           modelId: selectedModelId || undefined,
           personaId: selectedPersonaId || undefined,
+          projectId: draftProjectId ?? undefined,
+          tags: draftTags.length > 0 ? draftTags : undefined,
         });
         const realId =
           created.id || created.sessionId || created.session_id || newId;
@@ -362,6 +397,7 @@ export default function ChatPage() {
 
         // Refresh session list from backend (avoids duplicates from optimistic add + reload)
         loadSessions();
+        loadProjects();
       } catch (err) {
         console.warn("Failed to create session, using local ID:", err);
       }
@@ -489,9 +525,9 @@ export default function ChatPage() {
     setStreamingContent("");
     setStreamingThinking("");
 
-    // Refresh session list to update message counts
-    loadSessions();
-  }, [input, isStreaming, uploadingFiles, attachedFiles, activeSessionId, selectedModelId, selectedPersonaId, selectedKnowledgeBaseId]);
+    // Refresh session list to update message counts & backend smart title
+    loadSessions(sessionId);
+  }, [input, isStreaming, uploadingFiles, attachedFiles, activeSessionId, selectedModelId, selectedPersonaId, selectedKnowledgeBaseId, draftProjectId, draftTags]);
 
   const handleStop = useCallback(() => {
     abortRef.current = true;
@@ -513,6 +549,7 @@ export default function ChatPage() {
         if (activeSessionId === sessionId) {
           handleNewChat();
         }
+        loadProjects();
       } catch (err) {
         console.warn("Failed to delete session:", err);
       }
@@ -532,6 +569,7 @@ export default function ChatPage() {
         if (activeSessionId === sessionId) {
           handleNewChat();
         }
+        loadProjects();
       } catch (err) {
         console.warn("Failed to archive session:", err);
       }
@@ -559,6 +597,135 @@ export default function ChatPage() {
     [activeSessionId]
   );
 
+  // ── Project & Tag management ───────────────────────────────────
+
+  const handleCreateProject = useCallback(
+    async (opts: { name: string; color: string }): Promise<boolean> => {
+      try {
+        const created = await createProject(opts);
+        setProjects((prev) =>
+          [...prev, created].sort((a, b) => a.name.localeCompare(b.name))
+        );
+        return true;
+      } catch (err) {
+        console.warn("Failed to create project:", err);
+        return false;
+      }
+    },
+    []
+  );
+
+  const handleRenameProject = useCallback(
+    async (projectId: string, name: string) => {
+      try {
+        const updated = await updateProject(projectId, { name });
+        setProjects((prev) =>
+          prev
+            .map((p) => (p.id === projectId ? { ...p, ...updated, name } : p))
+            .sort((a, b) => a.name.localeCompare(b.name))
+        );
+      } catch (err) {
+        console.warn("Failed to rename project:", err);
+      }
+    },
+    []
+  );
+
+  const handleDeleteProject = useCallback(
+    async (projectId: string) => {
+      try {
+        await deleteProject(projectId);
+        setProjects((prev) => prev.filter((p) => p.id !== projectId));
+        setSessions((prev) =>
+          prev.map((s) => {
+            const pid = s.projectId ?? s.project_id ?? null;
+            return pid === projectId ? { ...s, projectId: null, project_id: null } : s;
+          })
+        );
+        if (activeFilterProjectId === projectId) {
+          setActiveFilterProjectId(null);
+        }
+        if (draftProjectId === projectId) {
+          setDraftProjectId(null);
+        }
+      } catch (err) {
+        console.warn("Failed to delete project:", err);
+      }
+    },
+    [activeFilterProjectId, draftProjectId]
+  );
+
+  const handleMoveSessionToProject = useCallback(
+    async (sessionId: string, projectId: string | null) => {
+      setSessions((prev) =>
+        prev.map((s) => {
+          const sid = s.id || s.sessionId || s.session_id;
+          return sid === sessionId ? { ...s, projectId, project_id: projectId } : s;
+        })
+      );
+      if (activeSessionId === sessionId) {
+        setDraftProjectId(projectId);
+      }
+      try {
+        await updateSession(sessionId, { projectId });
+        loadProjects();
+      } catch (err) {
+        console.warn("Failed to move session to project:", err);
+        loadSessions();
+      }
+    },
+    [activeSessionId]
+  );
+
+  const handleUpdateSessionTags = useCallback(
+    async (sessionId: string, tags: string[]) => {
+      setSessions((prev) =>
+        prev.map((s) => {
+          const sid = s.id || s.sessionId || s.session_id;
+          return sid === sessionId ? { ...s, tags } : s;
+        })
+      );
+      if (activeSessionId === sessionId) {
+        setDraftTags(tags);
+      }
+      try {
+        await updateSession(sessionId, { tags });
+      } catch (err) {
+        console.warn("Failed to update session tags:", err);
+        loadSessions();
+      }
+    },
+    [activeSessionId]
+  );
+
+  const handleActiveHeaderProjectChange = useCallback(
+    (projectId: string | null) => {
+      setDraftProjectId(projectId);
+      if (activeSessionId) {
+        handleMoveSessionToProject(activeSessionId, projectId);
+      }
+    },
+    [activeSessionId, handleMoveSessionToProject]
+  );
+
+  const handleActiveHeaderTagsChange = useCallback(
+    (tags: string[]) => {
+      setDraftTags(tags);
+      if (activeSessionId) {
+        handleUpdateSessionTags(activeSessionId, tags);
+      }
+    },
+    [activeSessionId, handleUpdateSessionTags]
+  );
+
+  const activeSessionObj = activeSessionId
+    ? sessions.find((s) => (s.id || s.sessionId || s.session_id) === activeSessionId)
+    : undefined;
+  const headerProjectId = activeSessionObj
+    ? (activeSessionObj.projectId ?? activeSessionObj.project_id ?? null)
+    : draftProjectId;
+  const headerTags = activeSessionObj ? (activeSessionObj.tags || []) : draftTags;
+
   // ── Render ─────────────────────────────────────────────────────
 
   return (
@@ -573,13 +740,23 @@ export default function ChatPage() {
           <div className="absolute inset-y-0 left-0 z-30 h-full">
             <ChatSidebar
               sessions={sessions}
+              projects={projects}
               activeSessionId={activeSessionId}
+              activeProjectId={activeFilterProjectId}
+              activeTag={activeFilterTag}
+              onSelectProject={setActiveFilterProjectId}
+              onSelectTag={setActiveFilterTag}
+              onCreateProject={handleCreateProject}
+              onRenameProject={handleRenameProject}
+              onDeleteProject={handleDeleteProject}
+              onMoveSessionToProject={handleMoveSessionToProject}
+              onUpdateSessionTags={handleUpdateSessionTags}
               onSelectSession={(id) => {
                 handleSelectSession(id);
                 setSidebarCollapsed(true);
               }}
-              onNewChat={() => {
-                handleNewChat();
+              onNewChat={(projId) => {
+                handleNewChat(projId);
                 setSidebarCollapsed(true);
               }}
               onDeleteSession={handleDeleteSession}
@@ -595,6 +772,11 @@ export default function ChatPage() {
         <ChatHeader
           sessionTitle={sessionTitle}
           onRenameSession={handleRenameSession}
+          projects={projects}
+          currentProjectId={headerProjectId}
+          onChangeProject={handleActiveHeaderProjectChange}
+          currentTags={headerTags}
+          onUpdateTags={handleActiveHeaderTagsChange}
           messages={messages}
           draftInput={input}
           selectedModel={models.find((m) => m.id === selectedModelId) ?? null}

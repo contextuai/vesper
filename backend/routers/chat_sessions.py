@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, Query, Request, Depends
 from typing import List, Dict, Any, Optional
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, ValidationError
 import os
 import uuid
 import re
@@ -32,25 +32,45 @@ async def get_message_repository() -> MessageRepository:
     return MessageRepository(db)
 
 
+def _normalize_tags(raw_tags: Optional[List[str]]) -> Optional[List[str]]:
+    if raw_tags is None:
+        return None
+    cleaned: List[str] = []
+    seen = set()
+    for t in raw_tags:
+        s = str(t or "").strip()
+        if not s:
+            continue
+        key = s.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(s[:40])
+        if len(cleaned) >= 10:
+            break
+    return cleaned
+
+
 # Pydantic models for validation
 class SessionCreate(BaseModel):
-    model_config = ConfigDict(protected_namespaces=())
+    model_config = ConfigDict(protected_namespaces=(), populate_by_name=True)
 
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     description: Optional[str] = Field(None, max_length=500)
-    persona_id: Optional[str] = None
-    model_id: Optional[str] = None
-    tags: Optional[List[str]] = Field(None, max_items=10)
+    persona_id: Optional[str] = Field(None, alias="personaId")
+    model_id: Optional[str] = Field(None, alias="modelId")
+    project_id: Optional[str] = Field(None, alias="projectId")
+    tags: Optional[List[str]] = Field(None, max_length=10)
     is_favorite: bool = False
 
 class SessionUpdate(BaseModel):
-    model_config = ConfigDict(protected_namespaces=())
+    model_config = ConfigDict(protected_namespaces=(), populate_by_name=True)
 
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     description: Optional[str] = Field(None, max_length=500)
-    persona_id: Optional[str] = None
-    model_id: Optional[str] = None
-    tags: Optional[List[str]] = Field(None, max_items=10)
+    persona_id: Optional[str] = Field(None, alias="personaId")
+    model_id: Optional[str] = Field(None, alias="modelId")
+    project_id: Optional[str] = Field(None, alias="projectId")
+    tags: Optional[List[str]] = Field(None, max_length=10)
     is_favorite: Optional[bool] = None
 
 class SessionResponse(BaseModel):
@@ -66,6 +86,7 @@ class SessionResponse(BaseModel):
     description: Optional[str] = None
     persona_id: Optional[str] = Field(None, alias="personaId")
     model_id: Optional[str] = Field(None, alias="modelId")
+    project_id: Optional[str] = Field(None, alias="projectId")
     tags: Optional[List[str]] = None
     is_favorite: bool = Field(False, alias="isFavorite")
     message_count: int = Field(0, alias="messageCount")
@@ -125,8 +146,11 @@ def create_session_dict(user_id: str, session_data: SessionCreate, session_id: s
         session_dict["persona_id"] = session_data.persona_id
     if session_data.model_id:
         session_dict["model_id"] = session_data.model_id
-    if session_data.tags:
-        session_dict["tags"] = session_data.tags
+    if session_data.project_id:
+        session_dict["project_id"] = session_data.project_id
+    normalized_tags = _normalize_tags(session_data.tags)
+    if normalized_tags:
+        session_dict["tags"] = normalized_tags
 
     return session_dict
 
@@ -142,6 +166,7 @@ def format_session_response(session_item: Dict[str, Any]) -> SessionResponse:
         description=session_item.get("description"),
         persona_id=session_item.get("persona_id"),
         model_id=session_item.get("model_id"),
+        project_id=session_item.get("project_id"),
         tags=session_item.get("tags"),
         is_favorite=session_item.get("is_favorite", False),
         message_count=int(session_item.get("message_count", 0)),
@@ -159,39 +184,36 @@ async def create_session(
 ):
     """Create a new chat session"""
     try:
-        # Log incoming request details
-        print(f"=== CREATE SESSION REQUEST ===")
-        print(f"URL: {request.url}")
-        print(f"Method: {request.method}")
-        print(f"Headers: {dict(request.headers)}")
+        try:
+            request_data = await request.json()
+        except Exception:
+            raise HTTPException(status_code=422, detail="Invalid JSON request body")
 
-        request_data = await request.json()
-        print(f"Request Body: {request_data}")
+        if not isinstance(request_data, dict):
+            raise HTTPException(status_code=422, detail="Request body must be a JSON object")
 
-        user_id = request_data.get("userId")  # Map userId -> user_id
-        print(f"Extracted userId: {user_id}")
-
+        user_id = request_data.get("userId") or request_data.get("user_id")
         if not user_id:
-            # Also check query param
             user_id = request.query_params.get("user_id")
         if not user_id:
             user_id = "desktop-user"
 
-        # Parse session fields from the request body
-        session = SessionCreate(
-            title=request_data.get("title"),
-            persona_id=request_data.get("personaId") or request_data.get("persona_id"),
-            model_id=request_data.get("modelId") or request_data.get("model_id"),
-        )
+        try:
+            session = SessionCreate(
+                title=request_data.get("title"),
+                description=request_data.get("description"),
+                persona_id=request_data.get("personaId") or request_data.get("persona_id"),
+                model_id=request_data.get("modelId") or request_data.get("model_id"),
+                project_id=request_data.get("projectId") or request_data.get("project_id"),
+                tags=request_data.get("tags"),
+                is_favorite=bool(request_data.get("isFavorite", request_data.get("is_favorite", False))),
+            )
+        except ValidationError as ve:
+            raise HTTPException(status_code=422, detail=ve.errors())
+
         session_id = str(uuid.uuid4())
-        print(f"Generated session_id: {session_id}")
-
         session_dict = create_session_dict(user_id, session, session_id)
-        print(f"Session dict created: {session_dict}")
-
-        # Save to MongoDB via repository
         created_session = await session_repo.create(session_dict)
-        print(f"Session saved to MongoDB")
 
         # Capture session start analytics (non-blocking)
         await capture_session_analytics(
@@ -199,23 +221,14 @@ async def create_session(
             session_id=session_id,
             is_start=True
         )
-        print(f"Session analytics captured")
 
-        response_data = SessionCreateResponse(
+        return SessionCreateResponse(
             success=True,
             session=format_session_response(created_session)
         )
-        print(f"Response: {response_data}")
-        print(f"=== SESSION CREATED SUCCESSFULLY ===")
-
-        return response_data
     except HTTPException:
         raise
     except Exception as e:
-        print(f"ERROR: Session creation failed: {e}")
-        print(f"Exception type: {type(e)}")
-        import traceback
-        print(f"Traceback: {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=f"Failed to create session: {str(e)}")
 
 # Enhanced functions for chat orchestration
@@ -457,10 +470,12 @@ async def list_user_sessions(
     limit: Optional[int] = Query(20, ge=1, le=100),
     last_evaluated_key: Optional[str] = None,
     favorites_only: Optional[bool] = False,
-    status: Optional[str] = Query(None, regex="^(active|archived|deleted)$"),
+    status: Optional[str] = Query(None, pattern="^(active|archived|deleted)$"),
     search: Optional[str] = None,
-    sort_by: Optional[str] = Query("created_at", regex="^(created_at|updated_at|last_message_at)$"),
-    sort_order: Optional[str] = Query("desc", regex="^(asc|desc)$"),
+    project_id: Optional[str] = None,
+    tag: Optional[str] = None,
+    sort_by: Optional[str] = Query("created_at", pattern="^(created_at|updated_at|last_message_at)$"),
+    sort_order: Optional[str] = Query("desc", pattern="^(asc|desc)$"),
     session_repo: SessionRepository = Depends(get_session_repository)
 ):
     """List user's chat sessions with filtering and pagination"""
@@ -478,18 +493,17 @@ async def list_user_sessions(
         if favorites_only:
             filter_query["is_favorite"] = True
 
-        # Add search filter
+        # Add search filter (escape regex metacharacters so user input is matched literally)
         if search:
+            safe_search = re.escape(search)
             filter_query["$or"] = [
-                {"title": {"$regex": search, "$options": "i"}},
-                {"description": {"$regex": search, "$options": "i"}}
+                {"title": {"$regex": safe_search, "$options": "i"}},
+                {"description": {"$regex": safe_search, "$options": "i"}}
             ]
 
         # Calculate offset from last_evaluated_key (for pagination compatibility)
         offset = 0
         if last_evaluated_key:
-            # In MongoDB, we can use skip/limit instead of DynamoDB's LastEvaluatedKey
-            # For simplicity, treat last_evaluated_key as an offset indicator
             try:
                 offset = int(last_evaluated_key)
             except ValueError:
@@ -499,18 +513,40 @@ async def list_user_sessions(
         sort_direction = -1 if sort_order == 'desc' else 1
         sort_field = sort_by if sort_by else 'created_at'
 
-        # Query sessions using repository
-        sessions = await session_repo.get_all(
-            filter=filter_query,
-            skip=offset,
-            limit=limit + 1,  # Fetch one extra to check if there's more
-            sort=[(sort_field, sort_direction)]
-        )
-
-        # Check if there are more results
-        has_more = len(sessions) > limit
-        if has_more:
-            sessions = sessions[:limit]  # Remove the extra item
+        # When filtering by project_id or tag, fetch all matching user sessions first
+        # so filtering works identically on SQLite DatabaseProxy and pagination is accurate.
+        if project_id is not None or tag:
+            all_matching = await session_repo.get_all(
+                filter=filter_query,
+                skip=0,
+                limit=1000,
+                sort=[(sort_field, sort_direction)]
+            )
+            if project_id is not None:
+                if project_id == "unassigned":
+                    all_matching = [s for s in all_matching if not s.get("project_id")]
+                else:
+                    all_matching = [s for s in all_matching if s.get("project_id") == project_id]
+            if tag:
+                target_tag = tag.strip().lower()
+                all_matching = [
+                    s for s in all_matching
+                    if any(str(t).strip().lower() == target_tag for t in (s.get("tags") or []))
+                ]
+            sliced = all_matching[offset: offset + limit + 1]
+            has_more = len(sliced) > limit
+            sessions = sliced[:limit]
+        else:
+            # Query sessions using repository
+            sessions = await session_repo.get_all(
+                filter=filter_query,
+                skip=offset,
+                limit=limit + 1,  # Fetch one extra to check if there's more
+                sort=[(sort_field, sort_direction)]
+            )
+            has_more = len(sessions) > limit
+            if has_more:
+                sessions = sessions[:limit]  # Remove the extra item
 
         # Format sessions
         formatted_sessions = [format_session_response(session) for session in sessions]
@@ -557,7 +593,9 @@ async def update_session(
             raise HTTPException(status_code=404, detail="Session not found")
 
         # Update only provided fields
-        update_data = session_update.dict(exclude_unset=True)
+        update_data = session_update.model_dump(exclude_unset=True)
+        if "tags" in update_data:
+            update_data["tags"] = _normalize_tags(update_data["tags"]) or []
         update_data['updated_at'] = datetime.utcnow().isoformat() + "Z"
 
         # Extend expiry date

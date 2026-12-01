@@ -10,6 +10,7 @@ from .model_repository import ModelRepository
 from .persona_repository import PersonaRepository
 from .persona_type_repository import PersonaTypeRepository
 from .persona_access_repository import PersonaAccessRepository
+from .project_repository import ProjectRepository
 from .session_repository import SessionRepository
 from .message_repository import MessageRepository
 from .user_repository import UserRepository
@@ -23,6 +24,7 @@ __all__ = [
     "PersonaRepository",
     "PersonaTypeRepository",
     "PersonaAccessRepository",
+    "ProjectRepository",
     "SessionRepository",
     "MessageRepository",
     "UserRepository",

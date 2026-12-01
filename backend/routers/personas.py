@@ -31,10 +31,12 @@ async def get_persona_type_repository(db: AsyncIOMotorDatabase = Depends(get_dat
 # Pydantic models for validation
 class Persona(BaseModel):
     name: str = Field(..., min_length=1)
-    description: str
+    description: str = ""
     persona_type_id: str = Field(..., min_length=1)
-    user_id: str = Field(..., min_length=1)
+    user_id: str = Field(default="desktop-user", min_length=1)
     credentials: Dict[str, Any] = Field(default_factory=dict)
+    system_prompt: Optional[str] = None
+    tool_policy: Optional[Dict[str, Any]] = None
     category: Optional[str] = None
     icon: Optional[str] = None
     status: str = Field(default="active", pattern="^(active|inactive)$")
@@ -213,6 +215,12 @@ async def update_persona(
         if updated_persona is None:
             raise HTTPException(status_code=404, detail="Persona not found")
 
+        try:
+            from services.tools.tool_registry import get_tool_registry
+            get_tool_registry().clear_cache(persona_id)
+        except Exception:
+            pass
+
         return updated_persona
     except HTTPException:
         raise
@@ -235,6 +243,12 @@ async def delete_persona(
 
         if not deleted:
             raise HTTPException(status_code=404, detail="Persona not found")
+
+        try:
+            from services.tools.tool_registry import get_tool_registry
+            get_tool_registry().clear_cache(persona_id)
+        except Exception:
+            pass
 
         return {"message": "Persona deleted successfully", "id": persona_id}
     except HTTPException:
@@ -274,6 +288,9 @@ async def test_connection(request: TestConnectionRequest):
                 # GitLab: use custom base_url or default to gitlab.com
                 base_url = (request.credentials.get("base_url") or "https://gitlab.com").rstrip("/")
                 api_url = f"{base_url}/api/v4/user"
+
+            from services.connector_auth import validate_connector_url
+            validate_connector_url(api_url, "scm_test_connection")
 
             start_time = time.time()
             try:
@@ -335,6 +352,15 @@ async def test_connection(request: TestConnectionRequest):
             mcp = MCPTools(persona_id=f"test-{uuid.uuid4()}", credentials=request.credentials)
             result = await mcp.discover_tools()
             if result.get("success"):
+                tools_list = [
+                    {
+                        "name": str(t.get("name") or ""),
+                        "description": str(t.get("description") or ""),
+                        "input_schema": t.get("input_schema") if isinstance(t.get("input_schema"), dict) else {},
+                    }
+                    for t in result.get("tools", [])
+                    if isinstance(t, dict) and t.get("name")
+                ]
                 return {
                     "success": True,
                     "message": f"Connected to MCP server — discovered {result['tool_count']} tools",
@@ -342,11 +368,41 @@ async def test_connection(request: TestConnectionRequest):
                     "details": {
                         "server_info": result.get("server_info", {}),
                         "tool_count": result["tool_count"],
-                        "tools": [t["name"] for t in result.get("tools", [])[:10]],
+                        "tools": tools_list,
                     },
                 }
             else:
                 return {"success": False, "error": result.get("error", "MCP connection failed")}
+
+        # --- API Endpoint persona type ---
+        if persona_type_lower in ("api_integration", "api_connector"):
+            from services.connector_auth import test_api_endpoint
+            return await test_api_endpoint(request.credentials)
+
+        # --- Snowflake SQL REST API v2 ---
+        if "snowflake" in persona_type_lower:
+            from services.connector_auth import test_snowflake_sql_api
+            return await test_snowflake_sql_api(request.credentials)
+
+        # --- Web Search ---
+        if persona_type_lower in ("web_search", "web_researcher"):
+            from services.connector_auth import test_web_search
+            return await test_web_search(request.credentials)
+
+        # --- A2A Agent ---
+        if persona_type_lower == "a2a_agent":
+            from services.connector_auth import test_a2a_agent
+            return await test_a2a_agent(request.credentials)
+
+        # --- OpenAPI / Swagger Spec ---
+        if persona_type_lower == "openapi_spec":
+            from services.connector_auth import test_openapi_spec
+            return await test_openapi_spec(request.credentials)
+
+        # --- GraphQL Endpoint ---
+        if persona_type_lower == "graphql_endpoint":
+            from services.connector_auth import test_graphql_endpoint
+            return await test_graphql_endpoint(request.credentials)
 
         # --- Email persona type ---
         if "email" in persona_type_lower:
@@ -399,7 +455,6 @@ async def test_connection(request: TestConnectionRequest):
             "mysql": "mysql",
             "mssql": "mssql",
             "sqlserver": "mssql",
-            "snowflake": "snowflake",
         }
 
         # Find matching database type
@@ -412,10 +467,14 @@ async def test_connection(request: TestConnectionRequest):
         if not db_type:
             return {
                 "success": False,
-                "error": f"Unsupported persona type '{request.persona_type_id}'. Supported: postgresql, mysql, mssql, snowflake, github, gitlab, mcp_server, email, aws_services"
+                "error": (
+                    f"Unsupported persona type '{request.persona_type_id}'. Supported: "
+                    "mcp, api_integration, snowflake, web_search, a2a_agent, openapi_spec, "
+                    "graphql_endpoint, postgresql, mysql, mssql, github, gitlab, email, aws_services"
+                ),
             }
 
-        if db_type in ("postgresql", "mysql", "mssql", "snowflake"):
+        if db_type in ("postgresql", "mysql", "mssql"):
             return {
                 "success": False,
                 "error": f"Legacy warehouse connector '{db_type}' has been retired in Vesper. Use an MCP server connector instead.",

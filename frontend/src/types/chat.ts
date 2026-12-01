@@ -1,3 +1,14 @@
+export interface ChatProject {
+  id: string;
+  user_id?: string;
+  name: string;
+  description?: string;
+  color: string;
+  session_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface ChatSession {
   id: string;
   sessionId?: string;
@@ -6,6 +17,9 @@ export interface ChatSession {
   title?: string;
   personaId?: string;
   modelId?: string;
+  projectId?: string | null;
+  project_id?: string | null;
+  tags?: string[];
   messageCount: number;
   lastMessageAt?: string;
   createdAt: string;

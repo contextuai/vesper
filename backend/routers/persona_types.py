@@ -22,7 +22,7 @@ class CredentialField(BaseModel):
     name: str
     label: str
     placeholder: Optional[str] = None
-    type: str = Field(..., pattern="^(text|email|password|number|boolean|textarea|select)$")
+    type: str = Field(..., pattern="^(text|email|password|number|boolean|textarea|select|url)$")
     required: bool = True
     options: Optional[List[str]] = None  # For select type dropdown options
 

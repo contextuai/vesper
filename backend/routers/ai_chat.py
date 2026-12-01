@@ -592,7 +592,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
         if request.persona_id:
             try:
                 persona_service = PersonaService()
-                persona_context = await persona_service.build_persona_context(request.persona_id)
+                persona_context = await persona_service.build_persona_instance_context(request.persona_id)
             except Exception as e:
                 logger.warning(f"⚠️ Failed to build persona context: {e}")
         system_prompt_str = str((persona_context or {}).get("system_prompt") or "")
@@ -826,6 +826,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                             local_mcp_servers.append({
                                 "name": _inst.get("name") or request.persona_id,
                                 "credentials": _inst.get("credentials") or {},
+                                "tool_policy": _inst.get("tool_policy") or {},
                             })
                     if request.enabled_tools and any("mcp" in str(t).lower() for t in request.enabled_tools):
                         _all_p = await _p_repo.get_all(
@@ -843,6 +844,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                                     local_mcp_servers.append({
                                         "name": _full_p.get("name") or _pid,
                                         "credentials": _full_p.get("credentials") or {},
+                                        "tool_policy": _full_p.get("tool_policy") or {},
                                     })
                 except Exception as _mcp_exc:
                     logger.warning("⚠️ Failed to resolve local MCP servers: %s", _mcp_exc)
@@ -1350,19 +1352,16 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
         if request.enabled_tools:
             from services.tools.web_tools import WebTools
             from services.tools.api_tools import APITools
-            from services.tools.file_tools import FileTools
 
-            # Map tool types to classes
+            # Map built-in dynamic tool types (file_operations retired in favor of Local Docs / MCP)
             tool_map = {
                 "web_search": WebTools,
                 "api_integration": APITools,
-                "file_operations": FileTools
             }
 
-            # Load requested tools
+            # Load requested tools (only if a configured persona didn't already provide that class)
             for tool_type in request.enabled_tools:
-                if tool_type in tool_map:
-                    # Check if this tool class is already loaded (avoid duplicates)
+                if tool_type in tool_map and not request.persona_id:
                     tool_class = tool_map[tool_type]
                     tool_class_name = tool_class.__name__
                     already_loaded = any(
@@ -1377,8 +1376,10 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                         logger.info(f"✅ Dynamically added {len(new_tools)} {tool_type} tools")
                     else:
                         logger.info(f"⏭️ Skipping {tool_type} - already loaded from persona")
+                elif tool_type in tool_map and request.persona_id:
+                    logger.info(f"⏭️ Skipping unconfigured {tool_type} fallback because persona {request.persona_id} controls tool policy")
                 else:
-                    logger.warning(f"⚠️ Unknown tool type requested: {tool_type}")
+                    logger.warning(f"⚠️ Unknown or retired tool type requested: {tool_type}")
 
         # Initialize Strands Agent with tools
         try:

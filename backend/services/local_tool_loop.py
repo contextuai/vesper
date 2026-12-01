@@ -200,6 +200,7 @@ async def run_local_chat_with_tools(
 
     for idx, srv in enumerate(mcp_servers or []):
         server_name = str(srv.get("name") or srv.get("server_name") or f"mcp_{idx}").strip()
+        srv_policy = srv.get("tool_policy")
         try:
             discovered = await mcp_client.list_tools(srv)
         except Exception as exc:
@@ -212,9 +213,14 @@ async def run_local_chat_with_tools(
             }
             continue
 
+        from services.connector_auth import is_tool_allowed
+
         for t in discovered:
             raw_name = str(t.get("name") or "").strip()
             if not raw_name:
+                continue
+            if not is_tool_allowed(raw_name, srv_policy, server_name=server_name):
+                logger.info("Skipping blocked MCP tool '%s' on server '%s'", raw_name, server_name)
                 continue
             schema = mcp_client.mcp_tool_to_openai_schema(t, server_name=server_name)
             fn_name = schema["function"]["name"]
@@ -344,7 +350,7 @@ async def run_local_chat_with_tools(
         })
 
         tripped = False
-        for tc in calls_to_run:
+        for idx_call, tc in enumerate(calls_to_run):
             tool_name = tc["tool"]
             arguments = tc["arguments"]
             call_id = tc["id"]
@@ -353,6 +359,15 @@ async def run_local_chat_with_tools(
             cb_res = breaker.record_call(tool_name, arguments)
             if not cb_res["allowed"]:
                 tripped = True
+                # Append matching tool-result messages for this and remaining calls
+                # so working_messages keeps valid assistant/tool pairing.
+                for rem_tc in calls_to_run[idx_call:]:
+                    working_messages.append({
+                        "role": "tool",
+                        "tool_call_id": rem_tc["id"],
+                        "name": rem_tc["tool"],
+                        "content": cb_res["reason"],
+                    })
                 yield {
                     "tool_loop_tripped": {
                         "reason": cb_res["reason"],
@@ -429,10 +444,23 @@ async def run_local_chat_with_tools(
 
             try:
                 if tool_executor is not None:
-                    raw_res = await tool_executor(tool_name, arguments)
+                    if allowed_names and tool_name not in allowed_names:
+                        raw_res = {
+                            "success": False,
+                            "error": f"Tool '{tool_name}' is not in the allowed tool list.",
+                        }
+                    else:
+                        raw_res = await tool_executor(tool_name, arguments)
                 elif tool_name in tool_route:
-                    srv_cfg, raw_mcp_name, _srv_label = tool_route[tool_name]
-                    raw_res = await mcp_client.call_tool(srv_cfg, raw_mcp_name, arguments)
+                    srv_cfg, raw_mcp_name, srv_label = tool_route[tool_name]
+                    from services.connector_auth import is_tool_allowed
+                    if not is_tool_allowed(raw_mcp_name, srv_cfg.get("tool_policy"), server_name=srv_label):
+                        raw_res = {
+                            "success": False,
+                            "error": f"Tool '{raw_mcp_name}' is blocked by connector policy.",
+                        }
+                    else:
+                        raw_res = await mcp_client.call_tool(srv_cfg, raw_mcp_name, arguments)
                 else:
                     raw_res = {"success": False, "error": f"Unknown tool '{tool_name}'"}
 
