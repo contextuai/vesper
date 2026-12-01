@@ -10,7 +10,12 @@ import { Cpu, Zap, AlertTriangle, Loader2, CheckCircle2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ChatMessage } from "@/types/chat";
 import type { ModelConfig } from "@/lib/api/models-client";
-import { getLoadedModel, preloadLocalModel, type LoadedModelStatus } from "@/lib/api/local-models-client";
+import {
+  formatComputeBackendLabel,
+  getLoadedModel,
+  preloadLocalModel,
+  type LoadedModelStatus,
+} from "@/lib/api/local-models-client";
 
 interface ContextMeterProps {
   messages: ChatMessage[];
@@ -102,6 +107,16 @@ export function ContextMeter({
   const isNearLimit = ratio >= 0.8;
   const isWarning = ratio >= 0.6 && ratio < 0.8;
   const isCpuFallback = Boolean(isWarm && loadedStatus?.cpu_fallback);
+  const isGpuActive = Boolean(isWarm && loadedStatus?.gpu_active);
+  const isCpuActive = Boolean(isWarm && !loadedStatus?.gpu_active && !isCpuFallback);
+  const isGpuReady = Boolean(!isWarm && loadedStatus?.gpu_offload_supported);
+  const backendLabel = formatComputeBackendLabel(loadedStatus?.runtime_backend);
+  const offloadTooltip =
+    loadedStatus?.n_gpu_layers === -1
+      ? "all layers offloaded"
+      : typeof loadedStatus?.n_gpu_layers === "number" && loadedStatus.n_gpu_layers > 0
+        ? `${loadedStatus.n_gpu_layers} layers offloaded`
+        : "GPU offload active";
 
   const handlePreload = async () => {
     if (!selectedModel || preloading) return;
@@ -153,7 +168,7 @@ export function ContextMeter({
           ) : isWarm ? (
             <>
               <CheckCircle2 className="w-3 h-3 text-emerald-500" />
-              <span>Warm in RAM</span>
+              <span>{isGpuActive ? "Warm in VRAM" : "Warm in RAM"}</span>
             </>
           ) : (
             <>
@@ -164,8 +179,20 @@ export function ContextMeter({
         </button>
       )}
 
+      {/* Compute Accelerator Badge (GPU Active / GPU Ready / CPU Fallback / CPU) */}
+      {isLocal && isGpuActive && (
+        <span
+          data-testid="gpu-active-badge"
+          title={`Running on GPU${backendLabel ? ` (${backendLabel})` : ""} — ${offloadTooltip}`}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+          <span>{backendLabel ? `GPU · ${backendLabel}` : "GPU"}</span>
+        </span>
+      )}
+
       {/* CPU Fallback Badge */}
-      {isCpuFallback && (
+      {isLocal && isCpuFallback && (
         <span
           data-testid="cpu-fallback-badge"
           title={
@@ -173,11 +200,46 @@ export function ContextMeter({
               ? `CPU Fallback: ${loadedStatus.fallback_reason}`
               : "GPU offload failed or was unavailable — running on CPU"
           }
-          className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium border bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-500/30"
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-500/30"
         >
           <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
           <span>CPU Fallback</span>
         </span>
+      )}
+
+      {/* Active CPU-only Badge */}
+      {isLocal && isCpuActive && (
+        <span
+          data-testid="cpu-active-badge"
+          title="Running on CPU (no GPU offload active)"
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700"
+        >
+          <Cpu className="w-3 h-3 text-neutral-500 shrink-0" />
+          <span>CPU</span>
+        </span>
+      )}
+
+      {/* Idle Readiness Badge */}
+      {isLocal && !isWarm && loadedStatus && (
+        isGpuReady ? (
+          <span
+            data-testid="gpu-ready-badge"
+            title="GPU acceleration ready — model will offload to GPU when loaded"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-500/25"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+            <span>{backendLabel ? `GPU Ready · ${backendLabel}` : "GPU Ready"}</span>
+          </span>
+        ) : (
+          <span
+            data-testid="cpu-ready-badge"
+            title="No supported GPU detected — model will run on CPU"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700"
+          >
+            <Cpu className="w-3 h-3 text-neutral-500 shrink-0" />
+            <span>CPU Mode</span>
+          </span>
+        )
       )}
 
       {/* Context Window Usage Pill */}

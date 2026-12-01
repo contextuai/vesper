@@ -274,12 +274,27 @@ export interface LoadedModelStatus {
   idle_seconds?: number;
   n_ctx?: number;
   gpu_active?: boolean;
+  gpu_offload_supported?: boolean;
   n_gpu_layers?: number;
   cpu_fallback?: boolean;
   fallback_reason?: string | null;
   n_ctx_reduced?: boolean;
   supports_vision?: boolean;
   runtime_backend?: string | null;
+}
+
+const COMPUTE_BACKEND_LABELS: Record<string, string> = {
+  cuda: "CUDA",
+  metal: "Metal",
+  vulkan: "Vulkan",
+};
+
+export function formatComputeBackendLabel(backend?: string | null): string | null {
+  const normalized = (backend || "").trim().toLowerCase();
+  if (!normalized || normalized === "cpu" || normalized === "auto") {
+    return null;
+  }
+  return COMPUTE_BACKEND_LABELS[normalized] ?? normalized.toUpperCase();
 }
 
 export async function getLoadedModel(): Promise<LoadedModelStatus> {

@@ -9,6 +9,7 @@ import { useState, useEffect, useCallback } from "react";
 import { Server, Copy, Check, RefreshCw, Terminal, Code2, Cpu, Play, CheckCircle2, Download, Power } from "lucide-react";
 import { api } from "@/lib/transport";
 import {
+  formatComputeBackendLabel,
   getRuntimeStatus,
   installRuntime,
   unloadLocalModel,
@@ -46,7 +47,9 @@ interface LoadedModelInfo {
   n_ctx?: number | null;
   runtime_backend?: string | null;
   gpu_active?: boolean;
+  n_gpu_layers?: number | null;
   cpu_fallback?: boolean;
+  fallback_reason?: string | null;
   mmproj_path?: string | null;
   llama_cpp_available?: boolean;
   gpu_offload_supported?: boolean;
@@ -123,6 +126,14 @@ export default function LocalServerPage() {
     loadedObj?.n_ctx || loadedObj?.context_window || stats?.loaded_context_window || null;
   const runtimeAvailable = runtimeStatus?.available ?? Boolean(loadedObj?.llama_cpp_available);
   const runtimeBackend = runtimeStatus?.backend || loadedObj?.runtime_backend || "auto";
+  const backendLabel = formatComputeBackendLabel(runtimeBackend);
+  const gpuSupported = Boolean(loadedObj?.gpu_offload_supported || runtimeStatus?.supports_gpu_offload);
+  const gpuLayersTooltip =
+    loadedObj?.n_gpu_layers === -1
+      ? "All layers offloaded to GPU"
+      : typeof loadedObj?.n_gpu_layers === "number" && loadedObj.n_gpu_layers > 0
+        ? `${loadedObj.n_gpu_layers} layers offloaded to GPU`
+        : "GPU offload active";
 
   const handleInstallRuntime = async () => {
     setInstallingRuntime(true);
@@ -363,18 +374,65 @@ export default function LocalServerPage() {
               <span className="flex items-center gap-1">
                 <Cpu className="w-3.5 h-3.5 text-primary-500" /> Active Loaded GGUF Model
               </span>
-              {activeModelName && (
-                <button
-                  type="button"
-                  onClick={handleUnload}
-                  disabled={unloading}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-600 dark:text-neutral-300"
-                  title="Unload model and stop llama-server"
-                >
-                  <Power className="w-2.5 h-2.5" />
-                  {unloading ? "Unloading..." : "Unload"}
-                </button>
-              )}
+              <div className="flex items-center gap-1.5">
+                {activeModelName && loadedObj?.gpu_active ? (
+                  <span
+                    data-testid="server-gpu-active-badge"
+                    title={gpuLayersTooltip}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30"
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                    {backendLabel ? `GPU Active · ${backendLabel}` : "GPU Active"}
+                  </span>
+                ) : activeModelName && loadedObj?.cpu_fallback ? (
+                  <span
+                    data-testid="server-cpu-fallback-badge"
+                    title={loadedObj?.fallback_reason || "GPU offload failed — running on CPU"}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-500/30"
+                  >
+                    CPU Fallback
+                  </span>
+                ) : activeModelName ? (
+                  <span
+                    data-testid="server-cpu-only-badge"
+                    title="Running on CPU (no GPU offload active)"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700"
+                  >
+                    CPU Only
+                  </span>
+                ) : runtimeAvailable ? (
+                  gpuSupported ? (
+                    <span
+                      data-testid="server-gpu-ready-badge"
+                      title="GPU acceleration ready — model will offload to GPU when loaded"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-500/25"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                      {backendLabel ? `GPU Ready · ${backendLabel}` : "GPU Ready"}
+                    </span>
+                  ) : (
+                    <span
+                      data-testid="server-cpu-ready-badge"
+                      title="No supported GPU detected — model will run on CPU"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700"
+                    >
+                      CPU Ready
+                    </span>
+                  )
+                ) : null}
+                {activeModelName && (
+                  <button
+                    type="button"
+                    onClick={handleUnload}
+                    disabled={unloading}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-600 dark:text-neutral-300"
+                    title="Unload model and stop llama-server"
+                  >
+                    <Power className="w-2.5 h-2.5" />
+                    {unloading ? "Unloading..." : "Unload"}
+                  </button>
+                )}
+              </div>
             </div>
             <div className="text-sm font-semibold text-neutral-900 dark:text-white">
               {activeModelName || "On-demand (loads automatically on first request)"}
