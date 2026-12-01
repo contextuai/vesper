@@ -180,7 +180,7 @@ export default function ChatHeader({
   };
 
   return (
-    <div className="flex items-center justify-between h-12 px-4 border-b border-neutral-200/75 dark:border-neutral-800/90 bg-white/75 dark:bg-neutral-900/75 backdrop-blur-md">
+    <div className="relative z-20 flex items-center justify-between h-12 px-4 border-b border-neutral-200/75 dark:border-neutral-800/90 bg-white/75 dark:bg-neutral-900/75 backdrop-blur-md">
       {/* Left: Chats History Drawer Trigger + Title + Project + Tags */}
       <div className="flex items-center gap-2 min-w-0 flex-shrink">
         {onToggleHistory && (
