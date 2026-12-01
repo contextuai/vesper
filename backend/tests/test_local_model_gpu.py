@@ -14,6 +14,7 @@ import services.local_model_service as lms
 @pytest.fixture(autouse=True)
 def _clear_gpu_env(monkeypatch):
     monkeypatch.delenv("LOCAL_MODEL_GPU_LAYERS", raising=False)
+    monkeypatch.delenv("VESPER_LLAMA_BACKEND", raising=False)
     yield
 
 
@@ -48,11 +49,13 @@ def test_resolve_gpu_layers_invalid_falls_back_to_auto(monkeypatch):
 
 def test_supports_gpu_offload_false_when_llama_unavailable(monkeypatch):
     monkeypatch.setattr(lms, "LLAMA_CPP_AVAILABLE", False)
+    monkeypatch.setattr(lms.llama_runtime_manager, "is_available", lambda *a, **kw: False)
     assert lms._supports_gpu_offload() is False
 
 
 def test_supports_gpu_offload_reads_hardware_profile(monkeypatch):
     monkeypatch.setattr(lms, "LLAMA_CPP_AVAILABLE", True)
+    monkeypatch.setattr(lms.llama_runtime_manager, "is_available", lambda *a, **kw: True)
     monkeypatch.setattr(
         "services.hardware.get_hardware_profile",
         lambda: {"recommended_backend": "cuda"},
