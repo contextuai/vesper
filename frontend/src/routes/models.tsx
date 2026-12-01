@@ -125,6 +125,47 @@ const FAMILY_BADGE_COLORS: Record<string, { bg: string; text: string; abbr: stri
   smollm: { bg: "bg-yellow-500/15", text: "text-yellow-600 dark:text-yellow-400", abbr: "S" },
 };
 
+const LOCAL_FAMILY_LOGOS: Record<string, string> = {
+  qwen: "/model-logos/qwen.svg",
+  gemma: "/model-logos/gemma.svg",
+  codegemma: "/model-logos/gemma.svg",
+  llama: "/model-logos/llama.svg",
+  deepseek: "/model-logos/deepseek.svg",
+  mistral: "/model-logos/mistral.svg",
+  phi: "/model-logos/phi.svg",
+  smollm: "/model-logos/smollm.svg",
+  nvidia: "/model-logos/nvidia.svg",
+  cohere: "/model-logos/cohere.svg",
+  zhipu: "/model-logos/zhipu.svg",
+  moonshot: "/model-logos/moonshot.svg",
+  minimax: "/model-logos/minimax.svg",
+  yi: "/model-logos/yi.svg",
+  internlm: "/model-logos/internlm.svg",
+  stepfun: "/model-logos/stepfun.svg",
+  ibm: "/model-logos/ibm.svg",
+  openai: "/model-logos/openai.svg",
+  claude: "/model-logos/claude.svg",
+};
+
+function resolveUiLogoSrc(model: Pick<CatalogModel, "name" | "family" | "logo_url">): string | null {
+  const fam = (model.family || "").toLowerCase();
+  if (fam && LOCAL_FAMILY_LOGOS[fam]) {
+    return LOCAL_FAMILY_LOGOS[fam];
+  }
+  const lowerName = (model.name || "").toLowerCase();
+  if (lowerName.includes("qwen") || lowerName.includes("qwq")) return LOCAL_FAMILY_LOGOS.qwen;
+  if (lowerName.includes("gemma")) return LOCAL_FAMILY_LOGOS.gemma;
+  if (lowerName.includes("llama")) return LOCAL_FAMILY_LOGOS.llama;
+  if (lowerName.includes("deepseek")) return LOCAL_FAMILY_LOGOS.deepseek;
+  if (lowerName.includes("mistral") || lowerName.includes("mixtral") || lowerName.includes("devstral")) return LOCAL_FAMILY_LOGOS.mistral;
+  if (lowerName.includes("phi-") || lowerName.includes("phi4")) return LOCAL_FAMILY_LOGOS.phi;
+  if (lowerName.includes("nemotron")) return LOCAL_FAMILY_LOGOS.nvidia;
+  if (lowerName.includes("glm")) return LOCAL_FAMILY_LOGOS.zhipu;
+  if (lowerName.includes("kimi")) return LOCAL_FAMILY_LOGOS.moonshot;
+  if (lowerName.includes("granite")) return LOCAL_FAMILY_LOGOS.ibm;
+  return model.logo_url || null;
+}
+
 function ModelLogo({
   model,
   size = "md",
@@ -132,12 +173,17 @@ function ModelLogo({
   model: Pick<CatalogModel, "name" | "family" | "logo_url">;
   size?: "sm" | "md";
 }) {
+  const logoSrc = resolveUiLogoSrc(model);
   const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [logoSrc]);
+
   const fam = (model.family || "").toLowerCase();
   const badge = FAMILY_BADGE_COLORS[fam];
   const boxClass = size === "sm" ? "w-8 h-8 rounded-xl" : "w-9 h-9 rounded-xl";
 
-  if (model.logo_url && !imgFailed) {
+  if (logoSrc && !imgFailed) {
     return (
       <div
         className={cn(
@@ -146,11 +192,11 @@ function ModelLogo({
         )}
       >
         <img
-          src={model.logo_url}
+          src={logoSrc}
           alt={model.name}
           loading="lazy"
           onError={() => setImgFailed(true)}
-          className="w-full h-full object-contain"
+          className="w-full h-full object-contain rounded-md"
         />
       </div>
     );
