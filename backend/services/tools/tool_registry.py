@@ -98,9 +98,14 @@ class ToolRegistry:
 
             # Web operations
             "web_search": WebTools,
+            "web_researcher": WebTools,
 
-            # API operations
+            # API & Protocol operations
             "api_integration": APITools,
+            "api_connector": APITools,
+            "openapi_spec": APITools,
+            "graphql_endpoint": APITools,
+            "a2a_agent": APITools,
 
             # Clean database type names (from frontend persona_type optimization)
             "postgresql": DatabaseTools,  # Frontend sends this for PostgreSQL personas
@@ -212,9 +217,18 @@ class ToolRegistry:
                 if tool_methods:
                     tools.extend(tool_methods)
                     logger.info(f"Loaded {len(tool_methods)} tools from {tool_class.__name__} for persona type: {persona_type_id}")
-            # Handle other credential-based tool classes (SCM, MCP, MongoDB, Slack, Email, AWS)
+            # Handle other credential-based tool classes (SCM, MCP, Email, AWS, API, Web)
             elif tool_class.__name__ in _credential_tool_classes:
                 tool_methods = self._get_or_create_credential_tools(
+                    tool_class,
+                    persona_id,
+                    persona_data or {}
+                )
+                if tool_methods:
+                    tools.extend(tool_methods)
+                    logger.info(f"Loaded {len(tool_methods)} tools from {tool_class.__name__} for persona type: {persona_type_id}")
+            elif tool_class.__name__ in ("APITools", "WebTools"):
+                tool_methods = self._get_or_create_policy_tools(
                     tool_class,
                     persona_id,
                     persona_data or {}
@@ -406,11 +420,19 @@ class ToolRegistry:
                 )
                 return []
 
-            # Create tool instance with persona_id and credentials
-            tool_instance = tool_class(
-                persona_id=persona_id,
-                credentials=credentials
-            )
+            # Create tool instance with persona_id, credentials, and optional tool_policy
+            tool_policy = persona_data.get("tool_policy") or {}
+            try:
+                tool_instance = tool_class(
+                    persona_id=persona_id,
+                    credentials=credentials,
+                    tool_policy=tool_policy,
+                )
+            except TypeError:
+                tool_instance = tool_class(
+                    persona_id=persona_id,
+                    credentials=credentials
+                )
 
             # Get all tool methods
             tools = tool_instance.get_tools()
@@ -427,6 +449,33 @@ class ToolRegistry:
             logger.error(f"Failed to create {class_name} for persona {persona_id}: {e}")
             import traceback
             traceback.print_exc()
+            return []
+
+    def _get_or_create_policy_tools(
+        self,
+        tool_class: Type,
+        persona_id: str,
+        persona_data: Dict[str, Any],
+    ) -> Optional[List]:
+        """Create APITools / WebTools instance with optional persona credentials & tool_policy."""
+        class_name = tool_class.__name__
+        cache_key = f"{class_name}_{persona_id}"
+        if cache_key in self._tool_instances:
+            return self._tool_instances[cache_key]
+
+        try:
+            credentials = persona_data.get("credentials") or {}
+            tool_policy = persona_data.get("tool_policy") or {}
+            tool_instance = tool_class(
+                persona_id=persona_id,
+                credentials=credentials,
+                tool_policy=tool_policy,
+            )
+            tools = tool_instance.get_tools()
+            self._tool_instances[cache_key] = tools
+            return tools
+        except Exception as e:
+            logger.error(f"Failed to create {class_name} for persona {persona_id}: {e}")
             return []
 
     def get_tool_metadata(self, capability: str) -> Dict[str, Any]:
@@ -506,9 +555,13 @@ class ToolRegistry:
         if persona_id:
             if persona_id in self._persona_tools:
                 del self._persona_tools[persona_id]
-                logger.info(f"Cleared tool cache for persona: {persona_id}")
+            suffix = f"_{persona_id}"
+            for key in [k for k in self._tool_instances if k.endswith(suffix)]:
+                del self._tool_instances[key]
+            logger.info(f"Cleared tool cache for persona: {persona_id}")
         else:
             self._persona_tools.clear()
+            self._tool_instances.clear()
             logger.info("Cleared all persona tool caches")
 
     def register_custom_tool(self, capability: str, tool_class: Type):

@@ -45,6 +45,72 @@ router = APIRouter(prefix="/api/v1/ai-chat", tags=["ai-chat"])
 ENVIRONMENT = os.getenv("ENVIRONMENT", "dev")
 AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
 
+
+def _compute_generation_stats(
+    stream_start: float,
+    first_token_at: Optional[float],
+    stream_end: float,
+    full_text: str,
+    full_thinking: str = "",
+    timings: Optional[Dict[str, Any]] = None,
+    tokens_used: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compute generation speed (tok/s), token count, and latency metrics."""
+    combined = f"{full_thinking}{full_text}"
+
+    predicted_n = timings.get("predicted_n") if isinstance(timings, dict) else None
+    used_out = tokens_used.get("output_tokens") if isinstance(tokens_used, dict) else None
+
+    if isinstance(predicted_n, (int, float)) and predicted_n > 0:
+        output_tokens = int(predicted_n)
+        tokens_estimated = False
+    elif isinstance(used_out, (int, float)) and used_out > 0:
+        output_tokens = int(used_out)
+        tokens_estimated = False
+    elif combined:
+        output_tokens = max(1, round(len(combined) / 4))
+        tokens_estimated = True
+    else:
+        return {}
+
+    predicted_tps = timings.get("predicted_per_second") if isinstance(timings, dict) else None
+    predicted_ms = timings.get("predicted_ms") if isinstance(timings, dict) else None
+
+    if isinstance(predicted_tps, (int, float)) and predicted_tps > 0:
+        tps = round(float(predicted_tps), 1)
+    elif (
+        isinstance(predicted_n, (int, float))
+        and predicted_n > 0
+        and isinstance(predicted_ms, (int, float))
+        and predicted_ms > 0
+    ):
+        tps = round(float(predicted_n) / (float(predicted_ms) / 1000.0), 1)
+    else:
+        gen_elapsed = max(
+            stream_end - (first_token_at if first_token_at is not None else stream_start),
+            0.05,
+        )
+        tps = round(output_tokens / gen_elapsed, 1)
+
+    ttft_ms: Optional[int] = None
+    prompt_ms = timings.get("prompt_ms") if isinstance(timings, dict) else None
+    if first_token_at is not None:
+        ttft_ms = max(0, int(round((first_token_at - stream_start) * 1000)))
+    elif isinstance(prompt_ms, (int, float)) and prompt_ms > 0:
+        ttft_ms = int(round(float(prompt_ms)))
+
+    total_time_ms = max(0, int(round((stream_end - stream_start) * 1000)))
+
+    stats: Dict[str, Any] = {
+        "tokens_per_second": tps,
+        "output_tokens": output_tokens,
+        "tokens_estimated": tokens_estimated,
+        "total_time_ms": total_time_ms,
+    }
+    if ttft_ms is not None:
+        stats["ttft_ms"] = ttft_ms
+    return stats
+
 # Pydantic models - Import ChatRequest from chat module
 class ChatRequest(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
@@ -592,7 +658,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
         if request.persona_id:
             try:
                 persona_service = PersonaService()
-                persona_context = await persona_service.build_persona_context(request.persona_id)
+                persona_context = await persona_service.build_persona_instance_context(request.persona_id)
             except Exception as e:
                 logger.warning(f"⚠️ Failed to build persona context: {e}")
         system_prompt_str = str((persona_context or {}).get("system_prompt") or "")
@@ -826,6 +892,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                             local_mcp_servers.append({
                                 "name": _inst.get("name") or request.persona_id,
                                 "credentials": _inst.get("credentials") or {},
+                                "tool_policy": _inst.get("tool_policy") or {},
                             })
                     if request.enabled_tools and any("mcp" in str(t).lower() for t in request.enabled_tools):
                         _all_p = await _p_repo.get_all(
@@ -843,6 +910,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                                     local_mcp_servers.append({
                                         "name": _full_p.get("name") or _pid,
                                         "credentials": _full_p.get("credentials") or {},
+                                        "tool_policy": _full_p.get("tool_policy") or {},
                                     })
                 except Exception as _mcp_exc:
                     logger.warning("⚠️ Failed to resolve local MCP servers: %s", _mcp_exc)
@@ -866,8 +934,13 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 logger.info("🚀 Starting Local model streaming response...")
 
                 async def local_event_generator() -> AsyncGenerator[str, None]:
-                    collected_response = []
+                    collected_response: List[str] = []
+                    collected_thinking: List[str] = []
                     disconnected = False
+                    stream_start = time.perf_counter()
+                    first_token_at: Optional[float] = None
+                    last_timings: Optional[Dict[str, Any]] = None
+                    last_tokens_used: Optional[Dict[str, Any]] = None
                     early_meta = _build_response_metadata()
                     if early_meta:
                         yield f"data: {json.dumps({'is_final': False, 'metadata': early_meta})}\n\n"
@@ -902,8 +975,12 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                                 text = event.get("chunk", "")
                                 thinking = event.get("thinking", "")
                                 if text or thinking:
+                                    if first_token_at is None:
+                                        first_token_at = time.perf_counter()
                                     if text:
                                         collected_response.append(text)
+                                    if thinking:
+                                        collected_thinking.append(thinking)
                                     payload: dict = {}
                                     if text:
                                         payload["chunk"] = text
@@ -923,11 +1000,19 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                                 image_urls=local_image_urls or None,
                             )
                             async for chunk in gen:
+                                if isinstance(chunk.get("timings"), dict):
+                                    last_timings = chunk["timings"]
+                                if isinstance(chunk.get("tokens_used"), dict):
+                                    last_tokens_used = chunk["tokens_used"]
                                 text = chunk.get("chunk", "")
                                 thinking = chunk.get("thinking", "")
                                 if text or thinking:
+                                    if first_token_at is None:
+                                        first_token_at = time.perf_counter()
                                     if text:
                                         collected_response.append(text)
+                                    if thinking:
+                                        collected_thinking.append(thinking)
                                     payload: dict = {}
                                     if text:
                                         payload["chunk"] = text
@@ -941,14 +1026,26 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                         logger.error(f"❌ Local model streaming error: {e}")
                         yield f"data: {json.dumps({'status': 'error', 'error': True, 'message': str(e)})}\n\n"
 
+                    full_response = "".join(collected_response)
+                    full_thinking = "".join(collected_thinking)
+                    gen_stats = _compute_generation_stats(
+                        stream_start=stream_start,
+                        first_token_at=first_token_at,
+                        stream_end=time.perf_counter(),
+                        full_text=full_response,
+                        full_thinking=full_thinking,
+                        timings=last_timings,
+                        tokens_used=last_tokens_used,
+                    )
                     local_meta = _build_response_metadata()
+                    if gen_stats:
+                        local_meta.update(gen_stats)
                     if not disconnected:
                         if local_meta:
                             yield f"data: {json.dumps({'is_final': True, 'metadata': local_meta})}\n\n"
                         yield "data: [DONE]\n\n"
 
                     # Always store what we have so far
-                    full_response = "".join(collected_response)
                     try:
                         if full_response:
                             await store_message(
@@ -969,7 +1066,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                             user_id=user_id, session_id=session_id, model_id=model_id,
                             persona_id=request.persona_id,
                             input_tokens=len(effective_user_prompt.split()) * 2,
-                            output_tokens=len(full_response.split()) * 2,
+                            output_tokens=gen_stats.get("output_tokens") or (len(full_response.split()) * 2),
                             response_time_ms=response_time_ms, is_streaming=True,
                             status=EventStatus.SUCCESS,
                         )
@@ -1082,7 +1179,11 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 logger.info("🚀 Starting Ollama streaming response...")
 
                 async def ollama_event_generator() -> AsyncGenerator[str, None]:
-                    collected_response = []
+                    collected_response: List[str] = []
+                    stream_start = time.perf_counter()
+                    first_token_at: Optional[float] = None
+                    last_timings: Optional[Dict[str, Any]] = None
+                    last_tokens_used: Optional[Dict[str, Any]] = None
                     early_meta = _build_response_metadata()
                     if early_meta:
                         yield f"data: {json.dumps({'is_final': False, 'metadata': early_meta})}\n\n"
@@ -1098,20 +1199,36 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                             model_config=model_config,
                         )
                         async for chunk in gen:
+                            if isinstance(chunk.get("timings"), dict):
+                                last_timings = chunk["timings"]
+                            if isinstance(chunk.get("tokens_used"), dict):
+                                last_tokens_used = chunk["tokens_used"]
                             text = chunk.get("chunk", "")
                             if text:
+                                if first_token_at is None:
+                                    first_token_at = time.perf_counter()
                                 collected_response.append(text)
                                 yield f"data: {json.dumps({'chunk': text})}\n\n"
                     except Exception as e:
                         logger.error(f"❌ Ollama streaming error: {e}")
                         yield f"data: {json.dumps({'status': 'error', 'error': True, 'message': str(e)})}\n\n"
 
+                    full_response = "".join(collected_response)
+                    gen_stats = _compute_generation_stats(
+                        stream_start=stream_start,
+                        first_token_at=first_token_at,
+                        stream_end=time.perf_counter(),
+                        full_text=full_response,
+                        timings=last_timings,
+                        tokens_used=last_tokens_used,
+                    )
                     ollama_meta = _build_response_metadata()
+                    if gen_stats:
+                        ollama_meta.update(gen_stats)
                     if ollama_meta:
                         yield f"data: {json.dumps({'is_final': True, 'metadata': ollama_meta})}\n\n"
                     yield "data: [DONE]\n\n"
 
-                    full_response = "".join(collected_response)
                     await store_message(
                         session_id,
                         "assistant",
@@ -1130,7 +1247,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                         user_id=user_id, session_id=session_id, model_id=model_id,
                         persona_id=request.persona_id,
                         input_tokens=len(effective_user_prompt.split()) * 2,
-                        output_tokens=len(full_response.split()) * 2,
+                        output_tokens=gen_stats.get("output_tokens") or (len(full_response.split()) * 2),
                         response_time_ms=response_time_ms, is_streaming=True,
                         status=EventStatus.SUCCESS,
                     )
@@ -1218,6 +1335,8 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 async def dispatcher_event_generator() -> AsyncGenerator[str, None]:
                     collected: list = []
                     dlp_redaction: Optional[Dict[str, Any]] = None
+                    stream_start = time.perf_counter()
+                    first_token_at: Optional[float] = None
                     early_meta = _build_response_metadata()
                     if early_meta:
                         yield f"data: {json.dumps({'is_final': False, 'metadata': early_meta})}\n\n"
@@ -1231,18 +1350,28 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                             elif evt.get("type") == "delta":
                                 t = evt.get("content", "")
                                 if t:
+                                    if first_token_at is None:
+                                        first_token_at = time.perf_counter()
                                     collected.append(t)
                                     yield f"data: {json.dumps({'chunk': t})}\n\n"
                     except Exception as e:
                         logger.error(f"❌ Dispatcher streaming error: {e}")
                         yield f"data: {json.dumps({'status': 'error', 'error': True, 'message': str(e)})}\n\n"
 
+                    full_response = "".join(collected)
+                    gen_stats = _compute_generation_stats(
+                        stream_start=stream_start,
+                        first_token_at=first_token_at,
+                        stream_end=time.perf_counter(),
+                        full_text=full_response,
+                    )
                     disp_meta = _build_response_metadata(dlp_redaction)
+                    if gen_stats:
+                        disp_meta.update(gen_stats)
                     if disp_meta:
                         yield f"data: {json.dumps({'is_final': True, 'metadata': disp_meta})}\n\n"
                     yield "data: [DONE]\n\n"
 
-                    full_response = "".join(collected)
                     if full_response:
                         await store_message(
                             session_id,
@@ -1350,19 +1479,16 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
         if request.enabled_tools:
             from services.tools.web_tools import WebTools
             from services.tools.api_tools import APITools
-            from services.tools.file_tools import FileTools
 
-            # Map tool types to classes
+            # Map built-in dynamic tool types (file_operations retired in favor of Local Docs / MCP)
             tool_map = {
                 "web_search": WebTools,
                 "api_integration": APITools,
-                "file_operations": FileTools
             }
 
-            # Load requested tools
+            # Load requested tools (only if a configured persona didn't already provide that class)
             for tool_type in request.enabled_tools:
-                if tool_type in tool_map:
-                    # Check if this tool class is already loaded (avoid duplicates)
+                if tool_type in tool_map and not request.persona_id:
                     tool_class = tool_map[tool_type]
                     tool_class_name = tool_class.__name__
                     already_loaded = any(
@@ -1377,8 +1503,10 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                         logger.info(f"✅ Dynamically added {len(new_tools)} {tool_type} tools")
                     else:
                         logger.info(f"⏭️ Skipping {tool_type} - already loaded from persona")
+                elif tool_type in tool_map and request.persona_id:
+                    logger.info(f"⏭️ Skipping unconfigured {tool_type} fallback because persona {request.persona_id} controls tool policy")
                 else:
-                    logger.warning(f"⚠️ Unknown tool type requested: {tool_type}")
+                    logger.warning(f"⚠️ Unknown or retired tool type requested: {tool_type}")
 
         # Initialize Strands Agent with tools
         try:
@@ -1478,12 +1606,16 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 nonlocal collected_response
                 disconnected = False
                 prompt = full_prompt
+                stream_start = time.perf_counter()
+                first_token_at: Optional[float] = None
 
                 try:
                     agent_stream = agent.stream_async(prompt)
 
                     async for event in agent_stream:
                         if "data" in event:
+                            if event["data"] and first_token_at is None:
+                                first_token_at = time.perf_counter()
                             collected_response.append(event['data'])
                             yield f"data: {json.dumps({'chunk': event['data']})}\n\n"
                         elif "current_tool_use" in event and event["current_tool_use"].get("name"):
@@ -1495,20 +1627,28 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                     logger.error(f"❌ Cloud model streaming error: {e}")
                     yield f"data: {json.dumps({'status': 'error', 'error': True, 'message': str(e)})}\n\n"
 
+                full_response = ''.join(collected_response)
+                gen_stats = _compute_generation_stats(
+                    stream_start=stream_start,
+                    first_token_at=first_token_at,
+                    stream_end=time.perf_counter(),
+                    full_text=full_response,
+                )
+                final_bedrock_meta = {**bedrock_meta, **gen_stats}
+
                 if not disconnected:
-                    if bedrock_meta:
-                        yield f"data: {json.dumps({'is_final': True, 'metadata': bedrock_meta})}\n\n"
+                    if final_bedrock_meta:
+                        yield f"data: {json.dumps({'is_final': True, 'metadata': final_bedrock_meta})}\n\n"
                     yield "data: [DONE]\n\n"
 
                 # Always store what we have so far
-                full_response = ''.join(collected_response)
                 try:
                     if full_response:
                         await store_message(
                             session_id,
                             "assistant",
                             full_response,
-                            metadata=bedrock_meta or None,
+                            metadata=final_bedrock_meta or None,
                         )
                     await update_session_stats(session_id)
                     if is_first_message and full_response:
@@ -1519,7 +1659,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                 try:
                     response_time_ms = int((time.time() - request_start_time) * 1000)
                     input_tokens = len(effective_user_prompt.split()) * 2
-                    output_tokens = len(full_response.split()) * 2 if full_response else 0
+                    output_tokens = gen_stats.get("output_tokens") or (len(full_response.split()) * 2 if full_response else 0)
                     await capture_chat_analytics(
                         user_id=user_id, session_id=session_id, model_id=model_id,
                         persona_id=request.persona_id,

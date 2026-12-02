@@ -1,3 +1,14 @@
+export interface ChatProject {
+  id: string;
+  user_id?: string;
+  name: string;
+  description?: string;
+  color: string;
+  session_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface ChatSession {
   id: string;
   sessionId?: string;
@@ -6,6 +17,9 @@ export interface ChatSession {
   title?: string;
   personaId?: string;
   modelId?: string;
+  projectId?: string | null;
+  project_id?: string | null;
+  tags?: string[];
   messageCount: number;
   lastMessageAt?: string;
   createdAt: string;
@@ -73,7 +87,19 @@ export interface ChatMessageMetadata {
   n_ctx_reduced?: boolean;
   n_ctx?: number;
   trimmed_messages_count?: number;
+  tokens_per_second?: number;
+  output_tokens?: number;
+  tokens_estimated?: boolean;
+  ttft_ms?: number;
+  total_time_ms?: number;
   [key: string]: unknown;
+}
+
+export interface StreamingStats {
+  tokensPerSecond: number;
+  outputTokens: number;
+  ttftMs: number | null;
+  elapsedMs: number;
 }
 
 export interface ChatMessage {

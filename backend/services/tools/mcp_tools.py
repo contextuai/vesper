@@ -19,17 +19,24 @@ logger = logging.getLogger(__name__)
 class MCPTools:
     """MCP Server connector delegating to ``services.mcp_client``."""
 
-    def __init__(self, persona_id: str, credentials: Dict[str, Any]):
-        """Initialize MCP tools with connection credentials.
+    def __init__(
+        self,
+        persona_id: str,
+        credentials: Dict[str, Any],
+        tool_policy: Optional[Dict[str, Any]] = None,
+    ):
+        """Initialize MCP tools with connection credentials and optional tool policy.
 
         Args:
             persona_id: Unique persona identifier.
             credentials: MCP server connection details (``command``/``args`` or
                 ``server_url`` for stdio; ``endpoint_url``/``transport``/``headers``
                 for sse / streamable-http).
+            tool_policy: Optional allow/block policy dict.
         """
         self.persona_id = persona_id
         self.credentials = credentials or {}
+        self.tool_policy = tool_policy or {}
         self.endpoint_url = str(
             self.credentials.get("endpoint_url")
             or self.credentials.get("server_url")
@@ -57,19 +64,31 @@ class MCPTools:
         return dict(self.credentials)
 
     async def get_openai_tools(self, server_name: str = "") -> List[Dict[str, Any]]:
-        """Discover tools from the MCP server and return OpenAI tool schemas."""
+        """Discover tools from the MCP server and return allowed OpenAI tool schemas."""
+        from services.connector_auth import is_tool_allowed
+
         res = await self.discover_tools()
         if not res.get("success"):
             return []
         return [
             mcp_client.mcp_tool_to_openai_schema(t, server_name=server_name)
             for t in res.get("tools", [])
+            if is_tool_allowed(str(t.get("name") or ""), self.tool_policy)
         ]
 
     async def discover_tools(self) -> Dict[str, Any]:
         """Discover available tools from the connected MCP server."""
+        from services.connector_auth import is_tool_allowed
+
         try:
-            return await mcp_client.discover_server(self.credentials)
+            res = await mcp_client.discover_server(self.credentials)
+            if res.get("success") and self.tool_policy:
+                filtered = [
+                    t for t in res.get("tools", [])
+                    if is_tool_allowed(str(t.get("name") or ""), self.tool_policy)
+                ]
+                return {**res, "tools": filtered, "tool_count": len(filtered)}
+            return res
         except Exception as e:
             logger.error("Error discovering MCP tools: %s", e, exc_info=True)
             return {
@@ -85,6 +104,14 @@ class MCPTools:
         arguments: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Call a specific tool on the MCP server."""
+        from services.connector_auth import is_tool_allowed
+
+        if not is_tool_allowed(tool_name, self.tool_policy):
+            return {
+                "success": False,
+                "tool_name": tool_name,
+                "error": f"Tool '{tool_name}' is blocked by connector policy.",
+            }
         try:
             return await mcp_client.call_tool(self.credentials, tool_name, arguments or {})
         except Exception as e:

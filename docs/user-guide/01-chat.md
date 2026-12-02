@@ -2,10 +2,14 @@
 
 The Chat module is the heart of **Vesper**. It's where you have conversations with AI models — either free local GGUF models running on your hardware or BYOK cloud models (Anthropic, OpenAI, Google, AWS Bedrock, Ollama).
 
+- **Chat Projects & Tags**: Group discussions into color-coded **Projects** directly from the header (**`Add to Project`** → **`New Project` / `Create & Assign`**) or filter and organize chats by Project and `#tags` in the **Chats** drawer.
+- **Live & Persisted `tok/s` Telemetry**: Watch live generation speed (`~tok/s`) and token count while streaming, then see exact inference engine speed, output token count, and Time-to-First-Token (`TTFT`) saved right on each response.
 - **Built-in Memory Drawer**: Click **Memory** in the chat header to view, add, pin, search, and toggle local auto-recall facts without leaving Chat.
 - **Attachments & RAG**: Drag and drop files or use the paperclip button — files that fit inside the model's context window use Smart Context Bypass, while larger folders in **Local Docs** return hybrid BM25 + vector answers with clickable citations.
 
 ![Chat](../screenshots/001-dashboard-chat.png)
+
+![Chat Projects, Tags & Speed Telemetry Demo](../gif-chat-projects-tps.gif)
 
 ---
 
@@ -14,7 +18,7 @@ The Chat module is the heart of **Vesper**. It's where you have conversations wi
 1. Open the app — you land on the Chat page by default.
 2. Select an AI model from the dropdown in the input area.
 3. Type your message and press **Enter** to send.
-4. The AI responds in real-time with streaming text.
+4. The AI responds in real-time with streaming text and live `tok/s` metrics.
 
 ## Sending Messages
 
@@ -27,7 +31,7 @@ The Chat module is the heart of **Vesper**. It's where you have conversations wi
 
 The model dropdown in the input area lets you choose which AI model to use. You'll see:
 
-- **Model name** (e.g., Claude Sonnet, GPT-4o, Gemma 3 1B)
+- **Model name** (e.g., Claude Sonnet, GPT-4o, Qwen 3.5 9B)
 - **Provider** (Anthropic, OpenAI, Google, Local)
 - **AI Mode badge** — shows whether you're in **Local** (green) or **Cloud** (blue) mode
 
@@ -35,13 +39,33 @@ Use the **"All models"** toggle to see models from all providers, regardless of 
 
 ## Tools & MCP (Connectors)
 
-Attach a connector from **Tools & MCP** (MCP servers, web search, REST APIs, local file tools, or custom assistant prompts) directly from the connector dropdown in the input area.
+Attach a connector from **Tools & MCP** (MCP servers, REST APIs, A2A agents, OpenAPI/GraphQL endpoints, web search, databases, or custom assistant prompts) directly from the connector dropdown in the input area.
 
 - Each connector shows its name and description so you can pick the right toolset.
 - Select **"None (default)"** to chat without an attached connector.
-- Connector selection persists with each session.
+- Connector selection and its configured Allow/Block tool & HTTP method policy are enforced at runtime.
 
 See the [Tools & MCP guide](03-personas.md) for configuring MCP servers and custom connectors.
+
+## Chat Projects & Discussion Tags
+
+![Chat Projects Popover](../screenshots/006-ChatProjects.png)
+
+### Creating & Assigning Projects Inline
+- Click **`Add to Project`** (or the current project pill) next to the chat title in the header.
+- Choose an existing project to move the active chat into it immediately, select **`No Project`** to unassign, or click **`New Project`**, pick a color, and click **`Create & Assign`** in one step.
+
+### Adding `#tags`
+- Click **`Tag`** in the header to open the **Discussion Tags** popover, add comma-free `#tags`, or remove tags on the active chat.
+
+### Organizing in the Chats Drawer
+- Click **`Chats`** in the top-left of the header to open the history drawer.
+- Filter across **All**, **Unassigned**, specific **Projects**, or `#tag` pills, start a new chat pre-assigned to the selected project, or use a chat row's **`•••`** menu to **Move to Project** or **Edit Tags**.
+
+## Generation Speed (`tok/s`) & Telemetry
+
+- **While streaming:** Vesper shows a live speed estimate (`⚡ ~XX.X tok/s · ~N tokens · X.Xs TTFT`) below the active response.
+- **When complete (persisted):** Local GGUF (`llama-server`) and Ollama report exact engine `predicted_per_second` and token counts; other providers report exact usage counts when returned or wall-clock estimates prefixed with `~`. Stats persist in SQLite so you can compare models across past chats.
 
 ## Chat Sessions
 
@@ -53,17 +77,8 @@ See the [Tools & MCP guide](03-personas.md) for configuring MCP servers and cust
 
 ### Switching Sessions
 
-- Click any session in the sidebar to load it.
-- Your messages and conversation history are preserved when switching.
-- The active session is highlighted in the sidebar.
-
-### Session Sidebar
-
-Each session entry shows:
-
-- **Title** (auto-generated or manually renamed)
-- **Last message date** (Today, Yesterday, 3d ago, etc.)
-- **Message count** (e.g., "3 msgs")
+- Open **Chats** in the header and click any session in the drawer to load it.
+- Your messages, project assignment, tags, and speed metrics are preserved when switching.
 
 ### Renaming Sessions
 
@@ -71,14 +86,15 @@ Click the session title in the chat header to enter edit mode. Press **Enter** t
 
 ### Archiving and Deleting
 
-Hover over a session in the sidebar to reveal the menu (three dots):
+Hover over a session in the **Chats** drawer to reveal the menu (**`•••`**):
 
+- **Move to Project** / **Edit Tags** — group or tag any existing conversation.
 - **Archive** — removes the session from the active list but keeps the data.
 - **Delete** — permanently removes the session.
 
 ### Searching Sessions
 
-Use the search box at the top of the sidebar to filter sessions by title.
+Use the search box at the top of the **Chats** drawer to filter sessions by title, project name, or `#tag`.
 
 ## Streaming Responses
 

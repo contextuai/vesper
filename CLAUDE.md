@@ -6,7 +6,7 @@ This file provides guidance when working with code in the **Vesper** (`contextua
 
 **Vesper** is a local-first, privacy-focused desktop AI workstation (Apache-2.0) built with **Tauri v2** (Rust), **React 19** (TypeScript + Vite), and a **FastAPI** Python backend running as a PyInstaller sidecar process on port **18741**. All user data is stored locally in SQLite (`~/.contextuai-solo/data/contextuai.db`).
 
-- **Vesper Core Navigation**: Exposes the focused Vesper Core sidebar (**Chat**, **Local Docs**, **Models**, **Tools & MCP**, **Memory**, **Settings**, plus `/server` and `/wizard`) with the Vesper Emerald (`sovereign-emerald`) default theme and built-in **Memory & Recall** drawer in Chat.
+- **Vesper Core Navigation**: Exposes the focused Vesper Core sidebar (**Chat**, **Local Docs**, **Models**, **Tools & MCP**, **Memory**, **Settings**, plus `/server` and `/wizard`) with the Vesper Emerald (`sovereign-emerald`) default theme, inline Chat Projects/`#tags`, live & persisted `tok/s` metrics, and built-in **Memory & Recall** drawer in Chat.
 
 ## Commands
 
@@ -49,7 +49,7 @@ Tauri Shell (Rust)  →  React SPA (port 1420)  →  FastAPI Sidecar (port 18741
 ### Frontend-Backend Communication
 - **Tauri mode**: React → Tauri IPC (`api_request`) → HTTP to sidecar
 - **Dev / Browser mode**: React → direct HTTP fetch to `http://127.0.0.1:18741/api/v1`
-- **Streaming**: SSE over HTTP via `streamRequest()` in `transport.ts`, using `AbortController` to cancel mid-stream. Backend `LocalModelService` serializes local GGUF inference safely with async locks.
+- **Streaming & Chat Projects**: SSE over HTTP via `streamRequest()` in `transport.ts`, using `AbortController` to cancel mid-stream. `routers/ai_chat.py` emits and persists generation telemetry (`tokens_per_second`, `output_tokens`, `tokens_estimated`, `ttft_ms`, `total_time_ms`), preferring exact `llama-server` / Ollama engine timings when available. Chat Projects & `#tags` are served via `routers/chat_projects.py` (`repositories/project_repository.py`) and `routers/chat_sessions.py`. Backend `LocalModelService` serializes local GGUF inference safely with async locks.
 
 ### Database: SQLite with MongoDB-Compatible API
 - `adapters/sqlite_adapter.py` — Async SQLite wrapper (`aiosqlite`)
@@ -80,7 +80,7 @@ GGUF models stored in `~/.contextuai-solo/models/`. Inference via `llama-cpp-pyt
 ### Retired Surfaces (`v1.2.0` – `v1.3.0`)
 - Legacy `/connections` (**Distributions**), social publishing/pollers (`reddit_*`, `twitter_*`, `distribution_service.py`), and legacy SQL warehouse connectors (`postgres_connector.py`, `mysql_connector.py`, `mssql_connector.py`, `snowflake_connector.py`, `bedrock_service.py`, `autobuild/`, `codemorph/`) were retired in `v1.2.0`.
 - Pro Pack surfaces (`Agents`, `Crews`, `Blueprints`, `Workspace`, `Automations`, `Approvals`, `Coder` mode, and `Advanced Mode` / `Unlock Full Solo`) were removed in `v1.3.0` as part of the pure Apache-2.0 open-source split.
-- Connectors live under **Tools & MCP** (`/personas`) with MCP server presets (`Local Filesystem MCP`, `Git / Repo MCP`), REST API connectors, web search, and local file tools.
+- Connectors live under **Tools & MCP** (`/personas`) with MCP server presets (`Local Filesystem MCP`, `Git / Repo MCP`), REST API (`api_integration`), `a2a_agent`, `openapi_spec`, `graphql_endpoint`, `snowflake`, `postgresql`/`mysql`/`mssql`, and `web_search` connectors. `services/connector_auth.py` handles multi-auth header/token construction and `tool_policy` enforces Allow/Block MCP tool and HTTP method governance at runtime.
 
 ### Key Configuration & Port Convention
 - `backend/settings.py` — Centralized env-var config (port `18741`).

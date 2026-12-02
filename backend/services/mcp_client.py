@@ -35,7 +35,13 @@ def _unwrap_credentials(config: Dict[str, Any]) -> Dict[str, Any]:
     creds = config.get("credentials")
     if isinstance(creds, dict):
         merged = dict(creds)
-        for k in ("transport", "command", "args", "env", "cwd", "server_url", "endpoint_url", "headers", "name"):
+        for k in (
+            "transport", "command", "args", "env", "cwd", "server_url",
+            "endpoint_url", "headers", "name", "auth_type", "bearer_token",
+            "api_key", "api_key_header", "api_key_name", "api_key_location",
+            "username", "password", "oauth_token_url", "oauth_client_id",
+            "oauth_client_secret", "oauth_scope", "oauth_access_token",
+        ):
             if k in config and k not in merged:
                 merged[k] = config[k]
         return merged
@@ -185,13 +191,21 @@ async def open_mcp_session(
         return
 
     endpoint_url = resolved["endpoint_url"]
-    headers = resolved.get("headers")
-    assert_egress_allowed(endpoint_url, "mcp_call")
+    headers = dict(resolved.get("headers") or {})
+    creds = _unwrap_credentials(config)
+    from services.connector_auth import append_query_params, build_auth_headers_and_params, validate_connector_url
+    validate_connector_url(endpoint_url, "mcp_call")
+    auth_headers, auth_params = await build_auth_headers_and_params(creds, timeout=timeout)
+    for k, v in auth_headers.items():
+        headers.setdefault(k, v)
+    if auth_params:
+        endpoint_url = append_query_params(endpoint_url, auth_params)
+    final_headers = headers or None
 
     if transport == "sse":
         async with sse_client(
             url=endpoint_url,
-            headers=headers,
+            headers=final_headers,
             timeout=timeout,
         ) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
@@ -203,7 +217,7 @@ async def open_mcp_session(
     # streamable-http
     async with streamablehttp_client(
         url=endpoint_url,
-        headers=headers,
+        headers=final_headers,
         timeout=timeout,
     ) as (read_stream, write_stream, _get_session_id):
         async with ClientSession(read_stream, write_stream) as session:

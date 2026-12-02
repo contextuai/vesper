@@ -1,5 +1,6 @@
 import { api, streamRequest, getApiBaseUrl, getSidecarToken } from "@/lib/transport";
 import type {
+  ChatProject,
   ChatSession,
   ChatMessage,
   StreamChunk,
@@ -10,6 +11,47 @@ import type {
 export type { StreamChunk };
 
 const USER_ID = "local-user";
+
+// ── Project helpers ──────────────────────────────────────────────
+
+export async function listProjects(): Promise<ChatProject[]> {
+  const { data } = await api.get<{ success: boolean; projects: ChatProject[] }>(
+    `/chat-projects/?user_id=${encodeURIComponent(USER_ID)}`
+  );
+  return data.projects ?? [];
+}
+
+export async function createProject(opts: {
+  name: string;
+  description?: string;
+  color?: string;
+}): Promise<ChatProject> {
+  const { data } = await api.post<{ success: boolean; project: ChatProject }>(
+    "/chat-projects/",
+    {
+      user_id: USER_ID,
+      name: opts.name,
+      description: opts.description,
+      color: opts.color || "#6366f1",
+    }
+  );
+  return data.project;
+}
+
+export async function updateProject(
+  projectId: string,
+  updates: { name?: string; description?: string; color?: string }
+): Promise<ChatProject> {
+  const { data } = await api.put<{ success: boolean; project: ChatProject }>(
+    `/chat-projects/${projectId}`,
+    updates
+  );
+  return data.project;
+}
+
+export async function deleteProject(projectId: string): Promise<void> {
+  await api.delete(`/chat-projects/${projectId}`);
+}
 
 // ── Session helpers ──────────────────────────────────────────────
 
@@ -23,6 +65,8 @@ export async function createSession(opts?: {
   title?: string;
   personaId?: string;
   modelId?: string;
+  projectId?: string | null;
+  tags?: string[];
 }): Promise<ChatSession> {
   const { data } = await api.post<{ success: boolean; session: ChatSession }>(
     `/chat-sessions/?user_id=${encodeURIComponent(USER_ID)}`,
@@ -31,6 +75,8 @@ export async function createSession(opts?: {
       title: opts?.title,
       personaId: opts?.personaId,
       modelId: opts?.modelId,
+      projectId: opts?.projectId ?? undefined,
+      tags: opts?.tags,
     }
   );
   return data.session;
@@ -40,6 +86,8 @@ export async function listUserSessions(options?: {
   limit?: number;
   status?: "active" | "archived" | "deleted";
   search?: string;
+  projectId?: string;
+  tag?: string;
   sortBy?: "created_at" | "updated_at" | "last_message_at";
   sortOrder?: "asc" | "desc";
 }): Promise<SessionListResponse> {
@@ -47,6 +95,8 @@ export async function listUserSessions(options?: {
   if (options?.limit) params.append("limit", options.limit.toString());
   if (options?.status) params.append("status", options.status);
   if (options?.search) params.append("search", options.search);
+  if (options?.projectId) params.append("project_id", options.projectId);
+  if (options?.tag) params.append("tag", options.tag);
   if (options?.sortBy) params.append("sort_by", options.sortBy);
   if (options?.sortOrder) params.append("sort_order", options.sortOrder);
 
@@ -59,7 +109,13 @@ export async function listUserSessions(options?: {
 
 export async function updateSession(
   sessionId: string,
-  update: { title?: string; personaId?: string; modelId?: string }
+  update: {
+    title?: string;
+    personaId?: string;
+    modelId?: string;
+    projectId?: string | null;
+    tags?: string[];
+  }
 ): Promise<ChatSession> {
   const { data } = await api.put<ChatSession>(
     `/chat-sessions/${sessionId}`,

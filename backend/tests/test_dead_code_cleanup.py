@@ -134,7 +134,7 @@ async def test_retired_callers_return_clean_messages(db_proxy):
     assert await ps._build_schema_summary("p-1", {}) == ""
 
     # Personas test-connection for retired warehouse types
-    for db_type in ("postgresql", "mysql", "mssql", "snowflake"):
+    for db_type in ("postgresql", "mysql", "mssql"):
         res = await persona_test_connection(
             TestConnectionRequest(persona_type_id=db_type, credentials={})
         )

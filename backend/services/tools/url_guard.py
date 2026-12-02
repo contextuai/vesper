@@ -38,16 +38,30 @@ class SSRFBlockedError(ValueError):
     """Raised when a URL targets a forbidden loopback, metadata, or sidecar endpoint."""
 
 
+_METADATA_IPS = {
+    ipaddress.ip_address("100.100.100.200"),  # Alibaba Cloud IMDS
+    ipaddress.ip_address("fd00:ec2::254"),    # AWS IPv6 IMDS
+}
+
+
 def _check_ip(ip_str: str) -> None:
     """Validate a single IP address string against SSRF blocklist rules."""
     try:
-        addr = ipaddress.ip_address(ip_str)
+        clean = ip_str.split("%", 1)[0]
+        addr = ipaddress.ip_address(clean)
     except ValueError as exc:
         raise SSRFBlockedError(f"Invalid IP address: {ip_str}") from exc
 
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif addr.packed[:12] == b"\x00" * 12 and addr not in (ipaddress.IPv6Address("::1"), ipaddress.IPv6Address("::")):
+            addr = ipaddress.IPv4Address(addr.packed[12:])
+        elif addr.packed[:12] == bytes.fromhex("0064ff9b0000000000000000"):
+            addr = ipaddress.IPv4Address(addr.packed[12:])
 
+    if addr in _METADATA_IPS:
+        raise SSRFBlockedError(f"Blocked cloud metadata address: {ip_str}")
     if addr.is_loopback:
         raise SSRFBlockedError(f"Blocked loopback address: {ip_str}")
     if addr.is_link_local:

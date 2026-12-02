@@ -713,6 +713,8 @@ class LocalModelService:
             "top_p": top_p,
             "stream": stream,
         }
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
         if stop is not None:
             payload["stop"] = stop
         if frequency_penalty:
@@ -1055,6 +1057,9 @@ class LocalModelService:
         if tool_calls:
             result["tool_calls"] = tool_calls
 
+        if isinstance(response.get("timings"), dict):
+            result["timings"] = response["timings"]
+
         return result
 
     async def _stream_call_model(
@@ -1074,6 +1079,8 @@ class LocalModelService:
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Stream SSE chunks from ``llama-server`` with ``<think>`` tag parsing."""
         think_parser = StreamingThinkParser()
+        last_timings: Optional[Dict[str, Any]] = None
+        last_usage: Optional[Dict[str, Any]] = None
 
         async for chunk in self.stream_chat_completion(
             model_id=model_id,
@@ -1088,7 +1095,13 @@ class LocalModelService:
             response_format=response_format,
             model_config=model_config,
         ):
-            delta = chunk.get("choices", [{}])[0].get("delta", {})
+            if isinstance(chunk.get("timings"), dict):
+                last_timings = chunk["timings"]
+            if isinstance(chunk.get("usage"), dict):
+                last_usage = chunk["usage"]
+
+            choices = chunk.get("choices") or []
+            delta = choices[0].get("delta", {}) if choices else {}
             reasoning_delta = delta.get("reasoning_content") or ""
             if reasoning_delta:
                 yield {
@@ -1121,12 +1134,21 @@ class LocalModelService:
                     "status": "streaming",
                 }
 
-        yield {
+        final_chunk: Dict[str, Any] = {
             "chunk": "",
             "model_id": model_id,
             "is_final": True,
             "status": "complete",
         }
+        if last_timings is not None:
+            final_chunk["timings"] = last_timings
+        if last_usage is not None:
+            final_chunk["tokens_used"] = {
+                "input_tokens": last_usage.get("prompt_tokens", 0),
+                "output_tokens": last_usage.get("completion_tokens", 0),
+                "total_tokens": last_usage.get("total_tokens", 0),
+            }
+        yield final_chunk
 
     async def generate(self, model_id: str, prompt: str, max_tokens: int = 2048) -> str:
         """Simple text generation helper for workspace/crew agents."""
