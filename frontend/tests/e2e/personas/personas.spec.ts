@@ -234,7 +234,7 @@ test.describe("Positive Workflows", () => {
     const card = personas.personaCards.filter({ hasText: name });
     const cardText = await card.textContent();
     expect(cardText).toContain("This is a detailed test description");
-    expect(cardText).toMatch(/Custom Assistant|General Assistant|Generic|Assistant|generic/i);
+    expect(cardText).toMatch(/Nexus Agent|Custom Assistant|General Assistant|Generic|Assistant|generic/i);
   });
 });
 
