@@ -201,7 +201,7 @@ jobs:
     runs-on: ${{ matrix.platform.os }}
     env:
       RELEASE_TAG: ${{ needs.compute.outputs.release_tag }}
-      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE: ${{ vars.ENABLE_MACOS_SIGNING == 'true' && secrets.APPLE_CERTIFICATE || '' }}
       WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
 
     steps:
@@ -359,7 +359,7 @@ jobs:
           # Recursively sign PyInstaller sidecar + llama-server shared libs first, then Mach-O executables
           ENTITLEMENTS="frontend/src-tauri/entitlements.plist"
           find frontend/src-tauri/sidecar -type f \( -name "*.dylib" -o -name "*.so" -o -name "*.so.*" \) -print0 | while IFS= read -r -d '' lib; do
-            codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGNING_ID" "$lib"
+            codesign --force --options runtime --timestamp --sign "$SIGNING_ID" "$lib"
           done
           find frontend/src-tauri/sidecar -type f ! -name "*.dylib" ! -name "*.so" ! -name "*.so.*" -print0 | while IFS= read -r -d '' bin; do
             if file -b "$bin" | grep -q "Mach-O"; then
@@ -420,6 +420,8 @@ jobs:
         working-directory: frontend
         shell: bash
         env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
@@ -457,6 +459,10 @@ jobs:
           if [ -z "$DMG_PATH" ]; then
             echo "::warning::No .dmg found for notarization."
             exit 0
+          fi
+
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
           fi
 
           if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
