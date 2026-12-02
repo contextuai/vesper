@@ -456,7 +456,7 @@ def generate_abom(
     return {
         "generated_at": generated_at,
         "app_name": "Vesper",
-        "app_version": "1.2.0",
+        "app_version": "1.3.0",
         "privacy_posture": privacy_posture,
         "dlp_posture": dlp_posture,
         "catalog_policy": catalog_policy,

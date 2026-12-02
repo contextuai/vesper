@@ -244,7 +244,7 @@ def test_generate_abom_with_synthetic_gguf_sha256(tmp_path, monkeypatch):
 
     abom = generate_abom(repo=repo)
     assert abom["app_name"] == "Vesper"
-    assert abom["app_version"] == "1.2.0"
+    assert abom["app_version"] == "1.3.0"
     assert abom["generated_at"]
     assert isinstance(abom["privacy_posture"], dict)
     assert "airplane_lock" in abom["privacy_posture"]
@@ -345,7 +345,7 @@ def test_audit_router_endpoints(tmp_path, monkeypatch):
     assert resp_abom.status_code == 200
     abom = resp_abom.json()
     assert abom["app_name"] == "Vesper"
-    assert abom["app_version"] == "1.2.0"
+    assert abom["app_version"] == "1.3.0"
     assert abom["audit_summary"]["total"] == 2
 
     resp_json = client.get("/api/v1/audit/export?format=json")

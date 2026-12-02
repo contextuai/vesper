@@ -8,6 +8,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-releases ar
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-01
+
 ### Added
 
 - **Chat Projects (Workspaces) & `#tags`:** Organize chats into color-coded projects (`backend/routers/chat_projects.py`, `backend/repositories/project_repository.py`) with an inline header **Add to Project / Create & Assign** popover, `#tag` management, and sidebar filtering/reassignment across sessions.
@@ -67,7 +69,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-releases ar
   brand theme, Privacy Shield egress ledger with Airplane Lock, and hardware-aware local GGUF
   model management.
 
-[Unreleased]: https://github.com/contextuai/vesper/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/contextuai/vesper/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/contextuai/vesper/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/contextuai/vesper/releases/tag/v1.2.0
 [1.1.1]: https://github.com/contextuai/vesper/releases/tag/v1.1.1
 [1.1.0]: https://github.com/contextuai/vesper/releases/tag/v1.1.0
