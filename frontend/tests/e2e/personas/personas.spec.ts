@@ -32,7 +32,6 @@ test.describe("CRUD via UI", () => {
     await personas.createPersona({
       name: testName,
       description: "An E2E test persona for automated testing",
-      category: "Technical",
       systemPrompt: "You are a helpful test assistant.",
     });
     await personas.page.waitForTimeout(1000);
@@ -186,18 +185,17 @@ test.describe("Positive Workflows", () => {
     expect(cardContent).toContain("TypeScript expert persona");
   });
 
-  test("DC-PERSONA-07: filter personas by category", async ({ page }) => {
-    await personas.createPersona({ name: `Tech ${Date.now()}`, category: "Technical" });
-    await page.waitForTimeout(500);
-    await personas.createPersona({ name: `Biz ${Date.now()}`, category: "Business" });
-    await page.waitForTimeout(1000);
+  test("DC-PERSONA-07: filter personas by connector type", async ({ page }) => {
+    await personas.createPersona({ name: `AgentFilter ${Date.now()}` });
+    await page.waitForTimeout(800);
 
-    await personas.filterByCategory("Technical");
-    const techCount = await personas.personaCards.count();
+    await personas.filterByCategory("Agents");
+    const agentsCount = await personas.personaCards.count();
+    expect(agentsCount).toBeGreaterThanOrEqual(1);
 
     await personas.filterByCategory("All");
     const totalCount = await personas.personaCards.count();
-    expect(totalCount).toBeGreaterThanOrEqual(techCount);
+    expect(totalCount).toBeGreaterThanOrEqual(agentsCount);
   });
 
   test("DC-PERSONA-08: wizard step 1 loads persona types from backend", async ({ page }) => {
@@ -230,14 +228,13 @@ test.describe("Positive Workflows", () => {
     await personas.createPersona({
       name,
       description: "This is a detailed test description",
-      category: "Creative",
     });
     await page.waitForTimeout(1000);
 
     const card = personas.personaCards.filter({ hasText: name });
     const cardText = await card.textContent();
     expect(cardText).toContain("This is a detailed test description");
-    expect(cardText).toMatch(/Creative|generic/i);
+    expect(cardText).toMatch(/Custom Assistant|General Assistant|Generic|Assistant|generic/i);
   });
 });
 

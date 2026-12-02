@@ -29,7 +29,7 @@ export class PersonasPage {
 
   get categoryFilters(): Locator {
     return this.page.locator("button").filter({
-      hasText: /^(All|General|Technical|Creative|Business|Custom)$/,
+      hasText: /^(All|MCP|API & Specs|Agents|Data|Web)$/,
     });
   }
 
@@ -54,7 +54,9 @@ export class PersonasPage {
 
   /** Name input in Step 2. */
   get formName(): Locator {
-    return this.page.locator('input[placeholder="e.g., My Production DB"]');
+    return this.page.locator(
+      'input[placeholder="e.g., Production API or Filesystem MCP"]'
+    );
   }
 
   /** Description input in Step 2. */
@@ -147,9 +149,6 @@ export class PersonasPage {
     if (data.description) {
       await this.formDescription.fill(data.description);
     }
-    if (data.category) {
-      await this.formCategory.selectOption(data.category);
-    }
     if (data.systemPrompt) {
       await this.formSystemPrompt.fill(data.systemPrompt);
     }
@@ -185,9 +184,6 @@ export class PersonasPage {
     if (data.description !== undefined) {
       await this.formDescription.clear();
       await this.formDescription.fill(data.description);
-    }
-    if (data.category) {
-      await this.formCategory.selectOption(data.category);
     }
     if (data.systemPrompt !== undefined) {
       await this.formSystemPrompt.clear();
