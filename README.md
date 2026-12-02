@@ -106,7 +106,7 @@ Vesper is a native Tauri v2 desktop app (~500 MB installed). Running cloud provi
 |----|----------|-----------|
 | **Windows** | Windows 10 (1809+) or Windows 11, 64-bit | `.exe` (NSIS) or `.msi` (`x64`) |
 | **macOS** | macOS 12 Monterey or later | `.dmg` — **Apple Silicon only** (M1/M2/M3/M4) |
-| **Linux** | Ubuntu 22.04+, Fedora 38+, or equivalent glibc distro | `.deb`, `.rpm`, or `.AppImage` (`x86_64`) |
+| **Linux** | Ubuntu 22.04+, Fedora 38+, or equivalent glibc distro | `.deb` or `.rpm` (`x86_64`) |
 
 ---
 
@@ -118,7 +118,7 @@ Vesper is a native Tauri v2 desktop app (~500 MB installed). Running cloud provi
 |----------|-----------|----------------|
 | **Windows** | `Vesper_*_x64-setup.exe` / `.msi` | Run the installer. If SmartScreen warns "Windows protected your PC", click **"More info"** → **"Run anyway"** |
 | **macOS** | `Vesper_*.dmg` | Open the DMG, drag **Vesper.app** to Applications, then clear Gatekeeper's quarantine flag once in Terminal |
-| **Linux** | `.deb` / `.rpm` / `.AppImage` | Install with `dpkg -i`, `rpm -i`, or `chmod +x` for AppImage |
+| **Linux** | `.deb` / `.rpm` | Install with `sudo dpkg -i` (Debian/Ubuntu) or `sudo rpm -i` (Fedora/RHEL) |
 
 **macOS Gatekeeper fix** — After dragging the app to Applications, run this once in Terminal:
 

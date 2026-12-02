@@ -196,7 +196,7 @@ jobs:
             os: ubuntu-22.04
             rust-target: x86_64-unknown-linux-gnu
             sidecar-bin: contextuai-solo-backend
-            tauri-bundles: deb,rpm,appimage
+            tauri-bundles: deb,rpm
 
     runs-on: ${{ matrix.platform.os }}
     env:
