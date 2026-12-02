@@ -74,10 +74,8 @@ Enterprise privacy, redaction, and compliance controls:
 ## Tab 6: Developer
 
 - **Local OpenAI `/v1` Server**: Enable or disable Vesper's local `/v1/models`, `/v1/chat/completions`, and `/v1/completions` server on port `18741` (`http://127.0.0.1:18741/v1`) and open the Server Inspector.
-- **Advanced Mode**: Toggle sidebar visibility for **Agents**, **Workspace (Crews)**, **Automations**, **Memory**, and **Approvals** (off by default for a focused 5-tab Vesper experience).
 
 ## Tab 7: About
 
-- **App name and version** — Vesper (`v1.2.0`)
-- **Edition controls** — Option to **Unlock Full ContextuAI Solo** (or switch back to Vesper Lite view) in-place without losing downloaded models
+- **App name and version** — Vesper (`v1.3.0`, Apache-2.0 Open-Source)
 - **Updates** — Check if a newer release is available

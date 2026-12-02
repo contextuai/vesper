@@ -22,40 +22,29 @@ from scheduler_factory import get_scheduler_adapter, stop_scheduler_adapter
 from adapters.motor_compat import DatabaseProxy
 
 # ---------------------------------------------------------------------------
-# Router imports (desktop-relevant subset)
+# Router imports (Vesper core subset)
 # ---------------------------------------------------------------------------
 from routers.personas import router as personas_router
 from routers.persona_types import router as persona_types_router
 from routers.chat_sessions import router as chat_sessions_router
+from routers.chat_projects import router as chat_projects_router
 from routers.chat_messages import router as chat_messages_router
 from routers.ai_chat import router as ai_chat_router
-from routers.workspace import router as workspace_router
-from routers.workspace_project_types import router as workspace_project_types_router
-from routers.crews import router as crews_router
 from routers.tools import router as tools_router
 from routers.files import router as files_router
 from routers.analytics import router as analytics_router
-from routers.channels import router as channels_router
-from routers.desktop_oauth import router as desktop_oauth_router
 from routers.models import router as models_router
 from routers.local_models import router as local_models_router
 from routers.openai_compat import router as openai_compat_router
-from routers.triggers import router as triggers_router
-from routers.approvals import router as approvals_router
-from routers.blueprints import router as blueprints_router
-from routers.scheduled_jobs import router as scheduled_jobs_router
 from routers.knowledge_base import router as knowledge_base_router
 from routers.personal_docs import router as personal_docs_router
 from routers.memory import router as memory_router
-from routers.automations import router as automations_router
 from routers.cloud_providers import router as cloud_providers_router
-from routers.coder_projects import router as coder_projects_router
-from routers.coder_roles import router as coder_roles_router
-from routers.coder_workflow import router as coder_workflow_router
 from routers.privacy import router as privacy_router
 from routers.dlp import router as dlp_router
 from routers.audit import router as audit_router
 from routers.enterprise import router as enterprise_router
+from routers.tool_approvals import router as tool_approvals_router
 import settings as app_settings
 
 # ---------------------------------------------------------------------------
@@ -99,13 +88,39 @@ _PUBLIC_PATHS = {
 
 @app.middleware("http")
 async def sidecar_token_middleware(request: Request, call_next):
-    """Require sidecar token on /api/v1/* when CONTEXTUAI_SIDECAR_TOKEN is set."""
-    expected_token = (os.getenv("CONTEXTUAI_SIDECAR_TOKEN") or "").strip()
-    if not expected_token or request.method == "OPTIONS":
+    """Enforce optional /v1/* Bearer auth and /api/v1/* sidecar token."""
+    if request.method == "OPTIONS":
         return await call_next(request)
 
     path = request.url.path
-    if path in _PUBLIC_PATHS or path.startswith("/v1/"):
+    if path in _PUBLIC_PATHS:
+        return await call_next(request)
+
+    if path.startswith("/v1/"):
+        from routers.local_models import get_v1_auth_config
+
+        v1_auth = get_v1_auth_config()
+        if v1_auth.get("require_auth") and v1_auth.get("api_key"):
+            auth_header = (request.headers.get("Authorization") or "").strip()
+            provided = (
+                auth_header[7:].strip()
+                if auth_header.lower().startswith("bearer ")
+                else ""
+            )
+            if not provided or not hmac.compare_digest(provided, str(v1_auth["api_key"])):
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": {
+                            "message": "Invalid or missing Bearer token",
+                            "type": "authentication_error",
+                        }
+                    },
+                )
+        return await call_next(request)
+
+    expected_token = (os.getenv("CONTEXTUAI_SIDECAR_TOKEN") or "").strip()
+    if not expected_token:
         return await call_next(request)
 
     if path.startswith("/api/v1/"):
@@ -132,35 +147,24 @@ async def sidecar_token_middleware(request: Request, call_next):
 app.include_router(personas_router)
 app.include_router(persona_types_router)
 app.include_router(chat_sessions_router)
+app.include_router(chat_projects_router)
 app.include_router(chat_messages_router)
 app.include_router(ai_chat_router)
-app.include_router(workspace_router)
-app.include_router(workspace_project_types_router)
-app.include_router(crews_router)
 app.include_router(tools_router)
 app.include_router(files_router)
 app.include_router(analytics_router)
-app.include_router(channels_router)
-app.include_router(desktop_oauth_router)
 app.include_router(models_router)
 app.include_router(local_models_router)
 app.include_router(openai_compat_router)
-app.include_router(triggers_router)
-app.include_router(approvals_router)
-app.include_router(blueprints_router)
-app.include_router(scheduled_jobs_router)
 app.include_router(knowledge_base_router)
 app.include_router(personal_docs_router)
 app.include_router(memory_router)
-app.include_router(automations_router)
 app.include_router(cloud_providers_router)
-app.include_router(coder_projects_router)
-app.include_router(coder_roles_router)
-app.include_router(coder_workflow_router)
 app.include_router(privacy_router)
 app.include_router(dlp_router)
 app.include_router(audit_router)
 app.include_router(enterprise_router)
+app.include_router(tool_approvals_router)
 
 
 # ---------------------------------------------------------------------------
@@ -179,9 +183,12 @@ _DEFAULT_PERSONA_TYPES = [
         ],
     },
     {
-        "id": "web_search", "name": "Web Researcher", "description": "Search the web, fetch URLs, and extract information",
+        "id": "web_search", "name": "Web Search", "description": "Search the live web using Tavily, Brave, Exa, SearXNG, or DuckDuckGo",
         "category": "utilities", "icon": "🔍", "enabled": True, "status": "active",
         "credentialFields": [
+            {"name": "provider", "label": "Search Provider", "type": "select", "required": True, "options": ["tavily", "brave", "exa", "searxng", "duckduckgo"]},
+            {"name": "api_key", "label": "Provider API Key", "placeholder": "API key (not needed for DuckDuckGo or public SearXNG)", "type": "password", "required": False},
+            {"name": "searxng_url", "label": "SearXNG Instance URL", "placeholder": "https://search.example.com", "type": "url", "required": False},
             {"name": "maxResults", "label": "Max Search Results", "placeholder": "10", "type": "number", "required": False},
         ],
     },
@@ -189,88 +196,188 @@ _DEFAULT_PERSONA_TYPES = [
         "id": "postgresql", "name": "PostgreSQL", "description": "PostgreSQL relational database",
         "category": "data_analytics", "icon": "🐘", "enabled": True, "status": "active",
         "credentialFields": [
-            {"name": "host", "label": "Host", "placeholder": "localhost", "type": "text", "required": True},
-            {"name": "port", "label": "Port", "placeholder": "5432", "type": "number", "required": True},
-            {"name": "database", "label": "Database", "placeholder": "mydb", "type": "text", "required": True},
-            {"name": "username", "label": "Username", "type": "text", "required": True},
-            {"name": "password", "label": "Password", "type": "password", "required": True},
+            {"name": "auth_type", "label": "Authentication Method", "type": "select", "required": True, "options": ["password", "connection_uri", "ssl_cert", "aws_rds_iam"]},
+            {"name": "connection_uri", "label": "Connection URI", "placeholder": "postgresql://user:pass@host:5432/mydb?sslmode=require", "type": "password", "required": False},
+            {"name": "host", "label": "Host", "placeholder": "localhost", "type": "text", "required": False},
+            {"name": "port", "label": "Port", "placeholder": "5432", "type": "number", "required": False},
+            {"name": "database", "label": "Database", "placeholder": "mydb", "type": "text", "required": False},
+            {"name": "username", "label": "Username", "type": "text", "required": False},
+            {"name": "password", "label": "Password", "type": "password", "required": False},
+            {"name": "ssl_mode", "label": "SSL Mode", "type": "select", "required": False, "options": ["disable", "require", "verify-ca", "verify-full"]},
+            {"name": "ssl_ca_cert", "label": "SSL CA Certificate (PEM)", "placeholder": "-----BEGIN CERTIFICATE-----", "type": "textarea", "required": False},
+            {"name": "ssl_client_cert", "label": "Client Certificate (PEM)", "placeholder": "-----BEGIN CERTIFICATE-----", "type": "textarea", "required": False},
+            {"name": "ssl_client_key", "label": "Client Private Key (PEM)", "placeholder": "-----BEGIN PRIVATE KEY-----", "type": "textarea", "required": False},
+            {"name": "aws_region", "label": "AWS Region", "placeholder": "us-east-1", "type": "text", "required": False},
+            {"name": "aws_access_key_id", "label": "AWS Access Key ID", "type": "text", "required": False},
+            {"name": "aws_secret_access_key", "label": "AWS Secret Access Key", "type": "password", "required": False},
         ],
     },
     {
         "id": "mysql", "name": "MySQL", "description": "MySQL relational database",
         "category": "data_analytics", "icon": "🐬", "enabled": True, "status": "active",
         "credentialFields": [
-            {"name": "host", "label": "Host", "placeholder": "localhost", "type": "text", "required": True},
-            {"name": "port", "label": "Port", "placeholder": "3306", "type": "number", "required": True},
-            {"name": "database", "label": "Database", "placeholder": "mydb", "type": "text", "required": True},
-            {"name": "username", "label": "Username", "type": "text", "required": True},
-            {"name": "password", "label": "Password", "type": "password", "required": True},
+            {"name": "auth_type", "label": "Authentication Method", "type": "select", "required": True, "options": ["password", "connection_uri", "ssl_cert", "aws_rds_iam"]},
+            {"name": "connection_uri", "label": "Connection URI", "placeholder": "mysql://user:pass@host:3306/mydb", "type": "password", "required": False},
+            {"name": "host", "label": "Host", "placeholder": "localhost", "type": "text", "required": False},
+            {"name": "port", "label": "Port", "placeholder": "3306", "type": "number", "required": False},
+            {"name": "database", "label": "Database", "placeholder": "mydb", "type": "text", "required": False},
+            {"name": "username", "label": "Username", "type": "text", "required": False},
+            {"name": "password", "label": "Password", "type": "password", "required": False},
+            {"name": "ssl_mode", "label": "SSL Mode", "type": "select", "required": False, "options": ["disable", "require", "verify-ca", "verify-full"]},
+            {"name": "ssl_ca_cert", "label": "SSL CA Certificate (PEM)", "placeholder": "-----BEGIN CERTIFICATE-----", "type": "textarea", "required": False},
+            {"name": "ssl_client_cert", "label": "Client Certificate (PEM)", "placeholder": "-----BEGIN CERTIFICATE-----", "type": "textarea", "required": False},
+            {"name": "ssl_client_key", "label": "Client Private Key (PEM)", "placeholder": "-----BEGIN PRIVATE KEY-----", "type": "textarea", "required": False},
+            {"name": "aws_region", "label": "AWS Region", "placeholder": "us-east-1", "type": "text", "required": False},
+            {"name": "aws_access_key_id", "label": "AWS Access Key ID", "type": "text", "required": False},
+            {"name": "aws_secret_access_key", "label": "AWS Secret Access Key", "type": "password", "required": False},
         ],
     },
     {
         "id": "mssql", "name": "Microsoft SQL Server", "description": "Microsoft SQL Server database",
         "category": "data_analytics", "icon": "🗄️", "enabled": True, "status": "active",
         "credentialFields": [
-            {"name": "server", "label": "Server", "placeholder": "localhost", "type": "text", "required": True},
+            {"name": "auth_type", "label": "Authentication Method", "type": "select", "required": True, "options": ["password", "connection_uri", "azure_entra_id"]},
+            {"name": "connection_uri", "label": "Connection String / URI", "placeholder": "mssql://user:pass@server:1433/mydb", "type": "password", "required": False},
+            {"name": "server", "label": "Server", "placeholder": "localhost", "type": "text", "required": False},
             {"name": "port", "label": "Port", "placeholder": "1433", "type": "number", "required": False},
-            {"name": "database", "label": "Database", "type": "text", "required": True},
-            {"name": "username", "label": "Username", "type": "text", "required": True},
-            {"name": "password", "label": "Password", "type": "password", "required": True},
+            {"name": "database", "label": "Database", "type": "text", "required": False},
+            {"name": "username", "label": "Username", "type": "text", "required": False},
+            {"name": "password", "label": "Password", "type": "password", "required": False},
+            {"name": "tenant_id", "label": "Azure Tenant ID", "placeholder": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", "type": "text", "required": False},
+            {"name": "client_id", "label": "Azure Client ID", "type": "text", "required": False},
+            {"name": "client_secret", "label": "Azure Client Secret", "type": "password", "required": False},
             {"name": "encrypt", "label": "Encrypt Connection", "type": "boolean", "required": False},
         ],
     },
     {
-        "id": "snowflake", "name": "Snowflake", "description": "Snowflake cloud data warehouse",
+        "id": "snowflake", "name": "Snowflake", "description": "Snowflake cloud data warehouse via SQL REST API v2",
         "category": "data_analytics", "icon": "❄️", "enabled": True, "status": "active",
         "credentialFields": [
             {"name": "account", "label": "Account", "placeholder": "xy12345.us-east-1", "type": "text", "required": True},
-            {"name": "username", "label": "Username", "type": "text", "required": True},
-            {"name": "password", "label": "Password", "type": "password", "required": True},
-            {"name": "warehouse", "label": "Warehouse", "placeholder": "COMPUTE_WH", "type": "text", "required": True},
-            {"name": "database", "label": "Database", "type": "text", "required": True},
+            {"name": "auth_type", "label": "Authentication Method", "type": "select", "required": True, "options": ["pat", "key_pair", "oauth2", "password_mfa"]},
+            {"name": "pat_token", "label": "Programmatic Access Token (PAT)", "placeholder": "Snowflake PAT secret", "type": "password", "required": False},
+            {"name": "username", "label": "Username", "type": "text", "required": False},
+            {"name": "private_key_pem", "label": "RSA Private Key (PEM)", "placeholder": "-----BEGIN PRIVATE KEY-----", "type": "textarea", "required": False},
+            {"name": "private_key_passphrase", "label": "Private Key Passphrase", "placeholder": "Optional passphrase", "type": "password", "required": False},
+            {"name": "oauth_token_url", "label": "OAuth Token URL", "placeholder": "https://login.microsoftonline.com/.../oauth2/v2.0/token", "type": "url", "required": False},
+            {"name": "oauth_client_id", "label": "OAuth Client ID", "type": "text", "required": False},
+            {"name": "oauth_client_secret", "label": "OAuth Client Secret", "type": "password", "required": False},
+            {"name": "oauth_access_token", "label": "OAuth Access Token (Optional Direct)", "placeholder": "Direct OAuth bearer token", "type": "password", "required": False},
+            {"name": "oauth_scope", "label": "OAuth Scope", "placeholder": "session:role:ANALYST", "type": "text", "required": False},
+            {"name": "password", "label": "Password", "type": "password", "required": False},
+            {"name": "mfa_passcode", "label": "MFA Passcode", "placeholder": "6-digit TOTP code", "type": "text", "required": False},
+            {"name": "warehouse", "label": "Warehouse", "placeholder": "COMPUTE_WH", "type": "text", "required": False},
+            {"name": "database", "label": "Database", "type": "text", "required": False},
             {"name": "schema", "label": "Schema", "placeholder": "PUBLIC", "type": "text", "required": False},
             {"name": "role", "label": "Role", "placeholder": "ACCOUNTADMIN", "type": "text", "required": False},
         ],
     },
     {
-        "id": "mongodb", "name": "MongoDB", "description": "MongoDB NoSQL database",
-        "category": "data_analytics", "icon": "🍃", "enabled": True, "status": "active",
-        "credentialFields": [
-            {"name": "connectionString", "label": "Connection String", "placeholder": "mongodb://localhost:27017", "type": "text", "required": False},
-            {"name": "host", "label": "Host", "placeholder": "localhost", "type": "text", "required": False},
-            {"name": "port", "label": "Port", "placeholder": "27017", "type": "number", "required": False},
-            {"name": "database", "label": "Database", "type": "text", "required": True},
-            {"name": "username", "label": "Username", "type": "text", "required": False},
-            {"name": "password", "label": "Password", "type": "password", "required": False},
-        ],
-    },
-    {
-        "id": "mcp", "name": "MCP Server", "description": "Connect to Model Context Protocol servers for tools and resources",
+        "id": "mcp", "name": "MCP Server", "description": "Connect to Model Context Protocol servers (stdio, SSE, Streamable HTTP) for tools and resources",
         "category": "integration", "icon": "🔗", "enabled": True, "status": "active",
         "credentialFields": [
-            {"name": "endpoint_url", "label": "Endpoint URL", "placeholder": "http://localhost:3000/sse", "type": "text", "required": True},
-            {"name": "transport", "label": "Transport", "type": "select", "required": False, "options": ["sse", "streamable-http"]},
+            {"name": "transport", "label": "Transport", "type": "select", "required": False, "options": ["stdio", "sse", "streamable-http"]},
+            {"name": "command", "label": "Command (stdio)", "placeholder": "npx", "type": "text", "required": False},
+            {"name": "args", "label": "Arguments (stdio)", "placeholder": "-y @modelcontextprotocol/server-filesystem ./", "type": "text", "required": False},
+            {"name": "server_url", "label": "Command Line / Server URL", "placeholder": "npx -y @modelcontextprotocol/server-filesystem ./", "type": "text", "required": False},
+            {"name": "env", "label": "Environment Variables (JSON)", "placeholder": '{"API_KEY": "..."}', "type": "textarea", "required": False},
+            {"name": "endpoint_url", "label": "Endpoint URL (SSE / Streamable HTTP)", "placeholder": "http://127.0.0.1:3000/sse", "type": "url", "required": False},
+            {"name": "auth_type", "label": "Authentication Method", "type": "select", "required": False, "options": ["none", "bearer", "api_key", "basic", "oauth2", "custom_headers"]},
+            {"name": "bearer_token", "label": "Bearer Token", "placeholder": "sk-...", "type": "password", "required": False},
+            {"name": "api_key_location", "label": "API Key Location", "type": "select", "required": False, "options": ["header", "query"]},
+            {"name": "api_key_header", "label": "API Key Header / Param Name", "placeholder": "X-API-Key", "type": "text", "required": False},
+            {"name": "api_key", "label": "API Key", "type": "password", "required": False},
+            {"name": "username", "label": "Username", "type": "text", "required": False},
+            {"name": "password", "label": "Password", "type": "password", "required": False},
+            {"name": "oauth_token_url", "label": "OAuth 2.0 Token URL", "placeholder": "https://auth.example.com/oauth/token", "type": "url", "required": False},
+            {"name": "oauth_client_id", "label": "OAuth Client ID", "type": "text", "required": False},
+            {"name": "oauth_client_secret", "label": "OAuth Client Secret", "type": "password", "required": False},
+            {"name": "oauth_scope", "label": "OAuth Scope", "placeholder": "mcp:tools", "type": "text", "required": False},
             {"name": "headers", "label": "Headers (JSON)", "placeholder": '{"Authorization": "Bearer ..."}', "type": "textarea", "required": False},
         ],
     },
     {
-        "id": "api_integration", "name": "API Connector", "description": "Connect to REST APIs, GraphQL, and webhooks",
+        "id": "api_integration", "name": "API Endpoint", "description": "Connect to REST APIs and webhooks with full auth & HTTP method governance",
         "category": "integration", "icon": "🔌", "enabled": True, "status": "active",
         "credentialFields": [
-            {"name": "baseUrl", "label": "API Base URL", "placeholder": "https://api.example.com", "type": "text", "required": False},
+            {"name": "baseUrl", "label": "API Base URL", "placeholder": "https://api.example.com", "type": "url", "required": True},
+            {"name": "healthCheckPath", "label": "Health Check Path (Optional)", "placeholder": "/health or /v1/models", "type": "text", "required": False},
+            {"name": "auth_type", "label": "Authentication Method", "type": "select", "required": False, "options": ["none", "api_key", "bearer", "basic", "oauth2", "custom_headers"]},
+            {"name": "api_key_location", "label": "API Key Location", "type": "select", "required": False, "options": ["header", "query"]},
+            {"name": "api_key_name", "label": "API Key Header / Param Name", "placeholder": "X-API-Key", "type": "text", "required": False},
             {"name": "apiKey", "label": "API Key", "placeholder": "Optional API key", "type": "password", "required": False},
+            {"name": "bearer_token", "label": "Bearer Token", "placeholder": "Bearer token", "type": "password", "required": False},
+            {"name": "username", "label": "Username", "type": "text", "required": False},
+            {"name": "password", "label": "Password", "type": "password", "required": False},
+            {"name": "oauth_token_url", "label": "OAuth 2.0 Token URL", "placeholder": "https://auth.example.com/oauth/token", "type": "url", "required": False},
+            {"name": "oauth_client_id", "label": "OAuth Client ID", "type": "text", "required": False},
+            {"name": "oauth_client_secret", "label": "OAuth Client Secret", "type": "password", "required": False},
+            {"name": "oauth_scope", "label": "OAuth Scope", "placeholder": "read write", "type": "text", "required": False},
+            {"name": "headers", "label": "Headers (JSON)", "placeholder": '{"X-Custom-Header": "value"}', "type": "textarea", "required": False},
         ],
     },
     {
-        "id": "file_operations", "name": "File Operations", "description": "Read, write, and manage files",
-        "category": "utilities", "icon": "📁", "enabled": True, "status": "active",
+        "id": "a2a_agent", "name": "A2A Agent", "description": "Connect to an Agent-to-Agent (A2A v1.0) peer via its Agent Card & skills",
+        "category": "integration", "icon": "🤝", "enabled": True, "status": "active",
         "credentialFields": [
-            {"name": "basePath", "label": "Base Directory Path", "placeholder": "/path/to/files", "type": "text", "required": False},
+            {"name": "agent_url", "label": "Agent Base URL", "placeholder": "https://agent.example.com", "type": "url", "required": True},
+            {"name": "agent_card_path", "label": "Agent Card Path", "placeholder": "/.well-known/agent.json", "type": "text", "required": False},
+            {"name": "auth_type", "label": "Authentication Method", "type": "select", "required": False, "options": ["none", "bearer", "api_key", "basic", "oauth2", "custom_headers"]},
+            {"name": "bearer_token", "label": "Bearer Token", "type": "password", "required": False},
+            {"name": "api_key_location", "label": "API Key Location", "type": "select", "required": False, "options": ["header", "query"]},
+            {"name": "api_key_name", "label": "API Key Header / Param Name", "placeholder": "X-API-Key", "type": "text", "required": False},
+            {"name": "api_key", "label": "API Key", "type": "password", "required": False},
+            {"name": "username", "label": "Username", "type": "text", "required": False},
+            {"name": "password", "label": "Password", "type": "password", "required": False},
+            {"name": "oauth_token_url", "label": "OAuth 2.0 Token URL", "type": "url", "required": False},
+            {"name": "oauth_client_id", "label": "OAuth Client ID", "type": "text", "required": False},
+            {"name": "oauth_client_secret", "label": "OAuth Client Secret", "type": "password", "required": False},
+            {"name": "oauth_scope", "label": "OAuth Scope", "type": "text", "required": False},
+            {"name": "headers", "label": "Headers (JSON)", "placeholder": '{"X-Agent-Key": "..."}', "type": "textarea", "required": False},
         ],
     },
-    # NOTE: Slack and Twitter/X were removed — social channels are managed
-    # via Connections (routes/connections.tsx) and crew channel bindings,
-    # not as persona types.
+    {
+        "id": "openapi_spec", "name": "OpenAPI / Swagger", "description": "Import an OpenAPI 3.x / Swagger spec to discover and govern operations",
+        "category": "integration", "icon": "📜", "enabled": True, "status": "active",
+        "credentialFields": [
+            {"name": "spec_url", "label": "OpenAPI / Swagger Spec URL", "placeholder": "https://api.example.com/openapi.json", "type": "url", "required": False},
+            {"name": "baseUrl", "label": "Override Base URL (Optional)", "placeholder": "https://api.example.com", "type": "url", "required": False},
+            {"name": "spec_json", "label": "Inline Spec JSON / YAML (Optional)", "placeholder": '{"openapi": "3.0.0", "paths": {...}}', "type": "textarea", "required": False},
+            {"name": "auth_type", "label": "Authentication Method", "type": "select", "required": False, "options": ["none", "bearer", "api_key", "basic", "oauth2", "custom_headers"]},
+            {"name": "bearer_token", "label": "Bearer Token", "type": "password", "required": False},
+            {"name": "api_key_location", "label": "API Key Location", "type": "select", "required": False, "options": ["header", "query"]},
+            {"name": "api_key_name", "label": "API Key Header / Param Name", "placeholder": "X-API-Key", "type": "text", "required": False},
+            {"name": "api_key", "label": "API Key", "type": "password", "required": False},
+            {"name": "username", "label": "Username", "type": "text", "required": False},
+            {"name": "password", "label": "Password", "type": "password", "required": False},
+            {"name": "oauth_token_url", "label": "OAuth 2.0 Token URL", "type": "url", "required": False},
+            {"name": "oauth_client_id", "label": "OAuth Client ID", "type": "text", "required": False},
+            {"name": "oauth_client_secret", "label": "OAuth Client Secret", "type": "password", "required": False},
+            {"name": "oauth_scope", "label": "OAuth Scope", "type": "text", "required": False},
+            {"name": "headers", "label": "Headers (JSON)", "placeholder": '{"Authorization": "Bearer ..."}', "type": "textarea", "required": False},
+        ],
+    },
+    {
+        "id": "graphql_endpoint", "name": "GraphQL Endpoint", "description": "Connect to GraphQL APIs with schema introspection and Query/Mutation controls",
+        "category": "integration", "icon": "◈", "enabled": True, "status": "active",
+        "credentialFields": [
+            {"name": "endpoint_url", "label": "GraphQL Endpoint URL", "placeholder": "https://api.example.com/graphql", "type": "url", "required": True},
+            {"name": "auth_type", "label": "Authentication Method", "type": "select", "required": False, "options": ["none", "bearer", "api_key", "basic", "oauth2", "custom_headers"]},
+            {"name": "bearer_token", "label": "Bearer Token", "type": "password", "required": False},
+            {"name": "api_key_location", "label": "API Key Location", "type": "select", "required": False, "options": ["header", "query"]},
+            {"name": "api_key_name", "label": "API Key Header / Param Name", "placeholder": "X-API-Key", "type": "text", "required": False},
+            {"name": "api_key", "label": "API Key", "type": "password", "required": False},
+            {"name": "username", "label": "Username", "type": "text", "required": False},
+            {"name": "password", "label": "Password", "type": "password", "required": False},
+            {"name": "oauth_token_url", "label": "OAuth 2.0 Token URL", "type": "url", "required": False},
+            {"name": "oauth_client_id", "label": "OAuth Client ID", "type": "text", "required": False},
+            {"name": "oauth_client_secret", "label": "OAuth Client Secret", "type": "password", "required": False},
+            {"name": "oauth_scope", "label": "OAuth Scope", "type": "text", "required": False},
+            {"name": "headers", "label": "Headers (JSON)", "placeholder": '{"Authorization": "Bearer ..."}', "type": "textarea", "required": False},
+        ],
+    },
+    # NOTE: Slack, Twitter/X, and File Operations were removed — social channels
+    # and local file RAG are handled via dedicated views & MCP servers.
 ]
 
 
@@ -310,167 +417,8 @@ async def _seed_persona_types(db):
 
 
 # ---------------------------------------------------------------------------
-# Agent library seeding (exclude engineering — desktop doesn't support it)
+# Local & Cloud model seeding
 # ---------------------------------------------------------------------------
-_EXCLUDED_AGENT_CATEGORIES = {"engineering"}
-
-# Category icons for display in the agent library UI
-_CATEGORY_ICONS = {
-    "c_suite": "crown",
-    "data_analytics": "bar-chart-2",
-    "design": "palette",
-    "finance_operations": "calculator",
-    "hr_people": "users",
-    "it_security": "shield",
-    "legal_compliance": "scale",
-    "marketing_sales": "megaphone",
-    "product_management": "layout",
-    "social_engagement": "message-circle",
-    "specialized": "star",
-    "startup_venture": "rocket",
-    "coder_companion": "code",
-}
-
-
-async def _seed_agent_library(db):
-    """
-    Seed workspace agents from the on-disk markdown library.
-
-    Reads each .md file via AgentLibraryService, skips the 'engineering'
-    category, and upserts lightweight catalog entries into the
-    ``workspace_agents`` collection.  Missing agents are inserted; existing
-    ones are left untouched.
-    """
-    try:
-        collection = db["workspace_agents"]
-
-        # Clean up phase-4 PR 6 stale data: PR 6 added the coder-companion
-        # agent folder before its category was registered in CATEGORY_MAP, so
-        # early seeds stored the literal "coder-companion" string. That value
-        # fails AgentBlueprint enum validation on read.  Purge those rows so
-        # the corrected seed below recreates them with the canonical
-        # "coder_companion" category.
-        try:
-            purged = await collection.delete_many({"category": "coder-companion"})
-            if getattr(purged, "deleted_count", 0):
-                logger.info(
-                    "Purged %s stale coder-companion agent rows",
-                    purged.deleted_count,
-                )
-        except Exception:
-            logger.exception("Failed to purge stale coder-companion rows")
-
-        from services.workspace.agent_library_service import AgentLibraryService
-        library = AgentLibraryService()
-
-        # Use the env var directly (class attr may have been resolved before we set it)
-        from pathlib import Path
-        library_path = Path(os.environ.get("AGENT_LIBRARY_PATH", library.LIBRARY_PATH))
-        if not library_path.exists():
-            logger.warning("Agent library not found at %s — skipping seed", library_path)
-            return
-
-        seeded = 0
-        skipped = 0
-        for category_dir in sorted(library_path.iterdir()):
-            if not category_dir.is_dir():
-                continue
-
-            # Map folder name to category enum
-            folder_name = category_dir.name
-            category = library.CATEGORY_MAP.get(folder_name, folder_name)
-
-            # Skip excluded categories (engineering)
-            if folder_name in _EXCLUDED_AGENT_CATEGORIES or category in _EXCLUDED_AGENT_CATEGORIES:
-                continue
-
-            for md_file in sorted(category_dir.glob("*.md")):
-                try:
-                    parsed = library.parse_agent_md(str(md_file))
-
-                    agent_id = f"{category}-{parsed['slug']}"
-
-                    # Skip if already present
-                    existing = await collection.find_one({"_id": agent_id})
-                    if existing is not None:
-                        skipped += 1
-                        continue
-
-                    # Use Role Definition / Identity section as description
-                    # if the parser couldn't extract a standalone paragraph
-                    description = parsed["description"]
-                    if not description:
-                        sections = parsed.get("sections", {})
-                        for key in ("Role Definition", "Identity", "Overview"):
-                            if key in sections:
-                                # Take first sentence or first 300 chars
-                                raw = sections[key].strip().split("\n\n")[0]
-                                import re as _re
-                                sentences = _re.split(r'(?<=[.!?])\s+', raw)
-                                description = sentences[0] if sentences else raw[:300]
-                                break
-
-                    doc = {
-                        "_id": agent_id,
-                        "agent_id": agent_id,
-                        "name": parsed["name"],
-                        "slug": parsed["slug"],
-                        "description": description[:500],
-                        "category": category,
-                        "category_label": library.CATEGORY_LABELS.get(category, category),
-                        "icon": _CATEGORY_ICONS.get(category, "bot"),
-                        "capabilities": parsed.get("capabilities", [])[:10],
-                        "frameworks": parsed.get("frameworks", [])[:10],
-                        "system_prompt": parsed.get("full_content", ""),
-                        "is_active": True,
-                        "is_system": True,
-                        "source": "library",
-                        "created_by": "system",
-                        "created_at": datetime.utcnow().isoformat() + "Z",
-                        # PR 2 (phase 4): library agents are all prompt-only.
-                        # Database / web / mcp / api / file kinds come from
-                        # promoted personas (see personas_to_agent_types
-                        # migration).
-                        "kind": "prompt",
-                    }
-
-                    await collection.insert_one(doc)
-                    seeded += 1
-                except Exception:
-                    logger.warning("Failed to parse agent: %s", md_file.name, exc_info=True)
-
-        logger.info("Agent library: seeded %d new, %d existing (excluded: %s)", seeded, skipped, _EXCLUDED_AGENT_CATEGORIES)
-    except Exception:
-        logger.exception("Failed to seed agent library")
-
-
-# ---------------------------------------------------------------------------
-# Local model seeding — register downloaded GGUFs in the models collection
-# ---------------------------------------------------------------------------
-async def _seed_blueprints(db):
-    """
-    Seed blueprints from the on-disk markdown library.
-
-    Reads each .md file via BlueprintLibraryService and upserts into
-    the ``blueprints`` collection. Existing blueprints are left untouched.
-    """
-    try:
-        from services.blueprint_library_service import BlueprintLibraryService
-        library = BlueprintLibraryService()
-
-        from pathlib import Path as _Path
-        library_path = _Path(os.environ.get("BLUEPRINT_LIBRARY_PATH", library.LIBRARY_PATH))
-        if not library_path.exists():
-            logger.warning("Blueprint library not found at %s — skipping seed", library_path)
-            return
-
-        collection = db["blueprints"]
-        seeded = await library.sync_library_to_db(collection)
-        logger.info("Blueprint library: seeded %d new blueprint(s)", seeded)
-    except Exception:
-        logger.exception("Failed to seed blueprint library")
-
-
 async def _seed_local_models(db):
     """Check for downloaded GGUF models and ensure they have DB entries."""
     try:
@@ -493,28 +441,6 @@ async def _seed_cloud_models(db):
         logger.exception("Failed to seed cloud model entries")
 
 
-async def _seed_crew_templates(db):
-    """
-    Seed crew templates from the on-disk JSON library into the
-    ``crew_templates`` collection (separate from user-created ``crews``).
-    """
-    try:
-        from services.crew_template_seeder import CrewTemplateSeeder
-        seeder = CrewTemplateSeeder()
-
-        from pathlib import Path as _Path
-        library_path = _Path(os.environ.get("CREW_TEMPLATE_LIBRARY_PATH", seeder.LIBRARY_PATH))
-        if not library_path.exists():
-            logger.warning("Crew template library not found at %s — skipping seed", library_path)
-            return
-
-        collection = db["crew_templates"]
-        seeded = await seeder.sync_library_to_db(collection)
-        logger.info("Crew template library: seeded %d new template(s)", seeded)
-    except Exception:
-        logger.exception("Failed to seed crew template library")
-
-
 # ---------------------------------------------------------------------------
 # Lifecycle events
 # ---------------------------------------------------------------------------
@@ -522,15 +448,6 @@ async def _seed_crew_templates(db):
 async def startup_event():
     """Initialise database and scheduler adapters."""
     try:
-        # Set library paths (defaults to <repo-root>/<library>/)
-        _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        if "AGENT_LIBRARY_PATH" not in os.environ:
-            os.environ["AGENT_LIBRARY_PATH"] = os.path.join(_repo_root, "agent-library")
-        if "BLUEPRINT_LIBRARY_PATH" not in os.environ:
-            os.environ["BLUEPRINT_LIBRARY_PATH"] = os.path.join(_repo_root, "blueprints")
-        if "CREW_TEMPLATE_LIBRARY_PATH" not in os.environ:
-            os.environ["CREW_TEMPLATE_LIBRARY_PATH"] = os.path.join(_repo_root, "backend", "crew-templates")
-
         # Database adapter (SQLite)
         adapter = await get_database_adapter()
         app.state.db_adapter = adapter
@@ -553,31 +470,8 @@ async def startup_event():
         scheduler = await get_scheduler_adapter()
         app.state.scheduler = scheduler
 
-        is_lite = app_settings.get_active_edition() == "lite"
-
         # Seed default persona types if empty
         await _seed_persona_types(proxy)
-
-        if not is_lite:
-            # Seed agent library (business agents, exclude engineering)
-            await _seed_agent_library(proxy)
-
-            # Seed blueprint library
-            await _seed_blueprints(proxy)
-
-            # Seed crew templates library
-            await _seed_crew_templates(proxy)
-
-            # Seed example crews (ready-to-run samples) for the desktop user
-            try:
-                from services.sample_crew_seeder import seed_sample_crews
-                n_samples = await seed_sample_crews(proxy)
-                if n_samples:
-                    logger.info("Seeded %d sample crew(s)", n_samples)
-            except Exception:
-                logger.exception("Failed to seed sample crews")
-        else:
-            logger.info("Lite ('Vesper') edition active — skipping 113-agent & crew seeding for fast startup")
 
         # Seed model configs for any already-downloaded local GGUF models
         await _seed_local_models(proxy)
@@ -605,56 +499,6 @@ async def startup_event():
         # Seed cloud model entries for any connected cloud providers
         await _seed_cloud_models(proxy)
 
-        # Phase 3 PR 1: backfill crew.connection_bindings / triggers / approval_required
-        try:
-            from services.migrations.unify_connections_migration import (
-                run_unify_connections_migration,
-            )
-            await run_unify_connections_migration(proxy)
-        except Exception:
-            logger.exception("unify_connections migration failed; continuing startup")
-
-        # Phase 4 PR 2: fold personas into workspace_agents with `kind`
-        try:
-            from services.migrations.personas_to_agent_types_migration import (
-                run_personas_to_agent_types_migration,
-            )
-            await run_personas_to_agent_types_migration(proxy)
-        except Exception:
-            logger.exception("personas_to_agent_types migration failed; continuing startup")
-
-        # Phase 4 PR 3: collapse workspace_projects → crews(kind=project)
-        # and workspace_executions → crew_runs.
-        try:
-            from services.migrations.workspace_to_crew_runs_migration import (
-                run_workspace_to_crew_runs_migration,
-            )
-            await run_workspace_to_crew_runs_migration(proxy)
-        except Exception:
-            logger.exception("workspace_to_crew_runs migration failed; continuing startup")
-
-        # PR 14: backfill workflow_mode on coder_projects rows.
-        try:
-            from services.migrations.coder_workflow_mode_migration import (
-                run_coder_workflow_mode_migration,
-            )
-            await run_coder_workflow_mode_migration(proxy)
-        except Exception:
-            logger.exception("coder_workflow_mode migration failed; continuing startup")
-
-        # Vesper v1.2: retire legacy social distribution approvals left in approval_queue
-        try:
-            from services.approval_service import ApprovalService
-
-            retired_approvals = await ApprovalService(proxy).retire_legacy_social_approvals()
-            if retired_approvals > 0:
-                logger.info(
-                    "Retired %d legacy social distribution approval(s)",
-                    retired_approvals,
-                )
-        except Exception:
-            logger.exception("Failed retiring legacy social approvals; continuing startup")
-
         # Attach Local DLP log redaction filter (checks redact_logs dynamically)
         try:
             from services.dlp_service import DlpLogFilter
@@ -677,25 +521,7 @@ async def startup_event():
                 "PersonalDocsScheduler failed to start — continuing startup"
             )
 
-        # Scheduled jobs (cron-based posts + crew runs)
-        from services.scheduler_service import SchedulerService
-        scheduler_service = SchedulerService(proxy, scheduler)
-        await scheduler_service.load_all()
-        app.state.scheduler_service = scheduler_service
-
-        # Phase 3 PR 3: scheduled_runner registers crew.triggers[type=scheduled]
-        # Only active when UNIFIED_CREWS=on so legacy flows keep running by default.
-        try:
-            from services.feature_flags import unified_crews_enabled
-            if unified_crews_enabled():
-                from services.scheduled_runner import ScheduledRunner
-                runner = ScheduledRunner(proxy, scheduler)
-                await runner.load_all()
-                app.state.scheduled_runner = runner
-        except Exception:
-            logger.exception("ScheduledRunner failed to load — continuing startup")
-
-        logger.info("ContextuAI Solo backend ready")
+        logger.info("Vesper backend ready")
 
     except Exception:
         logger.exception("Failed to start ContextuAI Solo backend")
@@ -704,7 +530,30 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    """Gracefully release database and scheduler resources."""
+    """Gracefully release database, scheduler, background tasks, and llama-server resources."""
+    import asyncio as _asyncio
+    import inspect as _inspect
+
+    try:
+        ota_task = getattr(app.state, "ota_sync_task", None)
+        if ota_task and not ota_task.done():
+            ota_task.cancel()
+            try:
+                await ota_task
+            except _asyncio.CancelledError:
+                pass
+    except Exception:
+        logger.exception("Error cancelling ota_sync_task")
+
+    try:
+        from services.local_model_service import local_model_service
+
+        res = local_model_service.unload_model()
+        if _inspect.isawaitable(res):
+            await res
+    except Exception:
+        logger.exception("Error unloading local model / stopping llama-server")
+
     try:
         await close_database_adapter()
         logger.info("Database adapter closed")
@@ -790,9 +639,7 @@ def health_check():
 @app.post("/api/v1/desktop/reseed")
 async def reseed_data():
     """
-    Re-seed persona types and agent library.
-    Drops existing data and re-creates from the on-disk library.
-    Useful after updates to agent markdown files or category mappings.
+    Re-seed persona types and local/cloud model entries.
     """
     try:
         db = app.state.db
@@ -804,32 +651,15 @@ async def reseed_data():
             doc = {**pt, "_id": pt["id"]}
             await pt_collection.insert_one(doc)
 
-        # Clear and re-seed agent library
-        agent_collection = db["workspace_agents"]
-        await agent_collection.delete_many({})
-        await _seed_agent_library(db)
-
-        # Clear and re-seed blueprint library
-        bp_collection = db["blueprints"]
-        await bp_collection.delete_many({})
-        await _seed_blueprints(db)
-
-        # Clear and re-seed crew templates library
-        ct_collection = db["crew_templates"]
-        await ct_collection.delete_many({})
-        await _seed_crew_templates(db)
+        # Re-seed local GGUF and cloud provider model entries
+        await _seed_local_models(db)
+        await _seed_cloud_models(db)
 
         pt_count = await pt_collection.count_documents({})
-        agent_count = await agent_collection.count_documents({})
-        bp_count = await bp_collection.count_documents({})
-        ct_count = await ct_collection.count_documents({})
 
         return {
             "status": "success",
             "persona_types_seeded": pt_count,
-            "agents_seeded": agent_count,
-            "blueprints_seeded": bp_count,
-            "crew_templates_seeded": ct_count,
         }
     except Exception as e:
         logger.exception("Reseed failed")
@@ -838,77 +668,18 @@ async def reseed_data():
 
 @app.get("/api/v1/desktop/edition")
 async def get_desktop_edition():
-    """Return current desktop edition ('lite' = Vesper, 'solo' = ContextuAI Solo) (SPEC-33)."""
-    edition = app_settings.get_active_edition()
-    is_lite = edition == "lite"
+    """Return current desktop edition ('vesper' — Apache-2.0 open-core)."""
     return {
-        "edition": edition,
-        "brand_name": "Vesper" if is_lite else "ContextuAI Solo",
-        "tagline": (
-            "Quiet, sovereign intelligence on your metal."
-            if is_lite
-            else "Your autonomous AI workforce on your desktop."
-        ),
+        "edition": "vesper",
+        "license": "Apache-2.0",
+        "is_lite": True,
+        "brand_name": "Vesper",
+        "tagline": "Quiet, sovereign intelligence on your metal.",
         "features": {
-            "crews_enabled": not is_lite,
-            "agents_library_enabled": not is_lite,
-            "channels_enabled": not is_lite,
-            "coder_enabled": not is_lite,
             "local_models_enabled": True,
             "folder_rag_enabled": True,
             "connectors_mcp_enabled": True,
             "local_server_enabled": True,
             "privacy_shield_enabled": True,
         },
-    }
-
-
-@app.post("/api/v1/desktop/unlock-solo")
-async def unlock_solo_edition():
-    """Graduate from Lite ('Vesper') to full ContextuAI Solo in one click (SPEC-33).
-
-    Flips the active edition to 'solo' and seeds the agent library, blueprints,
-    and crew templates if not already present, while preserving all downloaded
-    GGUF models and SQLite data.
-    """
-    previous = app_settings.get_active_edition()
-    current = app_settings.set_active_edition("solo")
-    seeded_agents = 0
-    seeded_blueprints = 0
-
-    db = getattr(app.state, "db", None)
-    if db is not None:
-        try:
-            await _seed_persona_types(db)
-            await _seed_agent_library(db)
-            await _seed_blueprints(db)
-            await _seed_crew_templates(db)
-            seeded_agents = await db["workspace_agents"].count_documents({})
-            seeded_blueprints = await db["blueprints"].count_documents({})
-        except Exception:
-            logger.exception("Non-fatal error seeding library during unlock-solo")
-
-    return {
-        "status": "unlocked",
-        "unlocked": True,
-        "previous_edition": previous,
-        "edition": current,
-        "brand_name": "ContextuAI Solo",
-        "agents_available": seeded_agents,
-        "blueprints_available": seeded_blueprints,
-        "agents_seeded": seeded_agents,
-        "blueprints_seeded": seeded_blueprints,
-    }
-
-
-@app.post("/api/v1/desktop/switch-lite")
-async def switch_to_lite_edition():
-    """Switch active desktop edition to Lite ('Vesper') mode (SPEC-33)."""
-    previous = app_settings.get_active_edition()
-    current = app_settings.set_active_edition("lite")
-    return {
-        "status": "switched",
-        "previous_edition": previous,
-        "edition": current,
-        "brand_name": "Vesper",
     }

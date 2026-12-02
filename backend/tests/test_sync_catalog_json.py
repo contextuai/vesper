@@ -275,3 +275,48 @@ def test_sync_catalog_merges_live_filters_non_llm_and_renders_site(tmp_path: Pat
     assert "<td>Curated</td>" in html_text
     assert "<td>Trending</td>" in html_text
     assert "./models.json" in html_text
+
+
+def test_resolve_local_logo_url_and_creator_avatar(monkeypatch):
+    from services.model_logos import resolve_local_logo_url
+
+    # Qwen & Gemma 4 always resolve to bundled official SVGs (even overriding stale simpleicons)
+    assert resolve_local_logo_url({
+        "id": "qwen3-8b",
+        "name": "Qwen 3 8B",
+        "family": "qwen",
+        "logo_url": "https://cdn.simpleicons.org/alibabacloud/FF6A00",
+    }) == "/model-logos/qwen.svg"
+    assert resolve_local_logo_url({
+        "id": "gemma4-e4b",
+        "name": "Gemma 4 E4B",
+        "family": "gemma",
+        "logo_url": "https://cdn.simpleicons.org/googlegemini/4285F4",
+    }) == "/model-logos/gemma.svg"
+
+    # Custom/unknown family keeps HF creator avatar URL
+    custom_avatar = "https://cdn-avatars.huggingface.co/v1/production/uploads/radixark.png"
+    assert resolve_local_logo_url({
+        "id": "radixark-daisyrose-27b-q4km",
+        "name": "RadixArk DaisyRose 27B",
+        "family": "custom",
+        "logo_url": custom_avatar,
+    }) == custom_avatar
+
+    # Creator avatar resolver inspects cardData.base_model (string or list) before repo owner
+    def fake_get(url: str, params=None, headers=None, timeout=None):
+        if "organizations/thinkingmachines/avatar" in url:
+            return _FakeResponse(200, {"avatarUrl": "https://cdn-avatars.huggingface.co/tm.png"})
+        if "organizations/RadixArk/avatar" in url:
+            return _FakeResponse(200, {"avatarUrl": "https://cdn-avatars.huggingface.co/ra.png"})
+        return _FakeResponse(404, {})
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    assert sc._resolve_hf_creator_avatar(
+        "unsloth/Inkling-2-Mini-GGUF",
+        {"cardData": {"base_model": ["thinkingmachines/Inkling-2-Mini"]}},
+    ) == "https://cdn-avatars.huggingface.co/tm.png"
+    assert sc._resolve_hf_creator_avatar(
+        "bartowski/RadixArk_DaisyRose-27B-GGUF",
+        {"cardData": {"base_model": "RadixArk/DaisyRose-27B"}},
+    ) == "https://cdn-avatars.huggingface.co/ra.png"

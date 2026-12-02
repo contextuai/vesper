@@ -67,6 +67,10 @@ export interface CatalogModel {
   chat_template: string;
   installed: boolean;
   is_recommended?: boolean;
+  is_new?: boolean;
+  released_at?: string;
+  catalog_source?: string;
+  ota_order?: number;
   fit?: ModelFit;
 }
 
@@ -193,14 +197,18 @@ export async function listHfRepoGgufFiles(repoId: string): Promise<{
   repo_id: string;
   files: HfRepoFile[];
   recommended_filename: string | null;
-  mmproj_files: { filename: string; size_gb: number }[];
+  recommended_mmproj?: string | null;
+  mmproj_files: { filename: string; size_bytes?: number; size_gb: number; sha256?: string | null }[];
+  supports_vision?: boolean;
 }> {
   const params = new URLSearchParams({ repo_id: repoId });
   const { data } = await api.get<{
     repo_id: string;
     files: HfRepoFile[];
     recommended_filename: string | null;
-    mmproj_files: { filename: string; size_gb: number }[];
+    recommended_mmproj?: string | null;
+    mmproj_files: { filename: string; size_bytes?: number; size_gb: number; sha256?: string | null }[];
+    supports_vision?: boolean;
   }>(`${BASE}/hf-repo-files?${params.toString()}`);
   return data;
 }
@@ -260,17 +268,38 @@ export async function getDiskUsage(): Promise<DiskUsage> {
   return data;
 }
 
-export async function getLoadedModel(): Promise<{
+export interface LoadedModelStatus {
   loaded: boolean;
   model_id?: string;
   idle_seconds?: number;
-}> {
-  const { data } = await api.get<{
-    loaded?: boolean;
-    model_id?: string;
-    idle_seconds?: number;
-  }>(`${BASE}/loaded`);
-  return { loaded: !!data.model_id, ...data };
+  n_ctx?: number;
+  gpu_active?: boolean;
+  gpu_offload_supported?: boolean;
+  n_gpu_layers?: number;
+  cpu_fallback?: boolean;
+  fallback_reason?: string | null;
+  n_ctx_reduced?: boolean;
+  supports_vision?: boolean;
+  runtime_backend?: string | null;
+}
+
+const COMPUTE_BACKEND_LABELS: Record<string, string> = {
+  cuda: "CUDA",
+  metal: "Metal",
+  vulkan: "Vulkan",
+};
+
+export function formatComputeBackendLabel(backend?: string | null): string | null {
+  const normalized = (backend || "").trim().toLowerCase();
+  if (!normalized || normalized === "cpu" || normalized === "auto") {
+    return null;
+  }
+  return COMPUTE_BACKEND_LABELS[normalized] ?? normalized.toUpperCase();
+}
+
+export async function getLoadedModel(): Promise<LoadedModelStatus> {
+  const { data } = await api.get<LoadedModelStatus>(`${BASE}/loaded`);
+  return { ...data, loaded: Boolean(data.loaded ?? data.model_id) };
 }
 
 // ── Download with SSE progress ─────────────────────────────────────────
@@ -374,6 +403,82 @@ export async function benchmarkLocalModel(
     {}
   );
   return data;
+}
+
+export interface RuntimeStatus {
+  available: boolean;
+  binary_path?: string | null;
+  tag?: string;
+  backend?: string;
+  requested_backend?: string;
+  recommended_backend?: string;
+  supports_gpu_offload?: boolean;
+  running?: boolean;
+  base_url?: string | null;
+  port?: number | null;
+  cache_dir?: string;
+  last_error?: string | null;
+}
+
+export async function getRuntimeStatus(): Promise<RuntimeStatus> {
+  const { data } = await api.get<RuntimeStatus>(`${BASE}/runtime/status`);
+  return data;
+}
+
+export async function unloadLocalModel(): Promise<{ status: string }> {
+  const { data } = await api.post<{ status: string }>(`${BASE}/unload`, {});
+  return data;
+}
+
+export async function installRuntime(
+  backend: string | undefined,
+  onProgress: (progress: DownloadProgress) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const baseUrl = await getApiBaseUrl();
+  const url = `${baseUrl}${BASE}/runtime/install`;
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(backend ? { backend } : {}),
+    signal,
+  });
+
+  if (!response.ok) {
+    onProgress({ status: "error", detail: `HTTP ${response.status}` });
+    return;
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    onProgress({ status: "error", detail: "No response body" });
+    return;
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("data: ")) {
+        try {
+          const parsed = JSON.parse(trimmed.substring(6)) as DownloadProgress;
+          onProgress(parsed);
+        } catch {
+          // skip malformed lines
+        }
+      }
+    }
+  }
 }
 
 /** Refresh curated catalog from OTA manifest cache (SPEC-34). */

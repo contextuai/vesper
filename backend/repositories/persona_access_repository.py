@@ -6,7 +6,7 @@ Provides methods for CRUD operations with filtering by user, persona, and access
 """
 
 from typing import List, Optional, Dict, Any
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 from datetime import datetime
 import uuid
 

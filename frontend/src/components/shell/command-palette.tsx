@@ -2,8 +2,7 @@
  * 2027 Workstation Command Palette (`Ctrl+K` / `Cmd+K`)
  *
  * Keyboard-first quick switcher for jumping to Vesper core surfaces,
- * Advanced Mode surfaces (when enabled), toggling Local/Cloud AI mode,
- * switching theme, or opening the Local /v1 Server Inspector.
+ * toggling Local/Cloud AI mode, switching theme, or opening the Local /v1 Server Inspector.
  */
 import { useState, useEffect, useRef, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
@@ -16,20 +15,14 @@ import {
   Server,
   Settings,
   Brain,
-  Bot,
-  Users,
-  Zap,
-  ClipboardCheck,
   Monitor,
   Cloud,
   Sun,
   Moon,
   Command,
   ArrowRight,
-  Sliders,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useAdvancedMode } from "@/hooks/use-advanced-mode";
 import { useAiMode } from "@/contexts/ai-mode-context";
 import { useTheme } from "@/components/providers/theme-provider";
 
@@ -55,7 +48,6 @@ export function CommandPalette({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
-  const { advancedMode, setAdvancedMode } = useAdvancedMode();
   const { aiMode, setAiMode } = useAiMode();
   const { resolvedTheme, setTheme } = useTheme();
 
@@ -119,6 +111,15 @@ export function CommandPalette({
         action: () => navigate("/personas"),
       },
       {
+        id: "nav-memory",
+        label: "Go to Memory",
+        subtitle: "Auto-recalled durable facts, review queue & memory settings",
+        category: "Navigation",
+        icon: Brain,
+        keywords: "memory facts recall preferences",
+        action: () => navigate("/memory"),
+      },
+      {
         id: "nav-settings",
         label: "Go to Settings",
         subtitle: "AI Providers, Security & DLP, Enterprise Policy, Developer & Appearance",
@@ -128,56 +129,6 @@ export function CommandPalette({
         action: () => navigate("/settings"),
       },
     ];
-
-    if (advancedMode) {
-      nav.push(
-        {
-          id: "nav-agents",
-          label: "Go to Agents",
-          subtitle: "Browse and customize specialist prompt agents",
-          category: "Navigation",
-          icon: Bot,
-          keywords: "agents library specialist prompt",
-          action: () => navigate("/agents"),
-        },
-        {
-          id: "nav-crews",
-          label: "Go to Workspace",
-          subtitle: "Multi-agent crews, projects, Dry-Run sandbox & execution history",
-          category: "Navigation",
-          icon: Users,
-          keywords: "crews workspace projects multi-agent dry run",
-          action: () => navigate("/crews"),
-        },
-        {
-          id: "nav-automations",
-          label: "Go to Automations",
-          subtitle: "Scheduled and event-driven workflows",
-          category: "Navigation",
-          icon: Zap,
-          keywords: "automations schedule cron triggers",
-          action: () => navigate("/automations"),
-        },
-        {
-          id: "nav-memory",
-          label: "Go to Memory",
-          subtitle: "Auto-recalled durable facts, review queue & memory settings",
-          category: "Navigation",
-          icon: Brain,
-          keywords: "memory facts recall preferences",
-          action: () => navigate("/memory"),
-        },
-        {
-          id: "nav-approvals",
-          label: "Go to Approvals",
-          subtitle: "Human-in-the-loop review for pending actions",
-          category: "Navigation",
-          icon: ClipboardCheck,
-          keywords: "approvals review queue",
-          action: () => navigate("/approvals"),
-        }
-      );
-    }
 
     const actions: CommandItem[] = [
       {
@@ -216,19 +167,10 @@ export function CommandPalette({
         keywords: "theme dark light appearance mode",
         action: () => setTheme(resolvedTheme === "dark" ? "light" : "dark"),
       },
-      {
-        id: "act-advanced-mode",
-        label: advancedMode ? "Disable Advanced Mode" : "Enable Advanced Mode",
-        subtitle: "Show or hide Agents, Workspace, Automations, Memory & Approvals in sidebar",
-        category: "Quick Actions",
-        icon: Sliders,
-        keywords: "advanced mode agents workspace automations memory approvals sidebar",
-        action: () => setAdvancedMode(!advancedMode),
-      },
     ];
 
     return [...nav, ...actions];
-  }, [advancedMode, aiMode, resolvedTheme, navigate, setAiMode, setTheme, setAdvancedMode]);
+  }, [aiMode, resolvedTheme, navigate, setAiMode, setTheme]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

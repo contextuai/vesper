@@ -32,7 +32,7 @@ pub fn stop_sidecar() {
         if let Some(ref mut child) = *guard {
             let pid = child.id();
 
-            // On Windows, kill the entire process tree (sidecar + llama-cpp threads)
+            // On Windows, kill the entire process tree (sidecar + llama-server)
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
@@ -43,11 +43,33 @@ pub fn stop_sidecar() {
                 log::info!("Killed sidecar process tree (PID {})", pid);
             }
 
-            #[cfg(not(target_os = "windows"))]
+            // On Unix, terminate the entire process group (-pid) cleanly before SIGKILL
+            #[cfg(unix)]
             {
-                let _ = child.kill();
-                let _ = child.wait();
-                log::info!("Sidecar process stopped (PID {})", pid);
+                extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                const SIGTERM: i32 = 15;
+                const SIGKILL: i32 = 9;
+                let pgid = -(pid as i32);
+                unsafe {
+                    kill(pgid, SIGTERM);
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        _ if std::time::Instant::now() >= deadline => {
+                            unsafe {
+                                kill(pgid, SIGKILL);
+                            }
+                            let _ = child.wait();
+                            break;
+                        }
+                        _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    }
+                }
+                log::info!("Sidecar process group stopped (PGID {})", pid);
             }
         }
         *guard = None;
@@ -121,6 +143,13 @@ pub async fn start_sidecar(app_handle: &AppHandle) -> Result<(), String> {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        // Put the sidecar in its own process group on Unix so shutdown signals the whole group
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
 
         let child = cmd.spawn()

@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Optional, Dict, Any, List
 from enum import Enum
 
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 
 logger = logging.getLogger(__name__)
 

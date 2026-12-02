@@ -138,7 +138,7 @@ export function ThemeQuickPicker({
             className="mt-3 w-full inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-[11px] text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
           >
             <RotateCcw className="w-3 h-3" />
-            Use edition brand theme
+            Use default Vesper theme
           </button>
         </div>
       )}

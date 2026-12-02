@@ -6,7 +6,7 @@ Creates users in both AWS Cognito and MongoDB for complete integration
 from fastapi import APIRouter, HTTPException, Depends, Query
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field, EmailStr
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 import os
 import uuid
 import secrets

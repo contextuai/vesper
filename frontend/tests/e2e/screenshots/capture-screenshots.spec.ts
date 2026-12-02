@@ -28,56 +28,42 @@ test.describe("Website Screenshots", () => {
     await page.screenshot({ path: `${OUTPUT_DIR}/02-chat-typing.png`, fullPage: false });
   });
 
-  test("02 — Agents library", async ({ page }) => {
-    await page.goto("/agents");
-    await page.waitForLoadState("networkidle");
-    await page.waitForTimeout(2000); // Let agent cards render
-    await page.screenshot({ path: `${OUTPUT_DIR}/03-agents-library.png`, fullPage: false });
-  });
-
-  test("03 — Personas page", async ({ page }) => {
+  test("02 — Personas & MCP page", async ({ page }) => {
     await page.goto("/personas");
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(2000);
     await page.screenshot({ path: `${OUTPUT_DIR}/04-personas.png`, fullPage: false });
   });
 
-  test("04 — Crews page", async ({ page }) => {
-    await page.goto("/crews");
-    await page.waitForLoadState("networkidle");
-    await page.waitForTimeout(2000);
-    await page.screenshot({ path: `${OUTPUT_DIR}/05-crews.png`, fullPage: false });
-  });
-
-  test("05 — Crew builder dialog", async ({ page }) => {
-    await page.goto("/crews");
+  test("03 — Local Docs & RAG page", async ({ page }) => {
+    await page.goto("/knowledge");
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(1000);
-
-    // Click create crew button
-    const createBtn = page.getByRole("button", { name: /create crew/i }).first();
-    if (await createBtn.isVisible()) {
-      await createBtn.click();
-      await page.waitForTimeout(500);
-      await page.screenshot({ path: `${OUTPUT_DIR}/06-crew-builder.png`, fullPage: false });
-    }
+    await page.screenshot({ path: `${OUTPUT_DIR}/05-knowledge.png`, fullPage: false });
   });
 
-  test("06 — Connections page", async ({ page }) => {
-    await page.goto("/connections");
+  test("04 — Models Hub page", async ({ page }) => {
+    await page.goto("/models");
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(1000);
-    await page.screenshot({ path: `${OUTPUT_DIR}/07-connections.png`, fullPage: false });
+    await page.screenshot({ path: `${OUTPUT_DIR}/06-models.png`, fullPage: false });
   });
 
-  test("07 — Settings - AI Providers", async ({ page }) => {
+  test("05 — Memory page", async ({ page }) => {
+    await page.goto("/memory");
+    await page.waitForLoadState("networkidle");
+    await page.waitForTimeout(1000);
+    await page.screenshot({ path: `${OUTPUT_DIR}/07-memory.png`, fullPage: false });
+  });
+
+  test("06 — Settings - AI Providers", async ({ page }) => {
     await page.goto("/settings");
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(1000);
     await page.screenshot({ path: `${OUTPUT_DIR}/08-settings-providers.png`, fullPage: false });
   });
 
-  test("08 — Settings - Appearance (dark mode)", async ({ page }) => {
+  test("07 — Settings - Appearance (dark mode)", async ({ page }) => {
     await page.goto("/settings");
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(1000);
@@ -91,14 +77,7 @@ test.describe("Website Screenshots", () => {
     await page.screenshot({ path: `${OUTPUT_DIR}/09-settings-appearance.png`, fullPage: false });
   });
 
-  test("09 — Workshop/Workspace page", async ({ page }) => {
-    await page.goto("/workspace");
-    await page.waitForLoadState("networkidle");
-    await page.waitForTimeout(1000);
-    await page.screenshot({ path: `${OUTPUT_DIR}/10-workspace.png`, fullPage: false });
-  });
-
-  test("10 — Chat with model selector visible", async ({ page }) => {
+  test("08 — Chat with model selector visible", async ({ page }) => {
     await page.goto("/");
     await page.waitForLoadState("networkidle");
     await page.waitForTimeout(2000);

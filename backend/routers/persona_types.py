@@ -2,7 +2,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field
 from datetime import datetime
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 
 # Import database and repositories
 from database import get_database
@@ -22,7 +22,7 @@ class CredentialField(BaseModel):
     name: str
     label: str
     placeholder: Optional[str] = None
-    type: str = Field(..., pattern="^(text|email|password|number|boolean|textarea|select)$")
+    type: str = Field(..., pattern="^(text|email|password|number|boolean|textarea|select|url)$")
     required: bool = True
     options: Optional[List[str]] = None  # For select type dropdown options
 

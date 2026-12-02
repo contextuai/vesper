@@ -118,7 +118,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "quality_tier": "good",
         "speed_tier": "fast",
         "hf_repo": "Qwen/Qwen2.5-7B-Instruct-GGUF",
-        "hf_filename": "qwen2.5-7b-instruct-q4_k_m.gguf",
+        "hf_filename": "qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf",
         "chat_template": "chatml",
     },
     {
@@ -207,7 +207,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "quality_tier": "great",
         "speed_tier": "medium",
         "hf_repo": "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF",
-        "hf_filename": "qwen2.5-coder-14b-instruct-q4_k_m-00001-of-00003.gguf",
+        "hf_filename": "qwen2.5-coder-14b-instruct-q4_k_m.gguf",
         "chat_template": "chatml",
     },
     {
@@ -229,7 +229,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "quality_tier": "best",
         "speed_tier": "medium",
         "hf_repo": "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF",
-        "hf_filename": "qwen2.5-coder-32b-instruct-q4_k_m-00001-of-00004.gguf",
+        "hf_filename": "qwen2.5-coder-32b-instruct-q4_k_m-00001-of-00003.gguf",
         "chat_template": "chatml",
     },
     # ── Google Gemma (Gemma 3 + Gemma 4) ──────────────────────────────────────
@@ -433,8 +433,8 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "supports_tools": True,
         "quality_tier": "great",
         "speed_tier": "medium",
-        "hf_repo": "microsoft/phi-4-gguf",
-        "hf_filename": "phi-4-q4.gguf",
+        "hf_repo": "bartowski/phi-4-GGUF",
+        "hf_filename": "phi-4-Q4_K_M.gguf",
         "chat_template": "phi",
     },
     # ── Meta Llama 3.2 (Community GGUF — bartowski) ─────────────────────────
@@ -833,7 +833,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "size_gb": 0.5,
         "ram_required_gb": 1,
         "ram_recommended_gb": 2,
-        "categories": ["general", "reasoning"],
+        "categories": ["general", "reasoning", "vision"],
         "description": "Ultra-tiny with thinking mode + vision. Runs on anything. Great for fast triage.",
         "quantization": "Q4_K_M",
         "context_window": 262144,
@@ -844,6 +844,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "fast",
         "hf_repo": "unsloth/Qwen3.5-0.8B-GGUF",
         "hf_filename": "Qwen3.5-0.8B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
     {
@@ -856,7 +857,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "size_gb": 1.3,
         "ram_required_gb": 2,
         "ram_recommended_gb": 4,
-        "categories": ["general", "reasoning", "multilingual"],
+        "categories": ["general", "reasoning", "multilingual", "vision"],
         "description": "Compact thinking model with vision and 256K context. Ideal for lightweight agents.",
         "quantization": "Q4_K_M",
         "context_window": 262144,
@@ -867,6 +868,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "fast",
         "hf_repo": "unsloth/Qwen3.5-2B-GGUF",
         "hf_filename": "Qwen3.5-2B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
     {
@@ -890,6 +892,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "fast",
         "hf_repo": "unsloth/Qwen3.5-4B-GGUF",
         "hf_filename": "Qwen3.5-4B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
     {
@@ -913,6 +916,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "fast",
         "hf_repo": "unsloth/Qwen3.5-9B-GGUF",
         "hf_filename": "Qwen3.5-9B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
     {
@@ -936,6 +940,7 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "medium",
         "hf_repo": "unsloth/Qwen3.5-27B-GGUF",
         "hf_filename": "Qwen3.5-27B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
     {
@@ -959,9 +964,73 @@ LOCAL_MODEL_CATALOG: List[Dict] = [
         "speed_tier": "fast",
         "hf_repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
         "hf_filename": "Qwen3.5-35B-A3B-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
         "chat_template": "chatml",
     },
 ]
+
+# ── Release dates for "Most Recent" ordering ────────────────────────────────
+
+_BUILTIN_RELEASE_DATES = (
+    ("gemma4-", "2026-04-02"),
+    ("qwen3.5-", "2026-02-24"),
+    ("qwen3-", "2025-04-29"),
+    ("gemma3-", "2025-03-12"),
+    ("mistral-small-", "2025-01-30"),
+    ("deepseek-r1-", "2025-01-20"),
+    ("phi4-", "2025-01-08"),
+    ("smollm2-", "2024-11-01"),
+    ("qwen2.5-", "2024-09-19"),
+    ("llama3.2-", "2024-09-25"),
+    ("llama3.1-", "2024-07-23"),
+    ("mistral-7b", "2024-05-22"),
+)
+
+for _idx, _entry in enumerate(LOCAL_MODEL_CATALOG):
+    _entry.setdefault("catalog_order", _idx)
+    if not _entry.get("released_at"):
+        _mid = str(_entry.get("id") or "").lower()
+        _matched = next((dt for pref, dt in _BUILTIN_RELEASE_DATES if _mid.startswith(pref)), "2024-06-01")
+        _entry["released_at"] = _matched
+
+
+def sort_catalog_models(models: List[Dict], sort_by: str = "recent") -> List[Dict]:
+    """Return catalog entries sorted by ``recent`` (default), ``best_fit``, ``size_asc``, ``size_desc``, ``params_desc``, or ``name``."""
+    mode = (sort_by or "recent").strip().lower()
+    items = list(models)
+    if mode == "best_fit":
+        verdict_rank = {"fits_gpu": 3, "fits_ram": 2, "partial_offload": 1, "wont_fit": 0}
+        items.sort(
+            key=lambda m: (
+                -verdict_rank.get(str((m.get("fit") or {}).get("verdict") or ""), 0),
+                -float((m.get("fit") or {}).get("estimated_tps") or 0),
+                -int(bool(m.get("is_recommended"))),
+                str(m.get("name") or "").lower(),
+            )
+        )
+    elif mode == "size_asc":
+        items.sort(key=lambda m: (float(m.get("size_gb") or 0), str(m.get("name") or "").lower()))
+    elif mode == "size_desc":
+        items.sort(key=lambda m: (-float(m.get("size_gb") or 0), str(m.get("name") or "").lower()))
+    elif mode == "params_desc":
+        items.sort(key=lambda m: (-float(m.get("parameter_count") or 0), str(m.get("name") or "").lower()))
+    elif mode == "name":
+        items.sort(key=lambda m: str(m.get("name") or "").lower())
+    else:
+        # Most Recent: newest release/sync date first, then newest OTA order, then catalog order
+        items.sort(
+            key=lambda m: (
+                str(
+                    m.get("released_at")
+                    or ("2026-11-01" if m.get("catalog_source") == "ota" else "0000-00-00")
+                )[:10],
+                1 if (m.get("catalog_source") == "ota" or m.get("is_new")) else 0,
+                int(m.get("ota_order") or 0),
+                -int(m.get("catalog_order") or 0),
+            ),
+            reverse=True,
+        )
+    return items
 
 # ── Lookup index ────────────────────────────────────────────────────────────
 

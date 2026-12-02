@@ -1,4 +1,4 @@
-"""SPEC-33, SPEC-14 PR-B, SPEC-10, SPEC-11: Lite Edition, Memory Auto-Recall, Crew Dry-Run, and KB Staleness tests."""
+"""SPEC-33, SPEC-14 PR-B, SPEC-11: Vesper Edition, Memory Auto-Recall, and KB Staleness tests."""
 import time
 import pytest
 from fastapi.testclient import TestClient
@@ -9,7 +9,6 @@ from models.memory_models import MemoryFactCreate, MemorySettingsUpdate
 from repositories.memory_repository import MemoryRepository
 from repositories.memory_settings_repository import MemorySettingsRepository
 from services.memory_service import MemoryService
-from services.crew_orchestrator import CrewOrchestrator
 from repositories.document_repository import DocumentRepository
 from repositories.folder_source_repository import FolderSourceRepository
 from repositories.index_job_repository import IndexJobRepository
@@ -19,20 +18,24 @@ from services.personal_docs_service import PersonalDocsService
 from services.rag_service import RAGService
 
 
-def test_lite_edition_endpoints_and_switch(monkeypatch):
+def test_vesper_edition_endpoint_and_retired_switch_routes(monkeypatch):
     monkeypatch.delenv("CONTEXTUAI_SIDECAR_TOKEN", raising=False)
-    settings.set_active_edition("lite")
+    assert settings.get_active_edition() == "vesper"
     client = TestClient(app_module.app)
 
     r_get = client.get("/api/v1/desktop/edition")
     assert r_get.status_code == 200
-    assert r_get.json()["edition"] == "lite"
-    assert r_get.json()["brand_name"] == "Vesper"
+    body = r_get.json()
+    assert body["edition"] == "vesper"
+    assert body["license"] == "Apache-2.0"
+    assert body["is_lite"] is True
+    assert body["brand_name"] == "Vesper"
 
+    # Pro Pack edition switch endpoints are removed in Vesper open-core
     r_unlock = client.post("/api/v1/desktop/unlock-solo")
-    assert r_unlock.status_code == 200
-    assert r_unlock.json()["edition"] == "solo"
-    assert r_unlock.json()["unlocked"] is True
+    assert r_unlock.status_code in (404, 405)
+    r_switch = client.post("/api/v1/desktop/switch-lite")
+    assert r_switch.status_code in (404, 405)
 
 
 @pytest.mark.asyncio
@@ -65,28 +68,6 @@ async def test_memory_auto_recall_for_prompt(db_proxy):
         surface="chat",
     )
     assert block_disabled == ""
-
-
-@pytest.mark.asyncio
-async def test_crew_dry_run_captures_preview_without_external_publish():
-    orch = CrewOrchestrator(crew_repo=None, run_repo=None, memory_repo=None, agent_repo=None)
-    crew = {
-        "crew_id": "crew-1",
-        "name": "Growth Crew",
-        "channel_bindings": [
-            {"channel_type": "telegram", "enabled": True, "approval_required": False},
-            {"channel_type": "linkedin", "enabled": True, "approval_required": True},
-        ],
-    }
-    previews = await orch._publish_to_bound_channels(
-        crew,
-        "Launch post draft content",
-        run_id="run-123",
-        dry_run=True,
-    )
-    assert len(previews) == 2
-    assert all(p["status"] == "dry_run_preview" and p["dry_run"] is True for p in previews)
-    assert previews[0]["preview_content"] == "Launch post draft content"
 
 
 @pytest.mark.asyncio

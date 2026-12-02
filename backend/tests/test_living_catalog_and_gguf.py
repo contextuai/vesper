@@ -117,3 +117,50 @@ async def test_hf_repo_gguf_files_and_ota_catalog_merge(tmp_path):
         m["id"] == "qwen3-5-9b-instruct-ota-test" and m.get("is_new")
         for m in model_catalog.LOCAL_MODEL_CATALOG
     )
+
+
+@pytest.mark.asyncio
+async def test_list_hf_repo_gguf_files_prefers_shard_1_and_unsharded(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    fake_payload = {
+        "siblings": [
+            {"rfilename": "model-q4_k_m-00001-of-00002.gguf", "size": 2_500_000_000},
+            {"rfilename": "model-q4_k_m-00002-of-00002.gguf", "size": 2_200_000_000},
+        ]
+    }
+
+    fake_resp = MagicMock()
+    fake_resp.json.return_value = fake_payload
+    fake_resp.raise_for_status = MagicMock()
+
+    fake_client = MagicMock()
+    fake_client.__aenter__ = AsyncMock(return_value=fake_client)
+    fake_client.__aexit__ = AsyncMock(return_value=None)
+    fake_client.get = AsyncMock(return_value=fake_resp)
+
+    hw = {"total_ram_gb": 32.0, "available_ram_gb": 24.0, "has_gpu": True, "gpu_vram_gb": 8.0, "recommended_backend": "vulkan"}
+    with patch("httpx.AsyncClient", return_value=fake_client):
+        res = await hf_hub_discovery.list_hf_repo_gguf_files("Qwen/Fake-Sharded-GGUF", hardware_profile=hw)
+    assert res["recommended_filename"] == "model-q4_k_m-00001-of-00002.gguf"
+
+    # Also verify unsharded Q4_K_M beats sharded Q4_K_M when both exist
+    fake_payload["siblings"].append({"rfilename": "model-q4_k_m.gguf", "size": 4_700_000_000})
+    with patch("httpx.AsyncClient", return_value=fake_client):
+        res2 = await hf_hub_discovery.list_hf_repo_gguf_files("Qwen/Fake-Mixed-GGUF", hardware_profile=hw)
+    assert res2["recommended_filename"] == "model-q4_k_m.gguf"
+
+
+def test_sort_catalog_models_defaults_to_most_recent():
+    from services.model_catalog import sort_catalog_models
+
+    sample = [
+        {"id": "old-model", "name": "Old", "released_at": "2024-09-19", "size_gb": 2.0, "parameter_count": 3.0, "catalog_order": 0},
+        {"id": "mid-model", "name": "Mid", "released_at": "2026-04-02", "size_gb": 5.0, "parameter_count": 9.0, "catalog_order": 1},
+        {"id": "ota-new", "name": "New OTA", "catalog_source": "ota", "is_new": True, "ota_order": 12, "size_gb": 15.0, "parameter_count": 27.0},
+    ]
+    recent = sort_catalog_models(sample, sort_by="recent")
+    assert [m["id"] for m in recent] == ["ota-new", "mid-model", "old-model"]
+
+    by_size = sort_catalog_models(sample, sort_by="size_asc")
+    assert [m["id"] for m in by_size] == ["old-model", "mid-model", "ota-new"]

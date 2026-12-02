@@ -1,5 +1,4 @@
 import { createContext, useContext, useState, useEffect, useCallback, ReactNode } from "react";
-import { getActiveEdition, type AppEdition } from "@/config/edition";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -38,7 +37,6 @@ export const M3_COLOR_THEMES: ColorThemeOption[] = [
     primaryHex: "#E05A2B",
     surfaceDarkHex: "#12100E",
     surfaceLightHex: "#FAF7F2",
-    badge: "Solo",
   },
   {
     id: "vesper-indigo",
@@ -75,18 +73,16 @@ export const M3_COLOR_THEMES: ColorThemeOption[] = [
 ];
 
 const COLOR_THEME_KEY = "contextuai-color-theme";
-/** Set only when the user explicitly picks a theme; otherwise the theme follows the edition. */
+/** Set only when the user explicitly picks a theme; otherwise the default Vesper theme is used. */
 const COLOR_THEME_EXPLICIT_KEY = "contextuai-color-theme-explicit";
 
 const VALID_IDS = new Set<ColorThemeId>(M3_COLOR_THEMES.map((t) => t.id));
 
-/** Brand default per edition: Vesper → Emerald, Solo → Terracotta. */
-export function defaultColorThemeFor(edition: AppEdition): ColorThemeId {
-  return edition === "lite" ? "sovereign-emerald" : "solo-terracotta";
-}
+/** Brand default for Vesper: Sovereign Emerald. */
+export const DEFAULT_COLOR_THEME: ColorThemeId = "sovereign-emerald";
 
 function readInitialColorTheme(): ColorThemeId {
-  if (typeof window === "undefined") return "sovereign-emerald";
+  if (typeof window === "undefined") return DEFAULT_COLOR_THEME;
   try {
     const explicit = localStorage.getItem(COLOR_THEME_EXPLICIT_KEY) === "1";
     const stored = localStorage.getItem(COLOR_THEME_KEY) as ColorThemeId | null;
@@ -94,7 +90,7 @@ function readInitialColorTheme(): ColorThemeId {
   } catch {
     // ignore storage errors
   }
-  return defaultColorThemeFor(getActiveEdition());
+  return DEFAULT_COLOR_THEME;
 }
 
 interface ThemeContextType {
@@ -103,7 +99,7 @@ interface ThemeContextType {
   resolvedTheme: "light" | "dark";
   colorTheme: ColorThemeId;
   setColorTheme: (colorTheme: ColorThemeId) => void;
-  /** Clear the explicit choice and follow the edition's brand theme again. */
+  /** Clear the explicit choice and follow the default Vesper brand theme again. */
   resetColorThemeToBrand: () => void;
 }
 
@@ -150,7 +146,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     } catch {
       // ignore
     }
-    setColorThemeState(defaultColorThemeFor(getActiveEdition()));
+    setColorThemeState(DEFAULT_COLOR_THEME);
   }, []);
 
   useEffect(() => {
@@ -167,24 +163,6 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     root.dataset.colorTheme = colorTheme;
     localStorage.setItem(COLOR_THEME_KEY, colorTheme);
   }, [colorTheme]);
-
-  // Follow the edition's brand theme (Vesper ↔ Solo) unless the user picked one.
-  useEffect(() => {
-    const handler = (e: Event) => {
-      let explicit = false;
-      try {
-        explicit = localStorage.getItem(COLOR_THEME_EXPLICIT_KEY) === "1";
-      } catch {
-        // ignore
-      }
-      if (explicit) return;
-      const detail = (e as CustomEvent<AppEdition>).detail;
-      const edition: AppEdition = detail === "lite" || detail === "solo" ? detail : getActiveEdition();
-      setColorThemeState(defaultColorThemeFor(edition));
-    };
-    window.addEventListener("contextuai:edition-changed", handler);
-    return () => window.removeEventListener("contextuai:edition-changed", handler);
-  }, []);
 
   useEffect(() => {
     if (theme !== "system") return;

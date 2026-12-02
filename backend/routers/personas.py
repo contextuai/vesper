@@ -6,7 +6,7 @@ import time
 import logging
 import httpx
 from datetime import datetime
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 
 # Import database and repositories
 from database import get_database
@@ -31,10 +31,12 @@ async def get_persona_type_repository(db: AsyncIOMotorDatabase = Depends(get_dat
 # Pydantic models for validation
 class Persona(BaseModel):
     name: str = Field(..., min_length=1)
-    description: str
+    description: str = ""
     persona_type_id: str = Field(..., min_length=1)
-    user_id: str = Field(..., min_length=1)
+    user_id: str = Field(default="desktop-user", min_length=1)
     credentials: Dict[str, Any] = Field(default_factory=dict)
+    system_prompt: Optional[str] = None
+    tool_policy: Optional[Dict[str, Any]] = None
     category: Optional[str] = None
     icon: Optional[str] = None
     status: str = Field(default="active", pattern="^(active|inactive)$")
@@ -149,8 +151,11 @@ async def create_persona(
     """Create a new persona instance"""
     try:
         # Validate that the persona type exists
-        # First try by string ID field, then by ObjectId
+        # First try by string ID field, then by ObjectId (accept mcp_server alias for mcp)
+        lookup_type_id = "mcp" if persona.persona_type_id == "mcp_server" else persona.persona_type_id
         persona_type = await persona_type_repo.get_by_string_id(persona.persona_type_id)
+        if persona_type is None and lookup_type_id != persona.persona_type_id:
+            persona_type = await persona_type_repo.get_by_string_id(lookup_type_id)
         if persona_type is None:
             try:
                 persona_type = await persona_type_repo.get_by_id(persona.persona_type_id)
@@ -210,6 +215,12 @@ async def update_persona(
         if updated_persona is None:
             raise HTTPException(status_code=404, detail="Persona not found")
 
+        try:
+            from services.tools.tool_registry import get_tool_registry
+            get_tool_registry().clear_cache(persona_id)
+        except Exception:
+            pass
+
         return updated_persona
     except HTTPException:
         raise
@@ -232,6 +243,12 @@ async def delete_persona(
 
         if not deleted:
             raise HTTPException(status_code=404, detail="Persona not found")
+
+        try:
+            from services.tools.tool_registry import get_tool_registry
+            get_tool_registry().clear_cache(persona_id)
+        except Exception:
+            pass
 
         return {"message": "Persona deleted successfully", "id": persona_id}
     except HTTPException:
@@ -272,6 +289,9 @@ async def test_connection(request: TestConnectionRequest):
                 base_url = (request.credentials.get("base_url") or "https://gitlab.com").rstrip("/")
                 api_url = f"{base_url}/api/v4/user"
 
+            from services.connector_auth import validate_connector_url
+            validate_connector_url(api_url, "scm_test_connection")
+
             start_time = time.time()
             try:
                 async with httpx.AsyncClient(timeout=10) as client:
@@ -305,14 +325,42 @@ async def test_connection(request: TestConnectionRequest):
 
         # --- MCP Server persona type ---
         if "mcp" in persona_type_lower:
-            endpoint_url = request.credentials.get("endpoint_url", "")
-            if not endpoint_url:
-                return {"success": False, "error": "MCP Server endpoint URL is required"}
+            transport = str(request.credentials.get("transport") or "").strip().lower()
+            if transport == "streamable_http":
+                transport = "streamable-http"
+            if transport and transport not in ("stdio", "sse", "streamable-http"):
+                return {
+                    "success": False,
+                    "error": f"Unsupported MCP transport '{transport}'. Supported: stdio, sse, streamable-http",
+                }
+
+            command = str(request.credentials.get("command") or "").strip()
+            server_url = str(request.credentials.get("server_url") or "").strip()
+            endpoint_url = str(
+                request.credentials.get("endpoint_url")
+                or request.credentials.get("url")
+                or ""
+            ).strip()
+
+            if not (command or server_url or endpoint_url):
+                return {
+                    "success": False,
+                    "error": "MCP Server requires either command (stdio), server_url, or endpoint_url",
+                }
 
             from services.tools.mcp_tools import MCPTools
             mcp = MCPTools(persona_id=f"test-{uuid.uuid4()}", credentials=request.credentials)
             result = await mcp.discover_tools()
             if result.get("success"):
+                tools_list = [
+                    {
+                        "name": str(t.get("name") or ""),
+                        "description": str(t.get("description") or ""),
+                        "input_schema": t.get("input_schema") if isinstance(t.get("input_schema"), dict) else {},
+                    }
+                    for t in result.get("tools", [])
+                    if isinstance(t, dict) and t.get("name")
+                ]
                 return {
                     "success": True,
                     "message": f"Connected to MCP server — discovered {result['tool_count']} tools",
@@ -320,30 +368,41 @@ async def test_connection(request: TestConnectionRequest):
                     "details": {
                         "server_info": result.get("server_info", {}),
                         "tool_count": result["tool_count"],
-                        "tools": [t["name"] for t in result.get("tools", [])[:10]],
+                        "tools": tools_list,
                     },
                 }
             else:
                 return {"success": False, "error": result.get("error", "MCP connection failed")}
 
-        # --- Slack persona type ---
-        if "slack" in persona_type_lower:
-            bot_token = request.credentials.get("botToken", "")
-            if not bot_token:
-                return {"success": False, "error": "Slack bot token is required"}
+        # --- API Endpoint persona type ---
+        if persona_type_lower in ("api_integration", "api_connector"):
+            from services.connector_auth import test_api_endpoint
+            return await test_api_endpoint(request.credentials)
 
-            from services.tools.slack_tools import SlackTools
-            slack = SlackTools(persona_id=f"test-{uuid.uuid4()}", credentials=request.credentials)
-            result = await slack.test_connection()
-            if result.get("success"):
-                return {
-                    "success": True,
-                    "message": f"Connected to Slack as @{result.get('bot_name', '')} in {result.get('team', '')}",
-                    "response_time_ms": result.get("response_time_ms", 0),
-                    "details": {"bot_name": result.get("bot_name"), "team": result.get("team")},
-                }
-            else:
-                return {"success": False, "error": result.get("error", "Slack connection failed")}
+        # --- Snowflake SQL REST API v2 ---
+        if "snowflake" in persona_type_lower:
+            from services.connector_auth import test_snowflake_sql_api
+            return await test_snowflake_sql_api(request.credentials)
+
+        # --- Web Search ---
+        if persona_type_lower in ("web_search", "web_researcher"):
+            from services.connector_auth import test_web_search
+            return await test_web_search(request.credentials)
+
+        # --- A2A Agent ---
+        if persona_type_lower == "a2a_agent":
+            from services.connector_auth import test_a2a_agent
+            return await test_a2a_agent(request.credentials)
+
+        # --- OpenAPI / Swagger Spec ---
+        if persona_type_lower == "openapi_spec":
+            from services.connector_auth import test_openapi_spec
+            return await test_openapi_spec(request.credentials)
+
+        # --- GraphQL Endpoint ---
+        if persona_type_lower == "graphql_endpoint":
+            from services.connector_auth import test_graphql_endpoint
+            return await test_graphql_endpoint(request.credentials)
 
         # --- Email persona type ---
         if "email" in persona_type_lower:
@@ -396,9 +455,6 @@ async def test_connection(request: TestConnectionRequest):
             "mysql": "mysql",
             "mssql": "mssql",
             "sqlserver": "mssql",
-            "snowflake": "snowflake",
-            "mongodb": "mongodb",
-            "mongo": "mongodb",
         }
 
         # Find matching database type
@@ -411,34 +467,18 @@ async def test_connection(request: TestConnectionRequest):
         if not db_type:
             return {
                 "success": False,
-                "error": f"Unsupported persona type '{request.persona_type_id}'. Supported: postgresql, mysql, mssql, snowflake, mongodb, github, gitlab, mcp_server, slack, email, aws_services"
+                "error": (
+                    f"Unsupported persona type '{request.persona_type_id}'. Supported: "
+                    "mcp, api_integration, snowflake, web_search, a2a_agent, openapi_spec, "
+                    "graphql_endpoint, postgresql, mysql, mssql, github, gitlab, email, aws_services"
+                ),
             }
 
-        # Generate temporary persona_id for connection testing
-        temp_persona_id = f"test-{uuid.uuid4()}"
-
-        if db_type in ("postgresql", "mysql", "mssql", "snowflake"):
+        if db_type in ("postgresql", "mysql", "mssql"):
             return {
                 "success": False,
                 "error": f"Legacy warehouse connector '{db_type}' has been retired in Vesper. Use an MCP server connector instead.",
             }
-
-        elif db_type == "mongodb":
-            from services.tools.mongodb_tools import MongoDBTools
-            mongo = MongoDBTools(persona_id=temp_persona_id, credentials=request.credentials)
-            result = await mongo.test_connection()
-            if result.get("success"):
-                return {
-                    "success": True,
-                    "message": f"Connected to MongoDB {result.get('server_version', '')} — database: {result.get('database', '')}",
-                    "response_time_ms": result.get("response_time_ms", 0),
-                    "details": {
-                        "server_version": result.get("server_version"),
-                        "database": result.get("database"),
-                    },
-                }
-            else:
-                return {"success": False, "error": result.get("error", "MongoDB connection failed")}
 
         else:
             return {

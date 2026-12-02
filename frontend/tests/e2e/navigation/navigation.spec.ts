@@ -1,7 +1,7 @@
 /**
  * Vesper Desktop — Navigation E2E Tests
  *
- * Tests the streamlined 5-tab Vesper sidebar navigation and opt-in Advanced Mode.
+ * Tests the streamlined Vesper Core sidebar navigation.
  * Frontend: http://localhost:1420 (Vite SPA)
  */
 import { test, expect } from "@playwright/test";
@@ -15,7 +15,7 @@ test.beforeEach(async ({ page }) => {
   await nav.goto();
 });
 
-// DC-NAV-01: Sidebar shows the 5 core Vesper navigation items by default
+// DC-NAV-01: Sidebar shows the core Vesper navigation items
 test("DC-NAV-01: sidebar shows all navigation items", async () => {
   await expect(nav.sidebar).toBeVisible();
 
@@ -23,7 +23,7 @@ test("DC-NAV-01: sidebar shows all navigation items", async () => {
   for (const item of EXPECTED_NAV_LABELS) {
     expect(labels).toContain(item);
   }
-  expect(labels.length).toBe(5);
+  expect(labels.length).toBe(EXPECTED_NAV_LABELS.length);
 
   for (const hidden of [
     "Distributions",
@@ -31,6 +31,7 @@ test("DC-NAV-01: sidebar shows all navigation items", async () => {
     "Agents",
     "Workspace",
     "Automations",
+    "Approvals",
   ]) {
     expect(labels).not.toContain(hidden);
   }
@@ -47,6 +48,7 @@ test("DC-NAV-02: navigate to each page and verify heading", async ({ page }) => 
     { label: "Local Docs", heading: /Local Docs & RAG|Knowledge Bases/ },
     { label: "Models", heading: "Model Hub" },
     { label: "Tools & MCP", heading: /Connectors & MCP|Connectors/ },
+    { label: "Memory", heading: /Memory/i },
     { label: "Settings", heading: "Settings" },
   ];
 
@@ -105,10 +107,10 @@ test("DC-NAV-04: sidebar collapse/expand toggle works", async ({ page }) => {
   expect(expandedBox!.width).toBeGreaterThan(100);
 
   const expandedLabels = await nav.getNavLabels();
-  expect(expandedLabels.length).toBe(5);
+  expect(expandedLabels.length).toBe(EXPECTED_NAV_LABELS.length);
 });
 
-// DC-NAV-05: Page transitions are smooth & Advanced Mode toggles hidden surfaces
+// DC-NAV-05: Page transitions are smooth & clean Vesper Core nav has no Pro Pack/Advanced Mode clutter
 test("DC-NAV-05: page transitions are smooth", async ({ page }) => {
   for (const route of EXPECTED_NAV_LABELS) {
     await nav.navigateTo(route);
@@ -123,26 +125,20 @@ test("DC-NAV-05: page transitions are smooth", async ({ page }) => {
     expect(hasError).toBeFalsy();
   }
 
-  // Toggle Advanced Mode ON/OFF under Settings -> Developer
+  // Verify Settings -> Developer only exposes Local /v1 Server (no Advanced Mode toggle)
   await page.goto("/settings?tab=developer");
   await page.waitForLoadState("networkidle");
 
-  const advToggle = page.locator('[aria-label="Toggle Advanced Mode"]');
-  await expect(advToggle).toBeVisible({ timeout: 5000 });
-  await advToggle.click();
+  await expect(
+    page.locator('[aria-label="Toggle Local OpenAI /v1 Server"]')
+  ).toBeVisible({ timeout: 5000 });
+  await expect(
+    page.locator('[aria-label="Toggle Advanced Mode"]')
+  ).toHaveCount(0);
 
-  const advancedLabels = ["Agents", "Workspace", "Automations", "Memory", "Approvals"];
-  for (const label of advancedLabels) {
+  for (const removed of ["Agents", "Workspace", "Automations", "Approvals"]) {
     await expect(
-      page.locator("aside nav a", { hasText: label }).first()
-    ).toBeVisible({ timeout: 5000 });
-  }
-
-  // Leave Advanced Mode OFF at the end of the test
-  await advToggle.click();
-  for (const label of advancedLabels) {
-    await expect(
-      page.locator("aside nav a", { hasText: label })
+      page.locator("aside nav a", { hasText: removed })
     ).toHaveCount(0);
   }
 });

@@ -23,6 +23,7 @@ import {
   Zap,
   Gauge,
   ArrowRight,
+  ArrowUpDown,
   LayoutGrid,
   List,
 } from "lucide-react";
@@ -124,6 +125,47 @@ const FAMILY_BADGE_COLORS: Record<string, { bg: string; text: string; abbr: stri
   smollm: { bg: "bg-yellow-500/15", text: "text-yellow-600 dark:text-yellow-400", abbr: "S" },
 };
 
+const LOCAL_FAMILY_LOGOS: Record<string, string> = {
+  qwen: "/model-logos/qwen.svg",
+  gemma: "/model-logos/gemma.svg",
+  codegemma: "/model-logos/gemma.svg",
+  llama: "/model-logos/llama.svg",
+  deepseek: "/model-logos/deepseek.svg",
+  mistral: "/model-logos/mistral.svg",
+  phi: "/model-logos/phi.svg",
+  smollm: "/model-logos/smollm.svg",
+  nvidia: "/model-logos/nvidia.svg",
+  cohere: "/model-logos/cohere.svg",
+  zhipu: "/model-logos/zhipu.svg",
+  moonshot: "/model-logos/moonshot.svg",
+  minimax: "/model-logos/minimax.svg",
+  yi: "/model-logos/yi.svg",
+  internlm: "/model-logos/internlm.svg",
+  stepfun: "/model-logos/stepfun.svg",
+  ibm: "/model-logos/ibm.svg",
+  openai: "/model-logos/openai.svg",
+  claude: "/model-logos/claude.svg",
+};
+
+function resolveUiLogoSrc(model: Pick<CatalogModel, "name" | "family" | "logo_url">): string | null {
+  const fam = (model.family || "").toLowerCase();
+  if (fam && LOCAL_FAMILY_LOGOS[fam]) {
+    return LOCAL_FAMILY_LOGOS[fam];
+  }
+  const lowerName = (model.name || "").toLowerCase();
+  if (lowerName.includes("qwen") || lowerName.includes("qwq")) return LOCAL_FAMILY_LOGOS.qwen;
+  if (lowerName.includes("gemma")) return LOCAL_FAMILY_LOGOS.gemma;
+  if (lowerName.includes("llama")) return LOCAL_FAMILY_LOGOS.llama;
+  if (lowerName.includes("deepseek")) return LOCAL_FAMILY_LOGOS.deepseek;
+  if (lowerName.includes("mistral") || lowerName.includes("mixtral") || lowerName.includes("devstral")) return LOCAL_FAMILY_LOGOS.mistral;
+  if (lowerName.includes("phi-") || lowerName.includes("phi4")) return LOCAL_FAMILY_LOGOS.phi;
+  if (lowerName.includes("nemotron")) return LOCAL_FAMILY_LOGOS.nvidia;
+  if (lowerName.includes("glm")) return LOCAL_FAMILY_LOGOS.zhipu;
+  if (lowerName.includes("kimi")) return LOCAL_FAMILY_LOGOS.moonshot;
+  if (lowerName.includes("granite")) return LOCAL_FAMILY_LOGOS.ibm;
+  return model.logo_url || null;
+}
+
 function ModelLogo({
   model,
   size = "md",
@@ -131,12 +173,17 @@ function ModelLogo({
   model: Pick<CatalogModel, "name" | "family" | "logo_url">;
   size?: "sm" | "md";
 }) {
+  const logoSrc = resolveUiLogoSrc(model);
   const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [logoSrc]);
+
   const fam = (model.family || "").toLowerCase();
   const badge = FAMILY_BADGE_COLORS[fam];
   const boxClass = size === "sm" ? "w-8 h-8 rounded-xl" : "w-9 h-9 rounded-xl";
 
-  if (model.logo_url && !imgFailed) {
+  if (logoSrc && !imgFailed) {
     return (
       <div
         className={cn(
@@ -145,11 +192,11 @@ function ModelLogo({
         )}
       >
         <img
-          src={model.logo_url}
+          src={logoSrc}
           alt={model.name}
           loading="lazy"
           onError={() => setImgFailed(true)}
-          className="w-full h-full object-contain"
+          className="w-full h-full object-contain rounded-md"
         />
       </div>
     );
@@ -212,8 +259,13 @@ function ModelCard({
         <div className="flex items-start gap-2.5 min-w-0">
           <ModelLogo model={model} size="sm" />
           <div className="min-w-0">
-            <h3 className="text-sm font-semibold text-neutral-900 dark:text-white truncate">
-              {model.name}
+            <h3 className="text-sm font-semibold text-neutral-900 dark:text-white truncate flex items-center gap-1.5">
+              <span className="truncate">{model.name}</span>
+              {model.is_new && (
+                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 shrink-0">
+                  New
+                </span>
+              )}
             </h3>
           <p className="text-[11px] text-neutral-500 flex items-center gap-1 flex-wrap">
             <span>
@@ -407,6 +459,11 @@ function ModelListRow({
             <span className="text-sm font-semibold text-neutral-900 dark:text-white truncate">
               {model.name}
             </span>
+            {model.is_new && (
+              <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                New
+              </span>
+            )}
             {model.is_recommended && (
               <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase bg-primary-500/15 text-primary-700 dark:text-primary-300">
                 Recommended
@@ -611,6 +668,9 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
   const [repo, setRepo] = useState("");
   const [filename, setFilename] = useState("");
   const [repoFiles, setRepoFiles] = useState<HfRepoFile[]>([]);
+  const [mmprojFiles, setMmprojFiles] = useState<{ filename: string; size_gb: number }[]>([]);
+  const [mmprojFilename, setMmprojFilename] = useState("");
+  const [includeMmproj, setIncludeMmproj] = useState(true);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [hfQuery, setHfQuery] = useState("");
   const [hfResults, setHfResults] = useState<HfSearchModel[]>([]);
@@ -640,6 +700,19 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
     try {
       const res = await listHfRepoGgufFiles(clean);
       setRepoFiles(res.files || []);
+      const projectors = res.mmproj_files || [];
+      setMmprojFiles(projectors);
+      if (projectors.length > 0) {
+        const preferred =
+          res.recommended_mmproj ||
+          projectors.find((m) => /f16|bf16/i.test(m.filename))?.filename ||
+          projectors[0].filename;
+        setMmprojFilename(preferred);
+        setIncludeMmproj(true);
+      } else {
+        setMmprojFilename("");
+        setIncludeMmproj(false);
+      }
       if (res.recommended_filename) {
         setFilename(res.recommended_filename);
       } else if (res.files?.length > 0) {
@@ -647,6 +720,8 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
       }
     } catch {
       setRepoFiles([]);
+      setMmprojFiles([]);
+      setMmprojFilename("");
     } finally {
       setLoadingFiles(false);
     }
@@ -678,10 +753,17 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
       const token = await getSidecarToken();
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (token) headers["X-ContextuAI-Token"] = token;
+      const payload: Record<string, string> = {
+        hf_repo: repo.trim(),
+        hf_filename: filename.trim(),
+      };
+      if (includeMmproj && mmprojFilename.trim()) {
+        payload.mmproj_filename = mmprojFilename.trim();
+      }
       const response = await fetch(`${baseUrl}/local-models/download/custom`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ hf_repo: repo.trim(), hf_filename: filename.trim() }),
+        body: JSON.stringify(payload),
       });
 
       const reader = response.body?.getReader();
@@ -708,6 +790,8 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
                   setRepo("");
                   setFilename("");
                   setRepoFiles([]);
+                  setMmprojFiles([]);
+                  setMmprojFilename("");
                   onDownload();
                 }, 1000);
               } else if (parsed.status === "error") {
@@ -825,6 +909,39 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
         </button>
       </div>
 
+      {/* Companion Vision Projector (mmproj) Auto-Pairing */}
+      {mmprojFiles.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-primary-200/80 dark:border-primary-800/50 bg-primary-50/60 dark:bg-primary-500/10 text-xs">
+          <label className="inline-flex items-center gap-2 cursor-pointer select-none text-neutral-800 dark:text-neutral-200">
+            <input
+              type="checkbox"
+              checked={includeMmproj}
+              onChange={(e) => setIncludeMmproj(e.target.checked)}
+              disabled={downloading}
+              className="rounded border-neutral-300 text-primary-500 focus:ring-primary-500"
+            />
+            <Eye className="w-3.5 h-3.5 text-primary-500" />
+            <span className="font-medium">
+              Include companion vision projector (<code className="font-mono">mmproj</code>)
+            </span>
+          </label>
+          {includeMmproj && (
+            <select
+              value={mmprojFilename}
+              onChange={(e) => setMmprojFilename(e.target.value)}
+              disabled={downloading}
+              className="px-2 py-1 text-[11px] rounded border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-800 dark:text-neutral-200"
+            >
+              {mmprojFiles.map((m) => (
+                <option key={m.filename} value={m.filename}>
+                  {m.filename} ({m.size_gb} GB)
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      )}
+
       {/* Import Local .gguf from Disk */}
       <div className="pt-3 border-t border-neutral-200 dark:border-neutral-800 flex items-end gap-2">
         <div className="flex-1">
@@ -894,6 +1011,33 @@ export default function ModelsPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
+  type ModelSortBy = "recent" | "best_fit" | "size_asc" | "size_desc" | "params_desc" | "name";
+  const [sortBy, setSortBy] = useState<ModelSortBy>(() => {
+    try {
+      const saved = localStorage.getItem("vesper.models.sort") as ModelSortBy | null;
+      if (
+        saved === "recent" ||
+        saved === "best_fit" ||
+        saved === "size_asc" ||
+        saved === "size_desc" ||
+        saved === "params_desc" ||
+        saved === "name"
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return "recent";
+  });
+  const setPersistedSortBy = (next: ModelSortBy) => {
+    setSortBy(next);
+    try {
+      localStorage.setItem("vesper.models.sort", next);
+    } catch {
+      // ignore
+    }
+  };
   const [downloads, setDownloads] = useState<Record<string, DownloadProgress>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [errorModal, setErrorModal] = useState<{ title: string; message: string } | null>(null);
@@ -1091,19 +1235,61 @@ export default function ModelsPage() {
 
   // ── Filter catalog ─────────────────────────────────────────────────────
 
-  const filteredCatalog = catalog.filter((m) => {
-    if (activeCategory && !m.categories.includes(activeCategory)) return false;
-    if (search) {
-      const q = search.toLowerCase();
-      return (
-        m.name.toLowerCase().includes(q) ||
-        m.provider.toLowerCase().includes(q) ||
-        m.description.toLowerCase().includes(q) ||
-        m.categories.some((c) => c.includes(q))
-      );
-    }
-    return true;
-  });
+  const filteredCatalog = catalog
+    .filter((m) => {
+      if (activeCategory && !m.categories.includes(activeCategory)) return false;
+      if (search) {
+        const q = search.toLowerCase();
+        return (
+          m.name.toLowerCase().includes(q) ||
+          m.provider.toLowerCase().includes(q) ||
+          m.description.toLowerCase().includes(q) ||
+          m.categories.some((c) => c.includes(q))
+        );
+      }
+      return true;
+    })
+    .slice()
+    .sort((a, b) => {
+      if (sortBy === "best_fit") {
+        const rank: Record<string, number> = {
+          fits_gpu: 3,
+          fits_ram: 2,
+          partial_offload: 1,
+          wont_fit: 0,
+        };
+        const ra = rank[a.fit?.verdict ?? ""] ?? 0;
+        const rb = rank[b.fit?.verdict ?? ""] ?? 0;
+        if (rb !== ra) return rb - ra;
+        const ta = a.fit?.estimated_tps ?? 0;
+        const tb = b.fit?.estimated_tps ?? 0;
+        if (tb !== ta) return tb - ta;
+        return a.name.localeCompare(b.name);
+      }
+      if (sortBy === "size_asc") {
+        return a.size_gb - b.size_gb || a.name.localeCompare(b.name);
+      }
+      if (sortBy === "size_desc") {
+        return b.size_gb - a.size_gb || a.name.localeCompare(b.name);
+      }
+      if (sortBy === "params_desc") {
+        return b.parameter_count - a.parameter_count || a.name.localeCompare(b.name);
+      }
+      if (sortBy === "name") {
+        return a.name.localeCompare(b.name);
+      }
+      // "recent" (default): newest release/OTA date first, then OTA batch order
+      const dateA = (a.released_at || (a.catalog_source === "ota" ? "2026-11-01" : "0000-00-00")).slice(0, 10);
+      const dateB = (b.released_at || (b.catalog_source === "ota" ? "2026-11-01" : "0000-00-00")).slice(0, 10);
+      if (dateB !== dateA) return dateB.localeCompare(dateA);
+      const newA = a.catalog_source === "ota" || a.is_new ? 1 : 0;
+      const newB = b.catalog_source === "ota" || b.is_new ? 1 : 0;
+      if (newB !== newA) return newB - newA;
+      const otaA = a.ota_order ?? 0;
+      const otaB = b.ota_order ?? 0;
+      if (otaB !== otaA) return otaB - otaA;
+      return a.name.localeCompare(b.name);
+    });
 
   const recommendedModels = filteredCatalog.filter((m) => m.is_recommended);
   const otherModels = filteredCatalog.filter((m) => !m.is_recommended);
@@ -1315,8 +1501,26 @@ export default function ModelsPage() {
                   </button>
                 ))}
               </div>
-              {/* M3 Grid / List View Toggle */}
-              <div className="ml-auto inline-flex items-center gap-0.5 p-1 rounded-full bg-neutral-100/90 dark:bg-neutral-900 border border-neutral-200/75 dark:border-neutral-800">
+              {/* Order By + M3 Grid / List View Toggle */}
+              <div className="ml-auto flex items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-neutral-100/90 dark:bg-neutral-900 border border-neutral-200/75 dark:border-neutral-800 text-xs text-neutral-600 dark:text-neutral-300">
+                  <ArrowUpDown className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+                  <span className="hidden sm:inline text-neutral-500">Order by</span>
+                  <select
+                    aria-label="Order models by"
+                    value={sortBy}
+                    onChange={(e) => setPersistedSortBy(e.target.value as ModelSortBy)}
+                    className="bg-transparent font-medium text-neutral-800 dark:text-neutral-200 focus:outline-none cursor-pointer"
+                  >
+                    <option value="recent">Most Recent</option>
+                    <option value="best_fit">Best Hardware Fit</option>
+                    <option value="size_asc">Smallest Size</option>
+                    <option value="size_desc">Largest Size</option>
+                    <option value="params_desc">Most Parameters</option>
+                    <option value="name">Name (A–Z)</option>
+                  </select>
+                </label>
+                <div className="inline-flex items-center gap-0.5 p-1 rounded-full bg-neutral-100/90 dark:bg-neutral-900 border border-neutral-200/75 dark:border-neutral-800">
                 <button
                   type="button"
                   onClick={() => setPersistedViewMode("grid")}
@@ -1345,6 +1549,7 @@ export default function ModelsPage() {
                   <List className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">List</span>
                 </button>
+                </div>
               </div>
             </div>
 

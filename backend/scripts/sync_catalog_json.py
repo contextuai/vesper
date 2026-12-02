@@ -21,6 +21,7 @@ import html
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,17 @@ from urllib.parse import quote
 import httpx
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_BACKEND_DIR = str(REPO_ROOT / "backend")
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+from services.model_logos import (  # noqa: E402
+    EXTERNAL_LOGO_URLS,
+    get_external_logo_url,
+    infer_model_family,
+    is_stale_placeholder_logo,
+)
+
 CATALOG_PATH = REPO_ROOT / "catalog" / "models.json"
 DEFAULT_LIVE_URL = "https://contextuai.github.io/vesper/models.json"
 
@@ -78,23 +90,41 @@ _QUANT_TOKEN_RE = re.compile(
 _SPLIT_SHARD_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
-FAMILY_LOGOS = {
-    "qwen": "https://cdn.simpleicons.org/alibabacloud/FF6A00",
-    "gemma": "https://cdn.simpleicons.org/googlegemini/4285F4",
-    "llama": "https://cdn.simpleicons.org/meta/0467DF",
-    "deepseek": "https://cdn.simpleicons.org/deepseek/4D6BFE",
-    "mistral": "https://cdn.simpleicons.org/mistralai/FA520F",
-    "phi": "https://cdn.simpleicons.org/microsoft/00A4EF",
-    "smollm": "https://cdn.simpleicons.org/huggingface/FFD21E",
-}
+FAMILY_LOGOS = EXTERNAL_LOGO_URLS
 
 
 def _infer_family(repo_id: str) -> str:
-    low = repo_id.lower()
-    for fam in ("qwen", "gemma", "llama", "deepseek", "mistral", "phi", "smollm"):
-        if fam in low:
-            return fam
-    return "custom"
+    return infer_model_family(repo_id)
+
+
+def _resolve_hf_creator_avatar(repo_id: str, info: Dict[str, Any]) -> Optional[str]:
+    """Resolve creator org/user avatar from ``cardData.base_model`` (falling back to repo owner)."""
+    card = info.get("cardData") if isinstance(info.get("cardData"), dict) else {}
+    base_model = card.get("base_model")
+    if isinstance(base_model, list):
+        base_model = base_model[0] if base_model else None
+
+    candidates: List[str] = []
+    if isinstance(base_model, str) and "/" in base_model:
+        candidates.append(base_model.split("/", 1)[0].strip())
+    if "/" in repo_id:
+        owner = repo_id.split("/", 1)[0].strip()
+        if owner and owner not in candidates:
+            candidates.append(owner)
+
+    for org in candidates:
+        for endpoint in (
+            f"https://huggingface.co/api/organizations/{quote(org, safe='')}/avatar",
+            f"https://huggingface.co/api/users/{quote(org, safe='')}/avatar",
+        ):
+            try:
+                data = _http_get_json(endpoint, timeout=8.0, retries=1)
+                avatar_url = data.get("avatarUrl") if isinstance(data, dict) else None
+                if isinstance(avatar_url, str) and avatar_url.startswith("https://"):
+                    return avatar_url
+            except Exception:
+                continue
+    return None
 
 
 def _infer_params(name: str) -> tuple[str, float]:
@@ -368,7 +398,15 @@ def sync_catalog(
             repo_low = str(live_entry.get("hf_repo") or "").lower()
             if mid in seen_ids or repo_low in seen_repos:
                 continue
-            trending_models.append(copy.deepcopy(live_entry))
+            cleaned = copy.deepcopy(live_entry)
+            inferred_fam = _infer_family(
+                " ".join(str(cleaned.get(k) or "") for k in ("id", "name", "hf_repo"))
+            )
+            if inferred_fam != "custom":
+                cleaned["family"] = inferred_fam
+                if is_stale_placeholder_logo(cleaned.get("logo_url")):
+                    cleaned["logo_url"] = get_external_logo_url(inferred_fam)
+            trending_models.append(cleaned)
             seen_ids.add(mid)
             seen_repos.add(repo_low)
 
@@ -427,6 +465,15 @@ def sync_catalog(
         param_str, param_num = _infer_params(repo_id)
         ram_req = max(2, int(round(size_gb * 1.25)))
         display_name = repo_id.split("/")[-1].replace("-GGUF", "").replace("_", " ").replace("-", " ")
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        raw_mod = str(info.get("lastModified") or item.get("lastModified") or info.get("createdAt") or now_iso)
+        released_at = raw_mod[:10] if len(raw_mod) >= 10 else now_iso[:10]
+
+        logo_url = (
+            get_external_logo_url(fam)
+            if fam != "custom"
+            else (_resolve_hf_creator_avatar(repo_id, info) or get_external_logo_url("smollm"))
+        )
 
         entry: Dict[str, Any] = {
             "id": mid,
@@ -442,7 +489,7 @@ def sync_catalog(
             "description": f"Trending verified GGUF from {repo_id} ({param_str}).",
             "hf_repo": repo_id,
             "hf_filename": filename,
-            "logo_url": FAMILY_LOGOS.get(fam, "https://cdn.simpleicons.org/huggingface/FFD21E"),
+            "logo_url": logo_url,
             "quantization": quantization,
             "context_window": 32768,
             "supports_vision": (
@@ -455,6 +502,8 @@ def sync_catalog(
             "speed_tier": "fast" if param_num <= 9 else "medium",
             "chat_template": "chatml",
             "is_new": True,
+            "released_at": released_at,
+            "added_at": now_iso,
         }
         if sha256:
             entry["sha256"] = sha256

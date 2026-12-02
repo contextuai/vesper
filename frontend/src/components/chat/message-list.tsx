@@ -16,9 +16,16 @@ import {
   Plug,
   Sparkles,
   Server,
+  AlertTriangle,
+  Scissors,
+  Zap,
 } from "lucide-react";
-import type { ChatCitation, ChatMessage, DlpRedactionSummary } from "@/types/chat";
-import { useEdition } from "@/config/edition";
+import type {
+  ChatCitation,
+  ChatMessage,
+  DlpRedactionSummary,
+  StreamingStats,
+} from "@/types/chat";
 import { CitationPanel } from "./citation-panel";
 import { DlpIndicator } from "./dlp-indicator";
 import vesperLogoImg from "@/assets/vesper-logo.png";
@@ -27,6 +34,7 @@ interface MessageListProps {
   messages: ChatMessage[];
   streamingContent: string;
   streamingThinking: string;
+  streamingStats?: StreamingStats | null;
   isStreaming: boolean;
   /** No usable model is set up yet — show the finish-setup nudge instead of the generic empty state. */
   noModel?: boolean;
@@ -202,6 +210,28 @@ function MessageBubble({
   const dlpRedaction = metadata?.dlp_redaction as
     | (DlpRedactionSummary & { total_redactions?: number })
     | undefined;
+  const trimmedCount =
+    typeof metadata?.trimmed_messages_count === "number"
+      ? metadata.trimmed_messages_count
+      : typeof metadata?.context_budget?.trimmed_messages_count === "number"
+        ? metadata.context_budget.trimmed_messages_count
+        : 0;
+  const cpuFallback = Boolean(
+    metadata?.cpu_fallback ?? metadata?.runtime_info?.cpu_fallback
+  );
+  const fallbackReason =
+    (typeof metadata?.fallback_reason === "string"
+      ? metadata.fallback_reason
+      : metadata?.runtime_info?.fallback_reason) || undefined;
+  const tps =
+    typeof metadata?.tokens_per_second === "number"
+      ? metadata.tokens_per_second
+      : null;
+  const outputTokens =
+    typeof metadata?.output_tokens === "number" ? metadata.output_tokens : null;
+  const ttftMs =
+    typeof metadata?.ttft_ms === "number" ? metadata.ttft_ms : null;
+  const tokensEstimated = Boolean(metadata?.tokens_estimated);
   const citationIndices =
     citations.length > 0 ? new Set(citations.map((c) => c.index)) : undefined;
 
@@ -269,9 +299,35 @@ function MessageBubble({
                 __html: renderMarkdown(message.content, citationIndices),
               }}
             />
-            {dlpRedaction && (
-              <div className="mt-2">
-                <DlpIndicator summary={dlpRedaction} />
+            {(dlpRedaction || trimmedCount > 0 || cpuFallback) && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {dlpRedaction && <DlpIndicator summary={dlpRedaction} />}
+                {trimmedCount > 0 && (
+                  <span
+                    data-testid="trimmed-messages-pill"
+                    title={`${trimmedCount} earlier message${trimmedCount === 1 ? "" : "s"} trimmed to fit the model's context window`}
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium border bg-neutral-50 dark:bg-neutral-700/60 text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-600"
+                  >
+                    <Scissors className="w-3 h-3 text-neutral-400 shrink-0" />
+                    <span>
+                      {trimmedCount} earlier msg{trimmedCount === 1 ? "" : "s"} trimmed
+                    </span>
+                  </span>
+                )}
+                {cpuFallback && (
+                  <span
+                    data-testid="message-cpu-fallback-pill"
+                    title={
+                      fallbackReason
+                        ? `CPU Fallback: ${fallbackReason}`
+                        : "Model ran on CPU fallback"
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium border bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-500/30"
+                  >
+                    <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
+                    <span>CPU Fallback</span>
+                  </span>
+                )}
               </div>
             )}
             {citations.length > 0 && (
@@ -282,11 +338,40 @@ function MessageBubble({
                 onSelectIndex={setActiveCitationIndex}
               />
             )}
-            <div className="mt-2 pt-1.5 border-t border-neutral-200/60 dark:border-neutral-700/50 flex items-center justify-end opacity-0 group-hover:opacity-100 transition-opacity">
+            <div
+              className={cn(
+                "mt-2 pt-1.5 border-t border-neutral-200/60 dark:border-neutral-700/50 flex items-center gap-3",
+                tps !== null && tps > 0
+                  ? "justify-between"
+                  : "justify-end opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity"
+              )}
+            >
+              {tps !== null && tps > 0 ? (
+                <span
+                  data-testid="message-tps-stats"
+                  title={
+                    tokensEstimated
+                      ? "Estimated generation speed (based on character count & stream duration)"
+                      : "Exact generation speed reported by inference engine"
+                  }
+                  className="text-[11px] tabular-nums text-neutral-500 dark:text-neutral-400 inline-flex items-center gap-1.5"
+                >
+                  <Zap className="w-3 h-3 text-amber-500/80 shrink-0" />
+                  <span>
+                    {tokensEstimated ? "~" : ""}
+                    {tps.toFixed(1)} tok/s
+                    {outputTokens !== null &&
+                      ` · ${tokensEstimated ? "~" : ""}${outputTokens.toLocaleString()} tok`}
+                    {ttftMs !== null && ` · ${(ttftMs / 1000).toFixed(1)}s TTFT`}
+                  </span>
+                </span>
+              ) : (
+                <span />
+              )}
               <button
                 type="button"
                 onClick={handleCopy}
-                className="inline-flex items-center gap-1 text-[11px] text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 transition-colors"
+                className="ml-auto opacity-0 group-hover:opacity-100 focus:opacity-100 inline-flex items-center gap-1 text-[11px] text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 transition-all"
                 title="Copy response"
               >
                 {copied ? (
@@ -309,7 +394,15 @@ function MessageBubble({
   );
 }
 
-function StreamingBubble({ content, thinking }: { content: string; thinking: string }) {
+function StreamingBubble({
+  content,
+  thinking,
+  stats,
+}: {
+  content: string;
+  thinking: string;
+  stats?: StreamingStats | null;
+}) {
   return (
     <div className="flex gap-3 px-4 py-3 max-w-3xl mr-auto mb-2">
       <div className="flex-shrink-0 flex items-center justify-center w-8 h-8 rounded-full bg-neutral-100 dark:bg-neutral-800">
@@ -327,6 +420,18 @@ function StreamingBubble({ content, thinking }: { content: string; thinking: str
         ) : !thinking ? (
           <TypingIndicator />
         ) : null}
+        {stats && (content || thinking) && (
+          <div
+            data-testid="streaming-tps-stats"
+            className="mt-2 pt-1.5 border-t border-neutral-200/60 dark:border-neutral-700/50 flex items-center gap-1.5 text-[11px] tabular-nums text-neutral-500 dark:text-neutral-400"
+          >
+            <Zap className="w-3 h-3 text-amber-500 animate-pulse shrink-0" />
+            <span>
+              ~{stats.tokensPerSecond.toFixed(1)} tok/s · ~{stats.outputTokens.toLocaleString()} tokens
+              {stats.ttftMs != null && ` · ${(stats.ttftMs / 1000).toFixed(1)}s TTFT`}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -391,7 +496,6 @@ function EmptyState({
   onSelectStarterPrompt?: (prompt: string) => void;
 }) {
   const navigate = useNavigate();
-  const { isLite } = useEdition();
 
   return (
     <div className="flex flex-col items-center justify-center h-full text-center px-6 py-8 overflow-y-auto">
@@ -403,12 +507,10 @@ function EmptyState({
         />
       </div>
       <h2 className="text-xl font-bold text-neutral-900 dark:text-white mb-1.5">
-        {isLite ? "Vesper Sovereign AI Workstation" : "Start a conversation"}
+        Vesper Sovereign AI Workstation
       </h2>
       <p className="text-xs sm:text-sm text-neutral-500 dark:text-neutral-400 max-w-md leading-relaxed mb-6">
-        {isLite
-          ? "Zero-telemetry local GGUF inference, private Folder RAG, and grammar-locked MCP tool execution on your metal."
-          : "Ask anything — coding, private document analysis, MCP tool calls, or strategic planning."}
+        Zero-telemetry local GGUF inference, private Folder RAG, and grammar-locked MCP tool execution on your metal.
       </p>
 
       {/* Starter Prompt Cards */}
@@ -521,6 +623,7 @@ export default function MessageList({
   messages,
   streamingContent,
   streamingThinking,
+  streamingStats,
   isStreaming,
   noModel,
   onSelectStarterPrompt,
@@ -549,7 +652,13 @@ export default function MessageList({
             isLast={i === messages.length - 1 && !isStreaming}
           />
         ))}
-        {isStreaming && <StreamingBubble content={streamingContent} thinking={streamingThinking} />}
+        {isStreaming && (
+          <StreamingBubble
+            content={streamingContent}
+            thinking={streamingThinking}
+            stats={streamingStats}
+          />
+        )}
         <div ref={bottomRef} />
       </div>
     </div>

@@ -1,6 +1,7 @@
 {
   "name": "contextuai-solo",
-  "description": "ContextuAI Solo — Personal AI Desktop App",
+  "description": "Vesper — Private Local AI Desktop Workstation",
+  "license": "Apache-2.0",
   "private": true,
   "version": "1.2.0",
   "type": "module",

@@ -12,23 +12,12 @@ import logging
 from typing import Optional, Dict, Any
 from contextlib import asynccontextmanager
 
-try:
-    from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
-    from pymongo import MongoClient
-    from pymongo.database import Database as SyncDatabase
-    from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError
-except ImportError:
-    # motor/pymongo not installed — Solo desktop mode.
-    # get_database() and get_db() are monkey-patched by app.py at startup.
-    AsyncIOMotorClient = None
-    AsyncIOMotorDatabase = None
-    MongoClient = None
-    SyncDatabase = None
-    ConnectionFailure = Exception
-    ServerSelectionTimeoutError = Exception
-    logging.getLogger(__name__).debug(
-        "motor/pymongo not installed — running in Solo desktop mode"
-    )
+AsyncIOMotorClient = Any
+AsyncIOMotorDatabase = Any
+MongoClient = None
+SyncDatabase = Any
+ConnectionFailure = Exception
+ServerSelectionTimeoutError = Exception
 
 from settings import settings
 
@@ -318,24 +307,6 @@ async def ensure_indexes() -> None:
         await db.audit_logs.create_index([("action", 1), ("timestamp", -1)])
         await db.audit_logs.create_index([("user_id", 1), ("timestamp", -1)])
 
-        # Crews collection
-        await db.crews.create_index("crew_id", unique=True)
-        await db.crews.create_index("user_id")
-        await db.crews.create_index([("user_id", 1), ("status", 1)])
-        await db.crews.create_index([("user_id", 1), ("deleted_at", 1)])
-
-        # Event Subscriptions collection
-        await db.event_subscriptions.create_index("subscription_id", unique=True)
-        await db.event_subscriptions.create_index("user_id")
-        await db.event_subscriptions.create_index([("user_id", 1), ("status", 1)])
-        await db.event_subscriptions.create_index("event_types")
-        await db.event_subscriptions.create_index([("status", 1), ("event_types", 1)])
-
-        # Event Deliveries collection
-        await db.event_deliveries.create_index("delivery_id", unique=True)
-        await db.event_deliveries.create_index("subscription_id")
-        await db.event_deliveries.create_index([("subscription_id", 1), ("created_at", -1)])
-
         # MFA Challenges collection (TTL index for auto-expiry)
         await db.mfa_challenges.create_index("challenge_id", unique=True)
         await db.mfa_challenges.create_index("user_id")
@@ -346,20 +317,6 @@ async def ensure_indexes() -> None:
         await db.sso_providers.create_index("organization")
         await db.sso_providers.create_index("domain_hint")
         await db.sso_providers.create_index([("organization", 1), ("status", 1)])
-
-        # Crew Memories collection
-        await db.crew_memories.create_index("memory_id", unique=True)
-        await db.crew_memories.create_index("crew_id")
-        await db.crew_memories.create_index([("crew_id", 1), ("category", 1)])
-        await db.crew_memories.create_index([("crew_id", 1), ("importance", -1), ("created_at", -1)])
-        await db.crew_memories.create_index("expires_at")
-
-        # Crew Runs collection
-        await db.crew_runs.create_index("run_id", unique=True)
-        await db.crew_runs.create_index("crew_id")
-        await db.crew_runs.create_index([("crew_id", 1), ("status", 1)])
-        await db.crew_runs.create_index([("crew_id", 1), ("created_at", -1)])
-        await db.crew_runs.create_index("user_id")
 
         logger.info("Database indexes ensured successfully")
 

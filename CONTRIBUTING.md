@@ -91,7 +91,11 @@ When reporting a bug, please include:
 
 ## Code of Conduct
 
-Be respectful, constructive, and inclusive. Treat every contributor the way you would want to be treated.
+This project adheres to the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md). Be respectful, constructive, and inclusive. Treat every contributor the way you would want to be treated.
+
+## License
+
+By contributing to Vesper, you agree that your contributions will be licensed under the [Apache License, Version 2.0](LICENSE).
 
 ## Questions?
 

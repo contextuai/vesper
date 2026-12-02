@@ -6,8 +6,15 @@
  * and live `/v1` request inspector.
  */
 import { useState, useEffect, useCallback } from "react";
-import { Server, Copy, Check, RefreshCw, Terminal, Code2, Cpu, Play, CheckCircle2 } from "lucide-react";
+import { Server, Copy, Check, RefreshCw, Terminal, Code2, Cpu, Play, CheckCircle2, Download, Power } from "lucide-react";
 import { api } from "@/lib/transport";
+import {
+  formatComputeBackendLabel,
+  getRuntimeStatus,
+  installRuntime,
+  unloadLocalModel,
+  type RuntimeStatus,
+} from "@/lib/api/local-models-client";
 import { cn } from "@/lib/utils";
 
 interface V1RequestEntry {
@@ -17,13 +24,32 @@ interface V1RequestEntry {
   prompt_tokens: number;
   completion_tokens: number;
   latency_ms: number;
-  tokens_per_second: number;
+  tokens_per_second?: number;
+  tps?: number;
+}
+
+interface ServerConfigResponse {
+  enabled?: boolean;
+  server_enabled?: boolean;
+  endpoint_base?: string;
+  require_auth?: boolean;
+  has_api_key?: boolean;
+}
+
+interface ServerKeyResponse {
+  api_key?: string | null;
 }
 
 interface LoadedModelInfo {
   loaded?: boolean;
   model_id?: string | null;
   context_window?: number | null;
+  n_ctx?: number | null;
+  runtime_backend?: string | null;
+  gpu_active?: boolean;
+  n_gpu_layers?: number | null;
+  cpu_fallback?: boolean;
+  fallback_reason?: string | null;
   mmproj_path?: string | null;
   llama_cpp_available?: boolean;
   gpu_offload_supported?: boolean;
@@ -40,8 +66,14 @@ interface ServerStatsResponse {
 
 export default function LocalServerPage() {
   const [stats, setStats] = useState<ServerStatsResponse | null>(null);
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatus | null>(null);
+  const [installingRuntime, setInstallingRuntime] = useState(false);
+  const [runtimeInstallMsg, setRuntimeInstallMsg] = useState<string | null>(null);
+  const [unloading, setUnloading] = useState(false);
+  const [requireAuth, setRequireAuth] = useState(false);
+  const [bearerKey, setBearerKey] = useState<string>("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [activeSnippet, setActiveSnippet] = useState<"continue" | "cursor" | "claude_mcp" | "python" | "curl">("continue");
+  const [activeSnippet, setActiveSnippet] = useState<"continue" | "cursor" | "spark_cline" | "python" | "curl">("continue");
   const [pingResult, setPingResult] = useState<string | null>(null);
   const [pinging, setPinging] = useState(false);
   const [testPrompt, setTestPrompt] = useState("Reply in one sentence: confirm that the local /v1 OpenAI server is operational.");
@@ -54,8 +86,23 @@ export default function LocalServerPage() {
 
   const fetchStats = useCallback(async () => {
     try {
-      const { data } = await api.get<ServerStatsResponse>("/local-models/server-stats");
+      const [{ data }, cfgRes, rtRes] = await Promise.all([
+        api.get<ServerStatsResponse>("/local-models/server-stats"),
+        api.get<ServerConfigResponse>("/local-models/server-config").catch(() => ({ data: null })),
+        getRuntimeStatus().catch(() => null),
+      ]);
       setStats(data);
+      if (rtRes) {
+        setRuntimeStatus(rtRes);
+      }
+      const authReq = Boolean(cfgRes?.data?.require_auth);
+      setRequireAuth(authReq);
+      if (authReq && cfgRes?.data?.has_api_key) {
+        const keyRes = await api.get<ServerKeyResponse>("/local-models/server-config/key").catch(() => ({ data: null }));
+        if (keyRes?.data?.api_key) {
+          setBearerKey(keyRes.data.api_key);
+        }
+      }
     } catch {
       // ignore
     }
@@ -76,17 +123,70 @@ export default function LocalServerPage() {
 
   const activeModelName = loadedObj?.model_id || null;
   const activeContextWindow =
-    loadedObj?.context_window || stats?.loaded_context_window || null;
+    loadedObj?.n_ctx || loadedObj?.context_window || stats?.loaded_context_window || null;
+  const runtimeAvailable = runtimeStatus?.available ?? Boolean(loadedObj?.llama_cpp_available);
+  const runtimeBackend = runtimeStatus?.backend || loadedObj?.runtime_backend || "auto";
+  const backendLabel = formatComputeBackendLabel(runtimeBackend);
+  const gpuSupported = Boolean(loadedObj?.gpu_offload_supported || runtimeStatus?.supports_gpu_offload);
+  const gpuLayersTooltip =
+    loadedObj?.n_gpu_layers === -1
+      ? "All layers offloaded to GPU"
+      : typeof loadedObj?.n_gpu_layers === "number" && loadedObj.n_gpu_layers > 0
+        ? `${loadedObj.n_gpu_layers} layers offloaded to GPU`
+        : "GPU offload active";
+
+  const handleInstallRuntime = async () => {
+    setInstallingRuntime(true);
+    setRuntimeInstallMsg("Starting llama-server download...");
+    try {
+      await installRuntime(runtimeStatus?.recommended_backend, (p) => {
+        if (p.detail) setRuntimeInstallMsg(p.detail);
+        else if (typeof p.percent === "number") setRuntimeInstallMsg(`Downloading llama-server (${Math.round(p.percent)}%)...`);
+        else if (p.status === "done") setRuntimeInstallMsg("llama-server installed & ready.");
+      });
+      await fetchStats();
+    } catch (err) {
+      setRuntimeInstallMsg(`Install failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setInstallingRuntime(false);
+    }
+  };
+
+  const handleUnload = async () => {
+    setUnloading(true);
+    try {
+      await unloadLocalModel();
+      await fetchStats();
+    } finally {
+      setUnloading(false);
+    }
+  };
   const modelId = activeModelName ? `local:${activeModelName}` : "local:qwen2.5-coder-7b";
   const baseUrl = stats?.endpoint_base || "http://127.0.0.1:18741/v1";
+
+  const effectiveApiKey = requireAuth && bearerKey ? bearerKey : "sk-local";
+
+  const authHeaders = (): Record<string, string> => {
+    const h: Record<string, string> = {};
+    if (requireAuth && bearerKey) {
+      h["Authorization"] = `Bearer ${bearerKey}`;
+    }
+    return h;
+  };
 
   const testV1ModelsEndpoint = async () => {
     setPinging(true);
     try {
-      const resp = await fetch(`${baseUrl}/models`);
+      const resp = await fetch(`${baseUrl}/models`, {
+        headers: authHeaders(),
+      });
       const json = await resp.json();
-      const count = Array.isArray(json?.data) ? json.data.length : 0;
-      setPingResult(`200 OK · ${count} model(s) exposed on ${baseUrl}/models`);
+      if (!resp.ok) {
+        setPingResult(`HTTP ${resp.status}: ${json?.error?.message || json?.detail || JSON.stringify(json)}`);
+      } else {
+        const count = Array.isArray(json?.data) ? json.data.length : 0;
+        setPingResult(`200 OK · ${count} model(s) exposed on ${baseUrl}/models`);
+      }
     } catch (err) {
       setPingResult(`Failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -102,7 +202,10 @@ export default function LocalServerPage() {
     try {
       const resp = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(),
+        },
         body: JSON.stringify({
           model: modelId,
           messages: [{ role: "user", content: testPrompt.trim() }],
@@ -113,7 +216,7 @@ export default function LocalServerPage() {
       const latencyMs = Math.round(performance.now() - t0);
       if (!resp.ok) {
         setTestChatOutput({
-          reply: `HTTP ${resp.status}: ${json?.detail || JSON.stringify(json)}`,
+          reply: `HTTP ${resp.status}: ${json?.error?.message || json?.detail || JSON.stringify(json)}`,
           latencyMs,
           model: modelId,
         });
@@ -150,7 +253,7 @@ export default function LocalServerPage() {
               provider: "openai",
               model: modelId,
               apiBase: baseUrl,
-              apiKey: "sk-local",
+              apiKey: effectiveApiKey,
             },
           ],
           tabAutocompleteModel: {
@@ -158,7 +261,7 @@ export default function LocalServerPage() {
             provider: "openai",
             model: modelId,
             apiBase: baseUrl,
-            apiKey: "sk-local",
+            apiKey: effectiveApiKey,
           },
         },
         null,
@@ -167,18 +270,17 @@ export default function LocalServerPage() {
     },
     cursor: {
       label: "Cursor / Aider / OpenAI-Compatible IDE",
-      code: `# Base URL: ${baseUrl}\n# API Key: sk-local\n# Model: ${modelId}\n\naider --openai-api-base ${baseUrl} --openai-api-key sk-local --model openai/${modelId}`,
+      code: `# Base URL: ${baseUrl}\n# API Key: ${effectiveApiKey}\n# Model: ${modelId}\n\naider --openai-api-base ${baseUrl} --openai-api-key ${effectiveApiKey} --model openai/${modelId}`,
     },
-    claude_mcp: {
-      label: "Claude Code / Cursor MCP Server (Local Docs & Memory)",
+    spark_cline: {
+      label: "Hey Spark / Cline / Cursor /v1 OpenAI-Compatible Provider",
       code: JSON.stringify(
         {
-          mcpServers: {
-            "vesper-local-engine": {
-              url: "http://127.0.0.1:18741/api/v1/mcp",
-              description: "Query local GGUF models, Folder RAG knowledge base, and local memory",
-            },
-          },
+          provider: "openai-compatible",
+          baseUrl: baseUrl,
+          apiKey: effectiveApiKey,
+          modelId: modelId,
+          supportsTools: true,
         },
         null,
         2
@@ -186,11 +288,13 @@ export default function LocalServerPage() {
     },
     python: {
       label: "OpenAI Python SDK",
-      code: `from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${baseUrl}",\n    api_key="sk-local",\n)\n\nresp = client.chat.completions.create(\n    model="${modelId}",\n    messages=[{"role": "user", "content": "Write a fast binary search in Rust."}],\n)\nprint(resp.choices[0].message.content)`,
+      code: `from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${baseUrl}",\n    api_key="${effectiveApiKey}",\n)\n\nresp = client.chat.completions.create(\n    model="${modelId}",\n    messages=[{"role": "user", "content": "Write a fast binary search in Rust."}],\n)\nprint(resp.choices[0].message.content)`,
     },
     curl: {
-      label: "cURL (Chat & FIM Completion)",
-      code: `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${modelId}", "messages": [{"role": "user", "content": "Hello!"}]}'`,
+      label: "cURL (Chat & Tool Calling)",
+      code: requireAuth && bearerKey
+        ? `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${effectiveApiKey}" \\\n  -d '{"model": "${modelId}", "messages": [{"role": "user", "content": "Hello!"}]}'`
+        : `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '{"model": "${modelId}", "messages": [{"role": "user", "content": "Hello!"}]}'`,
     },
   };
 
@@ -266,15 +370,94 @@ export default function LocalServerPage() {
           </div>
 
           <div className="p-4 m3-card">
-            <div className="text-xs font-medium text-neutral-500 mb-1 flex items-center gap-1">
-              <Cpu className="w-3.5 h-3.5 text-primary-500" /> Active Loaded GGUF Model
+            <div className="text-xs font-medium text-neutral-500 mb-1 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1">
+                <Cpu className="w-3.5 h-3.5 text-primary-500" /> Active Loaded GGUF Model
+              </span>
+              <div className="flex items-center gap-1.5">
+                {activeModelName && loadedObj?.gpu_active ? (
+                  <span
+                    data-testid="server-gpu-active-badge"
+                    title={gpuLayersTooltip}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30"
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                    {backendLabel ? `GPU Active · ${backendLabel}` : "GPU Active"}
+                  </span>
+                ) : activeModelName && loadedObj?.cpu_fallback ? (
+                  <span
+                    data-testid="server-cpu-fallback-badge"
+                    title={loadedObj?.fallback_reason || "GPU offload failed — running on CPU"}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-500/30"
+                  >
+                    CPU Fallback
+                  </span>
+                ) : activeModelName ? (
+                  <span
+                    data-testid="server-cpu-only-badge"
+                    title="Running on CPU (no GPU offload active)"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700"
+                  >
+                    CPU Only
+                  </span>
+                ) : runtimeAvailable ? (
+                  gpuSupported ? (
+                    <span
+                      data-testid="server-gpu-ready-badge"
+                      title="GPU acceleration ready — model will offload to GPU when loaded"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-500/25"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                      {backendLabel ? `GPU Ready · ${backendLabel}` : "GPU Ready"}
+                    </span>
+                  ) : (
+                    <span
+                      data-testid="server-cpu-ready-badge"
+                      title="No supported GPU detected — model will run on CPU"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700"
+                    >
+                      CPU Ready
+                    </span>
+                  )
+                ) : null}
+                {activeModelName && (
+                  <button
+                    type="button"
+                    onClick={handleUnload}
+                    disabled={unloading}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 text-neutral-600 dark:text-neutral-300"
+                    title="Unload model and stop llama-server"
+                  >
+                    <Power className="w-2.5 h-2.5" />
+                    {unloading ? "Unloading..." : "Unload"}
+                  </button>
+                )}
+              </div>
             </div>
             <div className="text-sm font-semibold text-neutral-900 dark:text-white">
               {activeModelName || "On-demand (loads automatically on first request)"}
             </div>
-            <div className="text-[11px] text-neutral-400 mt-1.5">
-              llama-cpp-python: {loadedObj?.llama_cpp_available ? "Installed & Ready" : "Not detected"}
+            <div className="text-[11px] text-neutral-400 mt-1.5 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                llama-server ({runtimeBackend}): {runtimeAvailable ? "Installed & Ready" : "Not installed"}
+              </span>
+              {!runtimeAvailable && (
+                <button
+                  type="button"
+                  onClick={handleInstallRuntime}
+                  disabled={installingRuntime}
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-primary-500/15 text-primary-700 dark:text-primary-300 border border-primary-500/25 hover:bg-primary-500/25"
+                >
+                  <Download className="w-2.5 h-2.5" />
+                  {installingRuntime ? "Installing..." : "Install llama-server"}
+                </button>
+              )}
             </div>
+            {runtimeInstallMsg && (
+              <div className="text-[11px] text-primary-600 dark:text-primary-400 mt-1 truncate" title={runtimeInstallMsg}>
+                {runtimeInstallMsg}
+              </div>
+            )}
           </div>
 
           <div className="p-4 m3-card">
@@ -298,7 +481,7 @@ export default function LocalServerPage() {
               1-Click IDE & SDK Configuration Snippets
             </h2>
             <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-2xl bg-neutral-100/80 dark:bg-neutral-950/70 border border-neutral-200/70 dark:border-neutral-800">
-              {(["continue", "cursor", "claude_mcp", "python", "curl"] as const).map((k) => (
+              {(["continue", "cursor", "spark_cline", "python", "curl"] as const).map((k) => (
                 <button
                   key={k}
                   type="button"
@@ -314,8 +497,8 @@ export default function LocalServerPage() {
                     ? "Continue.dev"
                     : k === "cursor"
                       ? "Cursor / Aider"
-                      : k === "claude_mcp"
-                        ? "Claude / MCP"
+                      : k === "spark_cline"
+                        ? "Hey Spark / Cline"
                         : k === "python"
                           ? "Python SDK"
                           : "cURL"}
@@ -417,7 +600,7 @@ export default function LocalServerPage() {
                 </div>
                 <div className="flex items-center gap-4 text-neutral-500 tabular-nums">
                   <span>{req.prompt_tokens} in / {req.completion_tokens} out</span>
-                  <span>{req.tokens_per_second} tok/s</span>
+                  <span>{req.tokens_per_second ?? req.tps ?? 0} tok/s</span>
                   <span>{req.latency_ms} ms</span>
                 </div>
               </div>

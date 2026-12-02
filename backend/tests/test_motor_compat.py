@@ -7,7 +7,6 @@ result dataclasses, and helper functions (_normalize_filter, _apply_projection).
 
 import pytest
 import pytest_asyncio
-from bson import ObjectId
 
 from adapters.motor_compat import (
     CollectionProxy,
@@ -16,6 +15,7 @@ from adapters.motor_compat import (
     DeleteResult,
     InsertManyResult,
     InsertOneResult,
+    ObjectId,
     UpdateResult,
     _apply_projection,
     _normalize_filter,

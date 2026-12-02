@@ -102,6 +102,20 @@ class OllamaService:
         else:
             return await self._sync_response(ollama_model, messages, options, model_id)
 
+    @staticmethod
+    def _extract_timings(obj: Any) -> Optional[Dict[str, Any]]:
+        eval_count = getattr(obj, "eval_count", None) or 0
+        eval_duration = getattr(obj, "eval_duration", None) or 0
+        prompt_eval_duration = getattr(obj, "prompt_eval_duration", None) or 0
+        if eval_count > 0 and eval_duration > 0:
+            return {
+                "predicted_n": int(eval_count),
+                "predicted_ms": round(eval_duration / 1e6, 1),
+                "predicted_per_second": round(eval_count / (eval_duration / 1e9), 1),
+                "prompt_ms": round(prompt_eval_duration / 1e6, 1),
+            }
+        return None
+
     async def _sync_response(
         self, ollama_model: str, messages: List[Dict], options: Dict, model_id: str
     ) -> Dict[str, Any]:
@@ -116,7 +130,7 @@ class OllamaService:
         prompt_tokens = response.prompt_eval_count or 0
         completion_tokens = response.eval_count or 0
 
-        return {
+        result: Dict[str, Any] = {
             "content": content,
             "model_id": model_id,
             "tokens_used": {
@@ -126,6 +140,10 @@ class OllamaService:
             },
             "stop_reason": "end_turn",
         }
+        timings = self._extract_timings(response)
+        if timings is not None:
+            result["timings"] = timings
+        return result
 
     async def _stream_response(
         self, ollama_model: str, messages: List[Dict], options: Dict, model_id: str
@@ -141,7 +159,7 @@ class OllamaService:
         async for chunk in stream:
             text = chunk.message.content or ""
             if chunk.done:
-                yield {
+                final_chunk: Dict[str, Any] = {
                     "chunk": text,
                     "model_id": model_id,
                     "is_final": True,
@@ -152,6 +170,10 @@ class OllamaService:
                         "total_tokens": (chunk.prompt_eval_count or 0) + (chunk.eval_count or 0),
                     },
                 }
+                timings = self._extract_timings(chunk)
+                if timings is not None:
+                    final_chunk["timings"] = timings
+                yield final_chunk
                 return
             elif text:
                 yield {

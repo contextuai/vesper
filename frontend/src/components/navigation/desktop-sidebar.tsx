@@ -3,8 +3,6 @@ import { useLocation, Link } from "react-router-dom";
 import { cn } from "@/lib/utils";
 import {
   MessageSquare,
-  Users,
-  ClipboardCheck,
   Settings,
   ChevronLeft,
   ChevronRight,
@@ -12,16 +10,12 @@ import {
   Cloud,
   Cpu,
   Library,
-  Zap,
   Plug,
-  Bot,
   Brain,
   Plus,
   Check,
 } from "lucide-react";
 import { useAiMode } from "@/contexts/ai-mode-context";
-import { useEdition } from "@/config/edition";
-import { useAdvancedMode } from "@/hooks/use-advanced-mode";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { PrivacyShield } from "@/components/privacy/privacy-shield";
 import { ThemeQuickPicker } from "@/components/shell/theme-quick-picker";
@@ -33,29 +27,19 @@ interface NavItem {
   icon: React.ElementType;
 }
 
-// Default 5-tab Vesper navigation
+// Vesper Core navigation
 const coreNavItems: NavItem[] = [
   { label: "Chat", path: "/", icon: MessageSquare },
   { label: "Local Docs", path: "/knowledge", icon: Library },
   { label: "Models", path: "/models", icon: Cpu },
   { label: "Tools & MCP", path: "/personas", icon: Plug },
-  { label: "Settings", path: "/settings", icon: Settings },
-];
-
-// Advanced surfaces (off by default; enabled via Settings -> Developer -> Advanced Mode)
-const advancedNavItems: NavItem[] = [
-  { label: "Agents", path: "/agents", icon: Bot },
-  { label: "Workspace", path: "/crews", icon: Users },
-  { label: "Automations", path: "/automations", icon: Zap },
   { label: "Memory", path: "/memory", icon: Brain },
-  { label: "Approvals", path: "/approvals", icon: ClipboardCheck },
+  { label: "Settings", path: "/settings", icon: Settings },
 ];
 
 export default function DesktopSidebar() {
   const location = useLocation();
   const { aiMode, setAiMode } = useAiMode();
-  const { isLite } = useEdition();
-  const { advancedMode } = useAdvancedMode();
   const [collapsed, setCollapsed] = useState(() => {
     const stored = localStorage.getItem("sidebar-collapsed");
     return stored === "true";
@@ -121,14 +105,9 @@ export default function DesktopSidebar() {
                 <span className="text-sm font-bold text-neutral-900 dark:text-white truncate">
                   Vesper
                 </span>
-                {isLite && (
-                  <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-primary-500/15 text-primary-600 dark:text-primary-400 uppercase tracking-wider">
-                    Lite
-                  </span>
-                )}
               </div>
               <span className="text-[10px] font-medium text-primary-500 uppercase tracking-wider truncate">
-                {isLite ? "by ContextuAI · GGUF Engine" : "by ContextuAI · Full Solo"}
+                by ContextuAI · GGUF Engine
               </span>
             </div>
           )}
@@ -157,17 +136,6 @@ export default function DesktopSidebar() {
       {/* Navigation */}
       <nav className="flex-1 px-3 py-3 space-y-1 overflow-y-auto">
         {coreNavItems.map(renderNavLink)}
-
-        {advancedMode && (
-          <div className="pt-3 mt-3 border-t border-neutral-200/80 dark:border-neutral-800 space-y-1">
-            {!collapsed && (
-              <div className="px-3.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-                Advanced
-              </div>
-            )}
-            {advancedNavItems.map(renderNavLink)}
-          </div>
-        )}
       </nav>
 
       {/* AI Mode Toggle */}

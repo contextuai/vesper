@@ -8,7 +8,7 @@ to ensure consistent model resolution across all workflows.
 import logging
 from typing import Optional, Dict, Any
 
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from typing import Any as AsyncIOMotorDatabase
 from repositories.model_repository import ModelRepository
 
 logger = logging.getLogger(__name__)

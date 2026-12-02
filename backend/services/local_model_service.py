@@ -1,44 +1,33 @@
 """
 Local GGUF Model Service
 
-Provides inference for locally-downloaded GGUF models via llama-cpp-python.
-Mirrors the OllamaService interface so the universal model adapter can route
-to local models transparently.
+Provides inference for locally-downloaded GGUF models via the managed
+``llama-server`` subprocess (S4) over loopback HTTP (``127.0.0.1``).
+Mirrors the OllamaService interface so callers can route to local models
+transparently, while supporting OpenAI chat/tools/vision/GBNF grammars and FIM
+completions.
 """
 
-import gc
-import os
+from __future__ import annotations
+
 import asyncio
+import json
 import logging
+import os
 import pathlib
-import concurrent.futures
-from typing import Dict, Any, List, Optional, Union, AsyncGenerator
-from functools import partial
+import re
+import time
+from typing import Any, AsyncGenerator, AsyncIterator, Dict, List, Optional, Tuple, Union
 
-from services.think_tag_parser import parse_think_tags, StreamingThinkParser
+import httpx
 
-# Dedicated single-thread executor for all llama-cpp operations.
-# llama-cpp-python's Llama object is NOT thread-safe — using it from
-# different threads causes [Errno 22] on Windows.  A single-thread
-# executor ensures every call (load, create_chat_completion, etc.)
-# runs on the same OS thread.
-_LLAMA_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
-    max_workers=1, thread_name_prefix="llama-worker"
-)
+from services.llama_runtime_manager import LlamaRuntimeManager, llama_runtime_manager
+from services.think_tag_parser import StreamingThinkParser, parse_think_tags
 
 logger = logging.getLogger(__name__)
 
-try:
-    from llama_cpp import Llama
-
-    LLAMA_CPP_AVAILABLE = True
-except ImportError:
-    Llama = None
-    LLAMA_CPP_AVAILABLE = False
-    logger.warning(
-        "llama-cpp-python is not installed. Local GGUF model inference will be unavailable. "
-        "Install with: pip install llama-cpp-python"
-    )
+_INITIAL_RUNTIME_AVAILABLE: bool = llama_runtime_manager.is_available()
+LLAMA_CPP_AVAILABLE: bool = _INITIAL_RUNTIME_AVAILABLE
 
 MODELS_DIR = os.getenv(
     "MODELS_DIR",
@@ -46,31 +35,35 @@ MODELS_DIR = os.getenv(
 )
 
 
-def _supports_gpu_offload() -> bool:
-    """Whether the installed llama-cpp build can offload to a GPU.
+def _is_runtime_available(runtime_manager: Optional[LlamaRuntimeManager] = None) -> bool:
+    mgr = runtime_manager or llama_runtime_manager
+    if mgr is llama_runtime_manager and LLAMA_CPP_AVAILABLE != _INITIAL_RUNTIME_AVAILABLE:
+        return bool(LLAMA_CPP_AVAILABLE)
+    return mgr.is_available()
 
-    This is the only reliable cross-vendor signal: it returns True for a
-    wheel compiled with CUDA, Metal (macOS), or Vulkan support, and False
-    for a CPU-only wheel — regardless of which vendor's GPU is present.
-    """
-    if not LLAMA_CPP_AVAILABLE:
+
+def _supports_gpu_offload() -> bool:
+    """Whether the selected llama-server runtime and host GPU support offload."""
+    if not _is_runtime_available():
         return False
     try:
-        import llama_cpp
+        from services.hardware import get_hardware_profile
 
-        fn = getattr(llama_cpp, "llama_supports_gpu_offload", None)
-        if fn is not None:
-            return bool(fn())
+        profile = get_hardware_profile()
+        backend = (
+            (os.getenv("VESPER_LLAMA_BACKEND") or "").strip().lower()
+            or str(profile.get("recommended_backend") or "cpu").strip().lower()
+        )
+        return backend in ("cuda", "metal", "vulkan")
     except Exception:  # pragma: no cover - defensive
-        pass
-    return False
+        return False
 
 
 def _resolve_gpu_layers() -> int:
     """Decide ``n_gpu_layers`` from the ``LOCAL_MODEL_GPU_LAYERS`` env var.
 
-    - ``auto`` (default): offload all layers (``-1``) when the llama-cpp build
-      supports GPU offload (CUDA / Metal / Vulkan), otherwise CPU (``0``).
+    - ``auto`` (default): offload all layers (``-1``) when hardware + runtime
+      support GPU offload (CUDA / Metal / Vulkan), otherwise CPU (``0``).
     - ``0``: force CPU — useful to benchmark CPU vs GPU on the same machine.
     - ``<int>``: offload exactly that many layers.
     """
@@ -86,26 +79,32 @@ def _resolve_gpu_layers() -> int:
 
 
 class LocalModelService:
-    """Service for running GGUF models locally via llama-cpp-python."""
+    """Service for running GGUF models locally via managed ``llama-server``."""
 
-    def __init__(self):
-        self._model: Optional[Any] = None
+    def __init__(self, runtime_manager: Optional[LlamaRuntimeManager] = None) -> None:
+        self._runtime_manager: LlamaRuntimeManager = runtime_manager or llama_runtime_manager
         self._loaded_model_path: Optional[str] = None
         self._loaded_model_id: Optional[str] = None
         self._loaded_n_ctx: Optional[int] = None
         self._loaded_n_gpu_layers: Optional[int] = None
         self._loaded_mmproj_path: Optional[str] = None
+        self._loaded_flash_attn: Optional[bool] = None
+        self._load_diagnostics: Dict[str, Any] = {}
         self._benchmarks: Dict[str, Dict[str, Any]] = {}
-        self._inference_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
         logger.info(
-            "LocalModelService initialized – models dir: %s, llama-cpp available: %s",
+            "LocalModelService initialized – models dir: %s, runtime available: %s",
             MODELS_DIR,
-            LLAMA_CPP_AVAILABLE,
+            self.is_runtime_available(),
         )
 
     # ------------------------------------------------------------------
-    # Detection
+    # Detection & availability
     # ------------------------------------------------------------------
+
+    def is_runtime_available(self) -> bool:
+        """Return True if a ``llama-server`` binary is available."""
+        return _is_runtime_available(self._runtime_manager)
 
     @staticmethod
     def is_local_model(model_config: Dict[str, Any]) -> bool:
@@ -116,40 +115,32 @@ class LocalModelService:
         model_id = model_config.get("id") or model_config.get("_id") or ""
         return (
             provider == "local"
-            or runtime in ("local", "llama-cpp")
+            or runtime in ("local", "llama-cpp", "llama-server")
             or str(model_id).startswith("local-")
             or str(model_id).startswith("local:")
         )
 
     # ------------------------------------------------------------------
-    # Model lifecycle
+    # Path & config resolution
     # ------------------------------------------------------------------
 
     def _resolve_model_path(self, model_id: str, model_config: Dict[str, Any] = None) -> str:
-        """Determine the .gguf file path for the requested model.
-
-        Resolution order:
-        1. ``model_metadata.gguf_path`` (absolute path from seeder)
-        2. ``model_metadata.hf_filename`` (look in MODELS_DIR root)
-        3. ``model_metadata.local_model_file`` (legacy — look in MODELS_DIR/chat/)
-        4. First ``.gguf`` file found in ``MODELS_DIR`` or ``MODELS_DIR/chat/``
-        """
+        """Determine the .gguf file path for the requested model."""
         metadata = (model_config or {}).get("model_metadata", {})
 
-        # 1. Absolute path from seeder
+        # 1. Absolute path from seeder or custom import
         gguf_path = metadata.get("gguf_path")
         if gguf_path and os.path.isfile(gguf_path):
             return gguf_path
 
         # 2. HuggingFace filename from catalog seeder — check MODELS_DIR root
-        #    Also try without vendor prefix (e.g. "google_gemma-4-..." → "gemma-4-...")
         hf_filename = metadata.get("hf_filename")
         if hf_filename:
             path = os.path.join(MODELS_DIR, hf_filename)
             if os.path.isfile(path):
                 return path
-            # Try stripped-prefix variant for manually downloaded models
             from services.local_model_seeder import _strip_vendor_prefix
+
             stripped = _strip_vendor_prefix(hf_filename)
             if stripped != hf_filename:
                 path = os.path.join(MODELS_DIR, stripped)
@@ -199,20 +190,13 @@ class LocalModelService:
         )
 
     @staticmethod
-    def _find_mmproj_for_model(model_path: str) -> Optional[str]:
-        """Find a companion mmproj-*.gguf file in the same directory if present."""
-        try:
-            parent = pathlib.Path(model_path).parent
-            stem_prefix = pathlib.Path(model_path).stem.split("-")[0].lower()
-            candidates = sorted(parent.glob("*mmproj*.gguf"))
-            for c in candidates:
-                if stem_prefix and stem_prefix in c.name.lower():
-                    return str(c)
-            if candidates:
-                return str(candidates[0])
-        except Exception:
-            pass
-        return None
+    def _find_mmproj_for_model(
+        model_path: str, mmproj_filename: Optional[str] = None
+    ) -> Optional[str]:
+        """Find a companion mmproj projector strictly via metadata or normalized stem."""
+        from services.gguf_inspector import find_matching_mmproj
+
+        return find_matching_mmproj(model_path, mmproj_filename=mmproj_filename)
 
     @staticmethod
     def _compute_dynamic_n_ctx(file_size_gb: float, model_path: str = "") -> int:
@@ -225,8 +209,8 @@ class LocalModelService:
                 pass
 
         try:
-            from services.model_fit_engine import classify_model_fit
             from services.gguf_inspector import inspect_gguf_file
+            from services.model_fit_engine import classify_model_fit
 
             max_ctx = 32768
             if model_path and os.path.isfile(model_path):
@@ -249,8 +233,8 @@ class LocalModelService:
     @staticmethod
     def _find_matching_catalog_entry(model_path: str) -> Optional[Dict[str, Any]]:
         try:
-            from services.model_catalog import LOCAL_MODEL_CATALOG
             from services.local_model_seeder import _strip_vendor_prefix
+            from services.model_catalog import LOCAL_MODEL_CATALOG
 
             fname_lower = os.path.basename(model_path).lower()
             stripped_fname = _strip_vendor_prefix(fname_lower)
@@ -274,13 +258,14 @@ class LocalModelService:
             return int(self._loaded_n_ctx)
         return int(fallback)
 
-    def _ensure_model(self, model_path: str) -> Any:
-        """Lazy-load (or swap) the Llama model after verifying GGUF SHA-256 integrity."""
-        # Normalize path for consistent comparison
-        model_path = os.path.normpath(os.path.abspath(model_path))
+    # ------------------------------------------------------------------
+    # Integrity check & subprocess lifecycle
+    # ------------------------------------------------------------------
 
-        # Verify SHA-256 integrity BEFORE checking/unloading or entering the Llama retry loop
-        # so integrity failures are never swallowed by fallback attempts.
+    def _verify_model_integrity(
+        self, model_path: str
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Verify GGUF SHA-256 integrity BEFORE unloading or launching llama-server."""
         catalog_entry = self._find_matching_catalog_entry(model_path)
         verification: Optional[Dict[str, Any]] = None
         if os.path.isfile(model_path):
@@ -302,6 +287,7 @@ class LocalModelService:
                 try:
                     from models.audit_models import AuditAction, AuditSeverity
                     from services.audit_service import audit_log_sync
+
                     audit_log_sync(
                         getattr(AuditAction, "MODEL_INTEGRITY_FAILED", "model.integrity_failed"),
                         resource_type="model",
@@ -316,110 +302,159 @@ class LocalModelService:
                 except Exception:
                     pass
                 raise
+        return catalog_entry, verification
 
-        if not LLAMA_CPP_AVAILABLE:
+    async def _ensure_model(
+        self,
+        model_path: str,
+        model_id: Optional[str] = None,
+        model_config: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Verify integrity, then start or reuse the ``llama-server`` subprocess."""
+        model_path = os.path.normpath(os.path.abspath(model_path))
+
+        # Strictly FIRST: verify SHA-256 BEFORE unloading or spawning llama-server
+        catalog_entry, verification = self._verify_model_integrity(model_path)
+
+        if not self.is_runtime_available():
             raise RuntimeError(
-                "llama-cpp-python is not installed. "
-                "Install with: pip install llama-cpp-python"
+                "llama-server runtime is not installed. "
+                "Install it from Local Server settings or set VESPER_LLAMA_SERVER_BIN."
             )
 
-        if self._model is not None and self._loaded_model_path == model_path:
-            return self._model
+        if self._runtime_manager.is_running and self._loaded_model_path == model_path:
+            if model_id:
+                self._loaded_model_id = model_id
+            return str(self._runtime_manager.base_url)
 
-        # Unload previous model if switching
-        if self._model is not None:
+        if self._runtime_manager.is_running or self._loaded_model_path is not None:
             logger.info("Unloading previous model: %s", self._loaded_model_path)
-            self.unload_model()
+            await self._unload_unlocked()
 
-        logger.info("Loading GGUF model from %s …", model_path)
+        logger.info("Loading GGUF model via llama-server from %s …", model_path)
 
-        # Determine dynamic context size via model_fit_engine (SPEC-15)
         file_size_gb = os.path.getsize(model_path) / (1024 ** 3)
         n_ctx = self._compute_dynamic_n_ctx(file_size_gb, model_path)
-        logger.info("Dynamic context sizing for %.1f GB model: n_ctx=%d", file_size_gb, n_ctx)
-
         n_threads = os.cpu_count() or 4
         n_batch = 1024 if file_size_gb < 10 else 512
         gpu_layers = _resolve_gpu_layers()
-        mmproj_path = self._find_mmproj_for_model(model_path)
 
-        if gpu_layers != 0:
-            logger.info(
-                "GPU offload enabled (n_gpu_layers=%d) — set LOCAL_MODEL_GPU_LAYERS=0 to force CPU",
-                gpu_layers,
-            )
+        meta = (model_config or {}).get("model_metadata") or {}
+        cfg_mmproj = meta.get("mmproj_path")
+        cfg_mmproj_fn = meta.get("mmproj_filename") or (catalog_entry or {}).get("mmproj_filename")
+        mmproj_path = (
+            cfg_mmproj
+            if (cfg_mmproj and os.path.isfile(cfg_mmproj))
+            else self._find_mmproj_for_model(model_path, mmproj_filename=cfg_mmproj_fn)
+        )
 
-        # Try progressively more conservative configs. The first attempt uses
-        # the GPU (when available) and dynamic n_ctx; subsequent attempts fall
-        # back to 4096 CPU and then 512 CPU so a single bad config never hard-fails.
-        attempts = [(n_ctx, n_batch, gpu_layers)]
+        # Retry cascade: GPU+FA -> CPU -> 4096 CPU -> 512 CPU
+        raw_attempts: List[Tuple[int, int, int, bool]] = [
+            (n_ctx, n_batch, gpu_layers, True)
+        ]
         if gpu_layers != 0:
-            attempts.append((n_ctx, n_batch, 0))  # GPU OOM / driver issue → CPU
+            raw_attempts.append((n_ctx, n_batch, 0, False))
         if n_ctx > 4096:
-            attempts.append((4096, 512, 0))
+            raw_attempts.append((4096, 512, 0, False))
         if n_ctx > 512:
-            attempts.append((512, 512, 0))  # last resort: tiny CPU context
+            raw_attempts.append((512, 512, 0, False))
+
+        attempts: List[Tuple[int, int, int, bool]] = []
+        for item in raw_attempts:
+            if item not in attempts:
+                attempts.append(item)
 
         last_err: Optional[Exception] = None
-        for ctx, batch, layers in attempts:
+        first_failure_reason: Optional[str] = None
+        base_url: Optional[str] = None
+
+        for ctx, batch, layers, fa in attempts:
             try:
-                self._model = Llama(
+                base_url = await self._runtime_manager.start(
                     model_path=model_path,
                     n_ctx=ctx,
                     n_batch=batch,
                     n_threads=n_threads,
                     n_gpu_layers=layers,
-                    use_mmap=True,
-                    verbose=False,
+                    mmproj_path=mmproj_path,
+                    flash_attn=fa,
                 )
                 self._loaded_n_ctx = ctx
                 self._loaded_n_gpu_layers = layers
+                self._loaded_flash_attn = fa
                 break
-            except Exception as e:
-                combined = str(e)
+            except Exception as exc:
+                stderr_text = "\n".join(self._runtime_manager.get_recent_stderr())
+                combined = f"{exc}\n{stderr_text}".strip()
 
-                # Unsupported architecture is unrecoverable — no fallback helps.
-                if "unknown model architecture" in combined:
-                    import re
-                    import llama_cpp as _lc
-                    version = getattr(_lc, "__version__", "unknown")
-                    arch_match = re.search(r"unknown model architecture: '(\w+)'", combined)
+                if "unknown model architecture" in combined.lower():
+                    arch_match = re.search(
+                        r"unknown model architecture:\s*'?([A-Za-z0-9_.-]+)'?",
+                        combined,
+                        re.IGNORECASE,
+                    )
                     arch_name = arch_match.group(1) if arch_match else "unknown"
                     raise RuntimeError(
                         f"This model uses the '{arch_name}' architecture which is not yet "
-                        f"supported by llama-cpp-python v{version}. This usually means the "
-                        f"model is very new. Support will be added in a future update. "
-                        f"Please try a different model for now."
-                    ) from e
+                        "supported by the installed llama-server runtime. "
+                        "Please update the runtime or try a different model."
+                    ) from exc
 
-                last_err = e
+                if first_failure_reason is None:
+                    first_failure_reason = str(exc)
+                last_err = exc
                 logger.warning(
-                    "Model load attempt failed (n_ctx=%d, n_gpu_layers=%d): %s — trying next config",
-                    ctx, layers, combined,
+                    "llama-server start attempt failed (n_ctx=%d, n_gpu_layers=%d, flash_attn=%s): %s — trying next config",
+                    ctx,
+                    layers,
+                    fa,
+                    combined,
                 )
         else:
-            # Every attempt failed — classify the final error for the user.
-            combined = str(last_err)
-            logger.error("Failed to load model %s: %s", model_path, combined)
-            if "failed to allocate" in combined.lower() or "out of memory" in combined.lower():
+            combined = f"{last_err}\n" + "\n".join(self._runtime_manager.get_recent_stderr())
+            logger.error("Failed to start llama-server for %s: %s", model_path, combined)
+            low = combined.lower()
+            if "failed to allocate" in low or "out of memory" in low or "oom" in low:
                 raise RuntimeError(
                     "Not enough memory to load this model. "
                     "Try closing other applications or using a smaller model."
                 ) from last_err
             raise RuntimeError(
-                "Failed to load this model. It may be corrupted or incompatible. "
-                "Try re-downloading or using a different model."
+                "Failed to load this model in llama-server. "
+                "It may be corrupted or incompatible. Try re-downloading or using a different model."
             ) from last_err
 
         self._loaded_model_path = model_path
+        if model_id:
+            self._loaded_model_id = model_id
         self._loaded_mmproj_path = mmproj_path
+
+        cpu_fallback = bool(gpu_layers != 0 and self._loaded_n_gpu_layers == 0)
+        n_ctx_reduced = bool(self._loaded_n_ctx is not None and self._loaded_n_ctx < n_ctx)
+        self._load_diagnostics = {
+            "requested_n_ctx": n_ctx,
+            "n_ctx": self._loaded_n_ctx,
+            "requested_n_gpu_layers": gpu_layers,
+            "n_gpu_layers": self._loaded_n_gpu_layers,
+            "cpu_fallback": cpu_fallback,
+            "fallback_reason": first_failure_reason if (cpu_fallback or n_ctx_reduced) else None,
+            "n_ctx_reduced": n_ctx_reduced,
+        }
+
         logger.info(
-            "Model loaded successfully: %s (%.1f GB, n_ctx=%d, n_gpu_layers=%d, mmproj=%s)",
-            model_path, file_size_gb, self._loaded_n_ctx, self._loaded_n_gpu_layers, bool(mmproj_path),
+            "Model loaded via llama-server: %s (%.1f GB, n_ctx=%d, n_gpu_layers=%d, mmproj=%s, url=%s)",
+            model_path,
+            file_size_gb,
+            self._loaded_n_ctx,
+            self._loaded_n_gpu_layers,
+            bool(mmproj_path),
+            base_url,
         )
+
         try:
             from models.audit_models import AuditAction, AuditSeverity
             from services.audit_service import audit_log_sync
+
             audit_log_sync(
                 getattr(AuditAction, "MODEL_LOADED", "model.loaded"),
                 resource_type="model",
@@ -428,6 +463,8 @@ class LocalModelService:
                     "model_path": model_path,
                     "n_ctx": self._loaded_n_ctx,
                     "n_gpu_layers": self._loaded_n_gpu_layers,
+                    "cpu_fallback": cpu_fallback,
+                    "n_ctx_reduced": n_ctx_reduced,
                     "sha256": verification.get("sha256") if verification else None,
                     "verified": bool(verification.get("verified")) if verification else False,
                 },
@@ -435,49 +472,90 @@ class LocalModelService:
             )
         except Exception:
             pass
-        return self._model
 
-    def load_model(self, model_path: str, model_id: str = None) -> None:
-        """Explicitly load a model into RAM (used by the /load endpoint)."""
-        self._ensure_model(model_path)
-        if model_id:
-            self._loaded_model_id = model_id
+        return str(base_url)
 
-    def unload_model(self) -> None:
-        """Free RAM by releasing the loaded model."""
-        if self._model is not None:
-            model_path = self._loaded_model_path
-            # Call close() only — letting GC run the finalizer afterwards.
-            # Explicitly invoking __del__ here risks a double free (REL-8).
+    async def _unload_unlocked(self) -> None:
+        model_path = self._loaded_model_path
+        await self._runtime_manager.stop()
+        self._loaded_model_path = None
+        self._loaded_model_id = None
+        self._loaded_n_ctx = None
+        self._loaded_n_gpu_layers = None
+        self._loaded_mmproj_path = None
+        self._loaded_flash_attn = None
+        self._load_diagnostics = {}
+        if model_path:
+            logger.info("Model unloaded and llama-server stopped: %s", model_path)
+
+    async def unload_model(self) -> None:
+        """Stop ``llama-server`` and release loaded model state."""
+        async with self._lifecycle_lock:
+            await self._unload_unlocked()
+
+    def unload_model_sync(self) -> None:
+        """Synchronous helper to stop ``llama-server`` and clear loaded state."""
+        self._runtime_manager.stop_sync()
+        self._loaded_model_path = None
+        self._loaded_model_id = None
+        self._loaded_n_ctx = None
+        self._loaded_n_gpu_layers = None
+        self._loaded_mmproj_path = None
+        self._loaded_flash_attn = None
+        self._load_diagnostics = {}
+
+    async def ensure_loaded(
+        self, model_id: str, model_config: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """Ensure ``model_id`` is loaded in ``llama-server`` and return current status."""
+        resolved_config = model_config
+        if not resolved_config:
             try:
-                if hasattr(self._model, "close"):
-                    self._model.close()
-            except Exception as e:
-                logger.warning("Error closing model: %s", e)
-            self._model = None
-            self._loaded_model_path = None
-            self._loaded_model_id = None
-            self._loaded_n_ctx = None
-            self._loaded_n_gpu_layers = None
-            self._loaded_mmproj_path = None
-            gc.collect()
-            logger.info("Model unloaded and memory released: %s", model_path)
+                from services.model_catalog import get_model
+
+                entry = get_model(model_id)
+                if entry:
+                    resolved_config = {
+                        "model_metadata": {
+                            "runtime": "llama-server",
+                            "hf_filename": entry.get("hf_filename"),
+                        }
+                    }
+            except Exception:
+                pass
+
+        model_path = self._resolve_model_path(model_id, resolved_config)
+        async with self._lifecycle_lock:
+            await self._ensure_model(
+                model_path, model_id=model_id, model_config=resolved_config
+            )
+        return self.get_status()
 
     # ------------------------------------------------------------------
     # Status / discovery
     # ------------------------------------------------------------------
 
     def get_status(self) -> Dict[str, Any]:
-        """Return information about the currently loaded model."""
+        """Return information about the runtime and currently loaded model."""
+        runtime_available = self.is_runtime_available()
         gpu_supported = _supports_gpu_offload()
-        if self._model is None:
+        runtime_status = self._runtime_manager.get_runtime_status()
+        is_loaded = self._runtime_manager.is_running
+
+        if not is_loaded:
             return {
                 "loaded": False,
-                "llama_cpp_available": LLAMA_CPP_AVAILABLE,
+                "llama_cpp_available": runtime_available,
                 "gpu_offload_supported": gpu_supported,
+                "gpu_active": False,
+                "supports_vision": False,
+                "mmproj_path": None,
+                "runtime_backend": runtime_status.get("backend"),
+                "runtime_binary": runtime_status.get("binary_path"),
                 "models_dir": MODELS_DIR,
             }
-        return {
+
+        status: Dict[str, Any] = {
             "loaded": True,
             "model_path": self._loaded_model_path,
             "model_id": self._loaded_model_id,
@@ -487,44 +565,32 @@ class LocalModelService:
             "supports_vision": bool(self._loaded_mmproj_path),
             "gpu_offload_supported": gpu_supported,
             "gpu_active": bool(self._loaded_n_gpu_layers),
-            "llama_cpp_available": LLAMA_CPP_AVAILABLE,
+            "llama_cpp_available": runtime_available,
+            "runtime_backend": runtime_status.get("backend"),
+            "runtime_binary": runtime_status.get("binary_path"),
+            "base_url": self._runtime_manager.base_url,
             "models_dir": MODELS_DIR,
             "last_benchmark": self._benchmarks.get(self._loaded_model_id or ""),
         }
+        if self._load_diagnostics:
+            status.update(self._load_diagnostics)
+        return status
 
     async def preload_model(
         self, model_id: str, model_config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        """Preload ``model_id`` into memory on the dedicated llama executor (SPEC-09)."""
-        import time as _time
-        t0 = _time.monotonic()
-        if not model_config:
-            from services.model_catalog import get_model
-            entry = get_model(model_id)
-            if entry:
-                model_config = {
-                    "model_metadata": {
-                        "runtime": "llama-cpp",
-                        "hf_filename": entry.get("hf_filename"),
-                    }
-                }
-        model_path = self._resolve_model_path(model_id, model_config)
-        loop = asyncio.get_event_loop()
-        async with self._inference_lock:
-            await loop.run_in_executor(_LLAMA_EXECUTOR, self._ensure_model, model_path)
-            self._loaded_model_id = model_id
-        load_ms = int((_time.monotonic() - t0) * 1000)
-        status = self.get_status()
-        status["load_time_ms"] = load_ms
+        """Preload ``model_id`` into the managed ``llama-server`` subprocess (SPEC-09)."""
+        t0 = time.monotonic()
+        status = await self.ensure_loaded(model_id, model_config=model_config)
+        status["load_time_ms"] = int((time.monotonic() - t0) * 1000)
         return status
 
     async def benchmark_model(
         self, model_id: str, model_config: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """Run a short 32-token generation benchmark on ``model_id`` and return tok/s (SPEC-15)."""
-        import time as _time
         status = await self.preload_model(model_id, model_config)
-        t0 = _time.monotonic()
+        t0 = time.monotonic()
         res = await self.call_model(
             prompt="Write a one-sentence summary of local AI privacy.",
             model_id=model_id,
@@ -533,7 +599,7 @@ class LocalModelService:
             stream=False,
             model_config=model_config,
         )
-        elapsed_s = max(0.001, _time.monotonic() - t0)
+        elapsed_s = max(0.001, time.monotonic() - t0)
         tokens_used = res.get("tokens_used") or {}
         out_tokens = int(tokens_used.get("output_tokens") or 0)
         if out_tokens <= 0:
@@ -583,17 +649,16 @@ class LocalModelService:
 
     @staticmethod
     def _build_messages(
-        prompt: str,
+        prompt: Union[str, List[Dict[str, Any]]],
         persona_context: Optional[Dict[str, Any]] = None,
         conversation_history: Optional[List[Dict[str, Any]]] = None,
-    ) -> List[Dict[str, str]]:
-        messages: List[Dict[str, str]] = []
+        image_urls: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        messages: List[Dict[str, Any]] = []
 
-        # System prompt from persona
         if persona_context and persona_context.get("system_prompt"):
             messages.append({"role": "system", "content": persona_context["system_prompt"]})
 
-        # Conversation history
         if conversation_history:
             for msg in conversation_history:
                 role = msg.get("role", msg.get("message_type", "user"))
@@ -605,17 +670,305 @@ class LocalModelService:
                 if content:
                     messages.append({"role": role, "content": content})
 
-        # Current user message
-        messages.append({"role": "user", "content": prompt})
+        if image_urls:
+            if isinstance(prompt, list):
+                user_content: Union[str, List[Dict[str, Any]]] = list(prompt)
+            else:
+                user_content = [{"type": "text", "text": str(prompt or "")}]
+            for url in image_urls:
+                if url:
+                    user_content.append({"type": "image_url", "image_url": {"url": url}})
+        else:
+            user_content = prompt
+
+        messages.append({"role": "user", "content": user_content})
         return messages
 
     # ------------------------------------------------------------------
-    # Inference
+    # Loopback HTTP inference methods (OpenAI-compatible llama-server)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _build_chat_payload(
+        model_id: str,
+        messages: List[Dict[str, Any]],
+        *,
+        stream: bool,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        stop: Optional[Any] = None,
+        frequency_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        grammar: Optional[str] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": model_id,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "stream": stream,
+        }
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
+        if stop is not None:
+            payload["stop"] = stop
+        if frequency_penalty:
+            payload["frequency_penalty"] = frequency_penalty
+        if presence_penalty:
+            payload["presence_penalty"] = presence_penalty
+        if tools is not None:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+            if grammar is not None:
+                logger.debug(
+                    "Omitting custom grammar because tools is present (llama-server rejects both)."
+                )
+        else:
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+            if grammar is not None:
+                payload["grammar"] = grammar
+        if response_format is not None:
+            payload["response_format"] = response_format
+        return payload
+
+    @staticmethod
+    def _assert_loopback_allowed(url: str) -> None:
+        try:
+            from services.net_guard import assert_egress_allowed
+
+            assert_egress_allowed(url, "local_llama_server")
+        except ImportError:
+            pass
+
+    async def chat_completion(
+        self,
+        model_id: str,
+        messages: List[Dict[str, Any]],
+        max_tokens: int = 2048,
+        temperature: float = 0.7,
+        top_p: float = 1.0,
+        stop: Optional[Any] = None,
+        frequency_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        grammar: Optional[str] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        model_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Execute a non-streaming ``/v1/chat/completions`` request on loopback ``llama-server``."""
+        status = await self.ensure_loaded(model_id, model_config=model_config)
+        base_url = status.get("base_url") or self._runtime_manager.base_url
+        if not base_url:
+            raise RuntimeError("llama-server is not running")
+
+        url = f"{base_url}/v1/chat/completions"
+        self._assert_loopback_allowed(url)
+        payload = self._build_chat_payload(
+            model_id,
+            messages,
+            stream=False,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            tools=tools,
+            tool_choice=tool_choice,
+            grammar=grammar,
+            response_format=response_format,
+        )
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
+            resp = await client.post(url, json=payload)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"llama-server error {resp.status_code}: {resp.text}")
+            return resp.json()
+
+    async def stream_chat_completion(
+        self,
+        model_id: str,
+        messages: List[Dict[str, Any]],
+        max_tokens: int = 2048,
+        temperature: float = 0.7,
+        top_p: float = 1.0,
+        stop: Optional[Any] = None,
+        frequency_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        grammar: Optional[str] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        model_config: Optional[Dict[str, Any]] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Stream SSE chunks from ``/v1/chat/completions`` on loopback ``llama-server``."""
+        status = await self.ensure_loaded(model_id, model_config=model_config)
+        base_url = status.get("base_url") or self._runtime_manager.base_url
+        if not base_url:
+            raise RuntimeError("llama-server is not running")
+
+        url = f"{base_url}/v1/chat/completions"
+        self._assert_loopback_allowed(url)
+        payload = self._build_chat_payload(
+            model_id,
+            messages,
+            stream=True,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            tools=tools,
+            tool_choice=tool_choice,
+            grammar=grammar,
+            response_format=response_format,
+        )
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
+            async with client.stream("POST", url, json=payload) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise RuntimeError(f"llama-server error {resp.status_code}: {body}")
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[len("data:"):].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        yield json.loads(data_str)
+                    except json.JSONDecodeError:
+                        logger.debug("Skipping non-JSON SSE line from llama-server: %s", data_str)
+
+    async def text_completion(
+        self,
+        model_id: str,
+        prompt: str,
+        max_tokens: int = 256,
+        temperature: float = 0.2,
+        top_p: float = 1.0,
+        stop: Optional[Any] = None,
+        echo: bool = False,
+        model_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Execute a non-streaming ``/v1/completions`` request on loopback ``llama-server``."""
+        status = await self.ensure_loaded(model_id, model_config=model_config)
+        base_url = status.get("base_url") or self._runtime_manager.base_url
+        if not base_url:
+            raise RuntimeError("llama-server is not running")
+
+        url = f"{base_url}/v1/completions"
+        self._assert_loopback_allowed(url)
+        payload: Dict[str, Any] = {
+            "model": model_id,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "echo": echo,
+            "stream": False,
+        }
+        if stop is not None:
+            payload["stop"] = stop
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
+            resp = await client.post(url, json=payload)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"llama-server error {resp.status_code}: {resp.text}")
+            return resp.json()
+
+    async def stream_text_completion(
+        self,
+        model_id: str,
+        prompt: str,
+        max_tokens: int = 256,
+        temperature: float = 0.2,
+        top_p: float = 1.0,
+        stop: Optional[Any] = None,
+        echo: bool = False,
+        model_config: Optional[Dict[str, Any]] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Stream SSE chunks from ``/v1/completions`` on loopback ``llama-server``."""
+        status = await self.ensure_loaded(model_id, model_config=model_config)
+        base_url = status.get("base_url") or self._runtime_manager.base_url
+        if not base_url:
+            raise RuntimeError("llama-server is not running")
+
+        url = f"{base_url}/v1/completions"
+        self._assert_loopback_allowed(url)
+        payload: Dict[str, Any] = {
+            "model": model_id,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "echo": echo,
+            "stream": True,
+        }
+        if stop is not None:
+            payload["stop"] = stop
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
+            async with client.stream("POST", url, json=payload) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise RuntimeError(f"llama-server error {resp.status_code}: {body}")
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[len("data:"):].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        yield json.loads(data_str)
+                    except json.JSONDecodeError:
+                        logger.debug("Skipping non-JSON SSE line from llama-server: %s", data_str)
+
+    async def tokenize(self, text: str) -> Optional[int]:
+        """Count tokens for ``text`` via ``POST /tokenize`` if ``llama-server`` is running."""
+        if not self._runtime_manager.is_running:
+            return None
+        base_url = self._runtime_manager.base_url
+        if not base_url:
+            return None
+        url = f"{base_url}/tokenize"
+        self._assert_loopback_allowed(url)
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
+                resp = await client.post(url, json={"content": text})
+                if resp.status_code == 200:
+                    data = resp.json()
+                    tokens = data.get("tokens")
+                    if isinstance(tokens, list):
+                        return len(tokens)
+        except Exception as exc:
+            logger.debug("Tokenize request failed: %s", exc)
+        return None
+
+    # ------------------------------------------------------------------
+    # High-level chat adapter (mirrors OllamaService.call_model)
     # ------------------------------------------------------------------
 
     async def call_model(
         self,
-        prompt: str,
+        prompt: Union[str, List[Dict[str, Any]]],
         model_id: str,
         persona_context: Dict[str, Any] = None,
         conversation_history: List[Dict[str, Any]] = None,
@@ -629,68 +982,53 @@ class LocalModelService:
 
         Signature and return shapes intentionally match ``OllamaService.call_model``.
         """
-        model_path = self._resolve_model_path(model_id, model_config)
-        # Run model loading on the dedicated llama thread to ensure all
-        # llama-cpp operations happen on the same OS thread (Windows).
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(_LLAMA_EXECUTOR, self._ensure_model, model_path)
-        self._loaded_model_id = model_id
+        image_urls = kwargs.get("image_urls")
+        messages = self._build_messages(
+            prompt, persona_context, conversation_history, image_urls=image_urls
+        )
 
-        messages = self._build_messages(prompt, persona_context, conversation_history)
-
-        # Optional tool-calling support
         tools = kwargs.get("tools")
+        tool_choice = kwargs.get("tool_choice")
+        grammar = kwargs.get("grammar")
+        response_format = kwargs.get("response_format")
+        stop = kwargs.get("stop")
+        top_p = float(kwargs.get("top_p", 1.0))
 
         logger.info(
-            "Local model request: model_id=%s, path=%s, stream=%s, messages=%d, tools=%s",
+            "Local model request: model_id=%s, stream=%s, messages=%d, tools=%s",
             model_id,
-            model_path,
             stream,
             len(messages),
             bool(tools),
         )
 
         if stream:
-            return self._locked_stream(messages, model_id, max_tokens, temperature, tools)
-        else:
-            async with self._inference_lock:
-                return await self._sync_response(messages, model_id, max_tokens, temperature, tools)
+            return self._stream_call_model(
+                model_id=model_id,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                stop=stop,
+                tools=tools,
+                tool_choice=tool_choice,
+                grammar=grammar,
+                response_format=response_format,
+                model_config=model_config,
+            )
 
-    async def _locked_stream(
-        self,
-        messages: List[Dict[str, str]],
-        model_id: str,
-        max_tokens: int,
-        temperature: float,
-        tools: Optional[List[Dict[str, Any]]] = None,
-    ) -> AsyncGenerator[Dict[str, Any], None]:
-        """Wrap streaming with inference lock so concurrent requests wait."""
-        async with self._inference_lock:
-            async for chunk in self._stream_response(messages, model_id, max_tokens, temperature, tools):
-                yield chunk
-
-    async def _sync_response(
-        self,
-        messages: List[Dict[str, str]],
-        model_id: str,
-        max_tokens: int,
-        temperature: float,
-        tools: Optional[List[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
-        """Non-streaming inference, offloaded to a thread executor."""
-        loop = asyncio.get_event_loop()
-
-        create_kwargs: Dict[str, Any] = {
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-        }
-        if tools:
-            create_kwargs["tools"] = tools
-
-        response = await loop.run_in_executor(
-            _LLAMA_EXECUTOR,
-            partial(self._model.create_chat_completion, **create_kwargs),
+        response = await self.chat_completion(
+            model_id=model_id,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            tools=tools,
+            tool_choice=tool_choice,
+            grammar=grammar,
+            response_format=response_format,
+            model_config=model_config,
         )
 
         choice = response["choices"][0] if response.get("choices") else {}
@@ -698,8 +1036,8 @@ class LocalModelService:
         content = message.get("content") or ""
         usage = response.get("usage", {})
 
-        # Strip <think> tags and extract reasoning
         parsed = parse_think_tags(content)
+        reasoning = parsed.reasoning or message.get("reasoning_content") or ""
 
         result: Dict[str, Any] = {
             "content": parsed.content,
@@ -712,85 +1050,69 @@ class LocalModelService:
             "stop_reason": "end_turn",
         }
 
-        if parsed.reasoning:
-            result["reasoning"] = parsed.reasoning
+        if reasoning:
+            result["reasoning"] = reasoning
 
-        # Attach tool calls if the model produced any
         tool_calls = message.get("tool_calls")
         if tool_calls:
             result["tool_calls"] = tool_calls
 
+        if isinstance(response.get("timings"), dict):
+            result["timings"] = response["timings"]
+
         return result
 
-    async def _stream_response(
+    async def _stream_call_model(
         self,
-        messages: List[Dict[str, str]],
+        *,
         model_id: str,
+        messages: List[Dict[str, Any]],
         max_tokens: int,
         temperature: float,
+        top_p: float = 1.0,
+        stop: Optional[Any] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        grammar: Optional[str] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        model_config: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """Streaming inference, yielding SSE-compatible chunks.
-
-        On Windows, llama-cpp-python's model object is not thread-safe.
-        All llama-cpp calls run on ``_LLAMA_EXECUTOR`` (a single-thread
-        pool).  We consume the stream on that thread and push chunks
-        through an :class:`asyncio.Queue` so the async generator can
-        yield them token-by-token for a progressive UI experience.
-        """
-        import queue as _queue
-
-        create_kwargs: Dict[str, Any] = {
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": True,
-        }
-        if tools:
-            create_kwargs["tools"] = tools
-
-        # Thread-safe queue bridges the llama executor thread → async loop.
-        chunk_queue: _queue.Queue = _queue.Queue()
-        _SENTINEL = object()
-
-        def _produce():
-            """Runs on _LLAMA_EXECUTOR: consume stream, push chunks."""
-            try:
-                for chunk in self._model.create_chat_completion(**create_kwargs):
-                    chunk_queue.put(chunk)
-            except Exception as exc:
-                chunk_queue.put(exc)
-            finally:
-                chunk_queue.put(_SENTINEL)
-
-        # Fire-and-forget on the dedicated llama thread.  Because the
-        # executor has max_workers=1 and _ensure_model already ran on it,
-        # this is guaranteed to be the same OS thread.
-        loop = asyncio.get_event_loop()
-        fut = loop.run_in_executor(_LLAMA_EXECUTOR, _produce)
-
+        """Stream SSE chunks from ``llama-server`` with ``<think>`` tag parsing."""
         think_parser = StreamingThinkParser()
+        last_timings: Optional[Dict[str, Any]] = None
+        last_usage: Optional[Dict[str, Any]] = None
 
-        while True:
-            # Block briefly in a thread so we don't starve the event loop
-            try:
-                chunk = await loop.run_in_executor(
-                    None, lambda: chunk_queue.get(timeout=0.1)
-                )
-            except _queue.Empty:
-                if fut.done():
-                    break
-                continue
+        async for chunk in self.stream_chat_completion(
+            model_id=model_id,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            tools=tools,
+            tool_choice=tool_choice,
+            grammar=grammar,
+            response_format=response_format,
+            model_config=model_config,
+        ):
+            if isinstance(chunk.get("timings"), dict):
+                last_timings = chunk["timings"]
+            if isinstance(chunk.get("usage"), dict):
+                last_usage = chunk["usage"]
 
-            if chunk is _SENTINEL:
-                break
+            choices = chunk.get("choices") or []
+            delta = choices[0].get("delta", {}) if choices else {}
+            reasoning_delta = delta.get("reasoning_content") or ""
+            if reasoning_delta:
+                yield {
+                    "chunk": "",
+                    "thinking": reasoning_delta,
+                    "model_id": model_id,
+                    "is_final": False,
+                    "status": "streaming",
+                }
 
-            if isinstance(chunk, Exception):
-                raise chunk
-
-            delta = chunk.get("choices", [{}])[0].get("delta", {})
             text = delta.get("content") or ""
-
             if text:
                 for kind, segment_text in think_parser.feed(text):
                     if segment_text:
@@ -802,7 +1124,6 @@ class LocalModelService:
                             "status": "streaming",
                         }
 
-        # Flush remaining buffered text from the think parser
         for kind, segment_text in think_parser.finish():
             if segment_text:
                 yield {
@@ -813,23 +1134,28 @@ class LocalModelService:
                     "status": "streaming",
                 }
 
-        yield {
+        final_chunk: Dict[str, Any] = {
             "chunk": "",
             "model_id": model_id,
             "is_final": True,
             "status": "complete",
         }
-
+        if last_timings is not None:
+            final_chunk["timings"] = last_timings
+        if last_usage is not None:
+            final_chunk["tokens_used"] = {
+                "input_tokens": last_usage.get("prompt_tokens", 0),
+                "output_tokens": last_usage.get("completion_tokens", 0),
+                "total_tokens": last_usage.get("total_tokens", 0),
+            }
+        yield final_chunk
 
     async def generate(self, model_id: str, prompt: str, max_tokens: int = 2048) -> str:
-        """Simple text generation helper for workspace/crew agents.
-
-        Returns the generated text as a plain string.
-        """
-        # Look up model config from DB so _resolve_model_path gets the correct gguf_path
+        """Simple text generation helper for workspace/crew agents."""
         model_config = None
         try:
             from database import get_database
+
             db = await get_database()
             model_config = await db["models"].find_one({"_id": f"local:{model_id}"})
             if not model_config:

@@ -1,0 +1,37 @@
+app-id: com.contextuai.vesper
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: vesper
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Network access is used solely when the user explicitly downloads GGUF models
+  # or runtimes from Hugging Face / GitHub; Airplane Lock blocks all egress at runtime.
+  - --share=network
+  - --filesystem=xdg-documents:ro
+  - --filesystem=~/.contextuai-solo:create
+
+modules:
+  - name: vesper
+    buildsystem: simple
+    only-arches:
+      - x86_64
+    build-commands:
+      - ar x vesper.deb
+      - tar -xf data.tar.* -C /app --strip-components=2 ./usr
+      - |
+        if [ -f /app/bin/contextuai-solo ]; then
+          ln -sf /app/bin/contextuai-solo /app/bin/vesper
+        fi
+      - install -Dm644 com.contextuai.vesper.metainfo.xml /app/share/metainfo/com.contextuai.vesper.metainfo.xml
+    sources:
+      - type: file
+        url: https://github.com/contextuai/vesper/releases/download/v1.3.0/Vesper_1.3.0_amd64.deb
+        sha256: <REPLACE_WITH_DEB_SHA256>
+        dest-filename: vesper.deb
+      - type: file
+        path: com.contextuai.vesper.metainfo.xml

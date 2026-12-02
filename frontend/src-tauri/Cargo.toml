@@ -1,8 +1,9 @@
 [package]
 name = "contextuai-solo"
 version = "1.2.0"
-description = "ContextuAI Solo - Your AI Business Assistant"
+description = "Vesper - Private Local AI Desktop Workstation"
 authors = ["ContextuAI"]
+license = "Apache-2.0"
 edition = "2021"
 
 [build-dependencies]

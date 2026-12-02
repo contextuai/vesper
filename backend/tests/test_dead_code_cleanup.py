@@ -66,11 +66,12 @@ REMOVED_REQUIREMENTS = [
     "aiomysql",
     "sqlparse",
     "slack-bolt",
+    "motor",
+    "pymongo",
+    "llama-cpp-python",
 ]
 
 RETAINED_REQUIREMENTS = [
-    "motor",
-    "pymongo",
     "aiosqlite",
     "strands-agents",
     "boto3",
@@ -108,6 +109,7 @@ def test_requirements_excludes_removed_packages_and_keeps_core():
 def test_pyinstaller_spec_excludes_asyncpg():
     spec_text = (BACKEND_ROOT / "contextuai-solo-backend.spec").read_text(encoding="utf-8")
     assert "asyncpg" not in spec_text
+    assert "llama_cpp" not in spec_text
 
 
 def test_codemorph_removed_from_repositories_and_analytics():
@@ -121,32 +123,18 @@ def test_codemorph_removed_from_repositories_and_analytics():
     assert "/codemorph" not in route_paths
 
 
-def test_workspace_git_helpers_relocated_from_codemorph():
-    from services.workspace.git_tool import git_clone, git_commit, git_push
-    from services.workspace.github_tool import create_pull_request
-
-    assert callable(git_clone)
-    assert callable(git_commit)
-    assert callable(git_push)
-    assert callable(create_pull_request)
-
-
 @pytest.mark.asyncio
 async def test_retired_callers_return_clean_messages(db_proxy):
     from routers.personas import TestConnectionRequest, test_connection as persona_test_connection
-    from services.approval_service import ApprovalService
-    from services.automation_output_service import AutomationOutputService
-    from services.crew_orchestrator import CrewOrchestrator
     from services.persona_service import PersonaService
     from services.tools.database_tools import DatabaseTools
-    from models.automation_models import AutomationExecutionResponse, ExecutionStatus
 
     # PersonaService schema summary
     ps = PersonaService()
     assert await ps._build_schema_summary("p-1", {}) == ""
 
     # Personas test-connection for retired warehouse types
-    for db_type in ("postgresql", "mysql", "mssql", "snowflake"):
+    for db_type in ("postgresql", "mysql", "mssql"):
         res = await persona_test_connection(
             TestConnectionRequest(persona_type_id=db_type, credentials={})
         )
@@ -159,40 +147,3 @@ async def test_retired_callers_return_clean_messages(db_proxy):
     tool_res = await db_tools.test_connection()
     assert tool_res["success"] is False
     assert "retired" in tool_res["error"].lower()
-
-    # ApprovalService social distribution branch
-    app_svc = ApprovalService(db_proxy)
-    with pytest.raises(RuntimeError, match="retired"):
-        await app_svc._send_via_channel("linkedin", "chan-1", "hello")
-
-    # AutomationOutputService distribute branch
-    out_svc = AutomationOutputService()
-    fake_exec = AutomationExecutionResponse(
-        execution_id="ex-1",
-        automation_id="auto-1",
-        status=ExecutionStatus.SUCCESS,
-        started_at="2026-11-19T00:00:00Z",
-    )
-    dist_res = await out_svc._distribute(fake_exec, {"connection_id": "c-1"}, db_proxy)
-    assert dist_res["status"] == "failed"
-    assert "retired" in dist_res["error"].lower()
-
-    # CrewOrchestrator non-dry-run social/distribution branches return retired status
-    orch = CrewOrchestrator(crew_repo=None, run_repo=None, memory_repo=None, agent_repo=None)
-    non_dry = await orch._publish_to_bound_channels(
-        {"crew_id": "c1", "name": "Test", "channel_bindings": [{"channel_type": "linkedin", "enabled": True}]},
-        "hello",
-        run_id="r1",
-        dry_run=False,
-    )
-    assert non_dry[0]["status"] == "retired"
-    assert "retired" in non_dry[0]["error"].lower()
-
-    conn_non_dry = await orch._publish_via_connection_bindings(
-        {"crew_id": "c1", "name": "Test", "connection_bindings": [{"platform": "linkedin", "direction": "outbound"}]},
-        "hello",
-        run_id="r1",
-        dry_run=False,
-    )
-    assert conn_non_dry[0]["status"] == "retired"
-    assert "retired" in conn_non_dry[0]["error"].lower()

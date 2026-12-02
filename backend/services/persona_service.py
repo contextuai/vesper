@@ -116,6 +116,9 @@ class PersonaService:
 
             # Build base system prompt
             system_prompt = self._build_system_prompt(persona_type_data, credentials)
+            instance_prompt = str(persona_instance.get("system_prompt") or "").strip()
+            if instance_prompt:
+                system_prompt = f"{instance_prompt}\n\n{system_prompt}".strip() if system_prompt else instance_prompt
 
             # For database personas, inject cached schema summary into system prompt
             category = persona_type_data.get("category", "general")
@@ -522,14 +525,15 @@ class PersonaService:
                 print(f"WARNING: Persona instance {persona_id} not found, returning empty tools")
                 return []
 
-            # Use persona_type from frontend if provided (optimization)
-            if persona_type:
-                print(f"Using provided persona_type from frontend: {persona_type}")
+            # Always prefer the persisted DB persona_type_id so callers cannot
+            # override a restricted persona's type via request payload.
+            db_type = persona_instance.get("persona_type_id")
+            if db_type:
+                effective_type = db_type
+            elif persona_type:
                 effective_type = persona_type
             else:
-                # Fallback to MongoDB lookup (backwards compatibility)
-                effective_type = persona_instance.get("persona_type_id")
-                print(f"No persona_type provided, using persona_type_id from MongoDB: {effective_type}")
+                effective_type = None
 
             if not effective_type:
                 print(f"WARNING: Persona {persona_id} has no persona_type_id, returning empty tools")

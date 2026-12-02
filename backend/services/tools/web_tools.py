@@ -30,12 +30,24 @@ logger = logging.getLogger(__name__)
 class WebTools:
     """Web operation tools for personas with web search and scraping capabilities."""
 
-    def __init__(self):
-        """Initialize web tools with API configurations."""
+    def __init__(
+        self,
+        persona_id: Optional[str] = None,
+        credentials: Optional[Dict[str, Any]] = None,
+        tool_policy: Optional[Dict[str, Any]] = None,
+    ):
+        """Initialize web tools with API configurations and optional credentials/policy."""
+        self.persona_id = persona_id
+        self.credentials = credentials or {}
+        self.tool_policy = tool_policy or {}
         self.environment = os.getenv("ENVIRONMENT", "dev")
+        self.preferred_provider = str(self.credentials.get("provider") or "auto").strip().lower()
+        cred_api_key = str(self.credentials.get("api_key") or "").strip()
 
         # Tavily API key (primary search - AI-optimized)
-        self.tavily_api_key = os.getenv("TAVILY_API_KEY", "")
+        self.tavily_api_key = (
+            cred_api_key if self.preferred_provider in ("tavily", "auto") and cred_api_key else os.getenv("TAVILY_API_KEY", "")
+        )
         self.tavily_client = None
         if self.tavily_api_key and TAVILY_AVAILABLE:
             try:
@@ -44,6 +56,15 @@ class WebTools:
             except Exception as e:
                 logger.warning(f"Failed to initialize Tavily client: {e}")
 
+        # Additional modern search providers (Brave, Exa, SearXNG)
+        self.brave_api_key = (
+            cred_api_key if self.preferred_provider == "brave" and cred_api_key else os.getenv("BRAVE_API_KEY", "")
+        )
+        self.exa_api_key = (
+            cred_api_key if self.preferred_provider == "exa" and cred_api_key else os.getenv("EXA_API_KEY", "")
+        )
+        self.searxng_url = str(self.credentials.get("searxng_url") or os.getenv("SEARXNG_URL", "")).strip().rstrip("/")
+
         # Fallback API keys
         self.google_api_key = os.getenv("GOOGLE_API_KEY", "")
         self.google_search_engine_id = os.getenv("GOOGLE_SEARCH_ENGINE_ID", "")
@@ -51,7 +72,10 @@ class WebTools:
 
         # Request timeouts and limits
         self.timeout = 30  # seconds
-        self.max_results = 10  # Maximum search results
+        try:
+            self.max_results = int(self.credentials.get("maxResults") or 10)
+        except (TypeError, ValueError):
+            self.max_results = 10
         self.max_content_size = 5 * 1024 * 1024  # 5 MB max content
 
         # User agent for web requests
@@ -75,13 +99,18 @@ class WebTools:
             logger.info("Fallback search: Bing Search API configured")
 
     def get_tools(self):
-        """Return all web operation tools."""
-        return [
+        """Return allowed web operation tools."""
+        from services.connector_auth import is_tool_allowed
+
+        all_tools = [
             self.web_search,
             self.fetch_url,
             self.extract_links,
             self.check_url_status
         ]
+        if not self.tool_policy:
+            return all_tools
+        return [t for t in all_tools if is_tool_allowed(getattr(t, "__name__", ""), self.tool_policy)]
 
     @tool
     async def web_search(self, query: str, search_engine: str = "auto", num_results: int = 5) -> Dict[str, Any]:
@@ -90,16 +119,29 @@ class WebTools:
 
         Args:
             query: Search query string
-            search_engine: Search engine to use (auto, tavily, google, bing, duckduckgo)
-                          'auto' tries Tavily first, then falls back to others
+            search_engine: Search engine to use (auto, tavily, brave, exa, searxng, google, bing, duckduckgo)
+                          'auto' tries configured provider / Tavily first, then falls back to others
             num_results: Number of results to return (max 10)
 
         Returns:
             Dictionary with search results including title, url, snippet, and content
         """
         try:
+            from services.net_guard import is_airplane_lock_enabled
+            if is_airplane_lock_enabled() and search_engine != "searxng":
+                return {
+                    "success": False,
+                    "error": "Web search is blocked while Airplane Lock is enabled.",
+                    "query": query,
+                }
+            if is_airplane_lock_enabled() and search_engine == "searxng" and self.searxng_url:
+                from services.net_guard import assert_egress_allowed
+                assert_egress_allowed(self.searxng_url, "web_search")
+
             # Limit number of results
             num_results = min(num_results, self.max_results)
+            if search_engine == "auto" and self.preferred_provider and self.preferred_provider != "auto":
+                search_engine = self.preferred_provider
 
             results = []
             search_engines_used = []
@@ -110,6 +152,27 @@ class WebTools:
                 if tavily_results:
                     results.extend(tavily_results)
                     search_engines_used.append("tavily")
+
+            # Brave Search
+            if not results and search_engine in ["auto", "brave"] and self.brave_api_key:
+                brave_results = await self._brave_search(query, num_results)
+                if brave_results:
+                    results.extend(brave_results)
+                    search_engines_used.append("brave")
+
+            # Exa Search
+            if not results and search_engine in ["auto", "exa"] and self.exa_api_key:
+                exa_results = await self._exa_search(query, num_results)
+                if exa_results:
+                    results.extend(exa_results)
+                    search_engines_used.append("exa")
+
+            # SearXNG
+            if not results and search_engine in ["auto", "searxng"] and self.searxng_url:
+                searxng_results = await self._searxng_search(query, num_results)
+                if searxng_results:
+                    results.extend(searxng_results)
+                    search_engines_used.append("searxng")
 
             # Fallback: Google Search
             if not results and search_engine in ["auto", "google"] and self.google_api_key:
@@ -212,6 +275,80 @@ class WebTools:
 
         except Exception as e:
             logger.error(f"Tavily Search failed: {e}")
+            return []
+
+    async def _brave_search(self, query: str, num_results: int) -> List[Dict[str, Any]]:
+        """Perform Brave Web Search."""
+        try:
+            url = "https://api.search.brave.com/res/v1/web/search"
+            headers = {"X-Subscription-Token": self.brave_api_key, "Accept": "application/json"}
+            params = {"q": query, "count": num_results}
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=headers, params=params, timeout=self.timeout) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        return [
+                            {
+                                "title": item.get("title", ""),
+                                "url": item.get("url", ""),
+                                "snippet": item.get("description", ""),
+                                "source": "brave",
+                            }
+                            for item in (data.get("web", {}).get("results", []) or [])
+                        ]
+                    logger.error(f"Brave Search API error: {response.status}")
+                    return []
+        except Exception as e:
+            logger.error(f"Brave Search failed: {e}")
+            return []
+
+    async def _exa_search(self, query: str, num_results: int) -> List[Dict[str, Any]]:
+        """Perform Exa neural search."""
+        try:
+            url = "https://api.exa.ai/search"
+            headers = {"x-api-key": self.exa_api_key, "Content-Type": "application/json"}
+            payload = {"query": query, "numResults": num_results}
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, headers=headers, json=payload, timeout=self.timeout) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        return [
+                            {
+                                "title": item.get("title", ""),
+                                "url": item.get("url", ""),
+                                "snippet": (item.get("text") or "")[:500],
+                                "source": "exa",
+                            }
+                            for item in (data.get("results", []) or [])
+                        ]
+                    logger.error(f"Exa Search API error: {response.status}")
+                    return []
+        except Exception as e:
+            logger.error(f"Exa Search failed: {e}")
+            return []
+
+    async def _searxng_search(self, query: str, num_results: int) -> List[Dict[str, Any]]:
+        """Perform self-hosted SearXNG search."""
+        try:
+            url = f"{self.searxng_url}/search"
+            params = {"q": query, "format": "json"}
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, params=params, headers=self.headers, timeout=self.timeout) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        return [
+                            {
+                                "title": item.get("title", ""),
+                                "url": item.get("url", ""),
+                                "snippet": item.get("content", ""),
+                                "source": "searxng",
+                            }
+                            for item in (data.get("results", []) or [])[:num_results]
+                        ]
+                    logger.error(f"SearXNG Search error: {response.status}")
+                    return []
+        except Exception as e:
+            logger.error(f"SearXNG Search failed: {e}")
             return []
 
     async def _google_search(self, query: str, num_results: int) -> List[Dict[str, Any]]:
@@ -348,61 +485,91 @@ class WebTools:
                     "url": url
                 }
 
-            # Security check - unconditional SSRF guard (SPEC-05)
+            # Security check - unconditional SSRF guard (SPEC-05) + Airplane Lock
             from services.tools.url_guard import is_url_allowed
+            from services.net_guard import assert_egress_allowed
+            from urllib.parse import urljoin
             if not is_url_allowed(url):
                 return {
                     "success": False,
                     "error": "Access to local, metadata, or blocked URLs is not allowed",
                     "url": url
                 }
+            try:
+                assert_egress_allowed(url, "web_fetch")
+            except Exception as exc:
+                return {"success": False, "error": str(exc), "url": url}
 
+            current_url = url
             async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    url,
-                    headers=self.headers,
-                    timeout=self.timeout,
-                    allow_redirects=follow_redirects,
-                    max_redirects=5
-                ) as response:
-                    # Check content size
-                    content_length = response.headers.get("Content-Length")
-                    if content_length and int(content_length) > self.max_content_size:
-                        return {
-                            "success": False,
-                            "error": f"Content too large: {content_length} bytes (max: {self.max_content_size})",
-                            "url": url
+                for _hop in range(6):
+                    async with session.get(
+                        current_url,
+                        headers=self.headers,
+                        timeout=self.timeout,
+                        allow_redirects=False,
+                    ) as response:
+                        if follow_redirects and response.status in (301, 302, 303, 307, 308):
+                            loc = response.headers.get("Location") or response.headers.get("location")
+                            if loc:
+                                next_url = urljoin(current_url, loc)
+                                if not is_url_allowed(next_url):
+                                    return {
+                                        "success": False,
+                                        "error": "Redirect target URL is not allowed",
+                                        "url": url,
+                                    }
+                                try:
+                                    assert_egress_allowed(next_url, "web_fetch")
+                                except Exception as exc:
+                                    return {"success": False, "error": str(exc), "url": url}
+                                current_url = next_url
+                                continue
+
+                        # Check content size
+                        content_length = response.headers.get("Content-Length")
+                        if content_length and int(content_length) > self.max_content_size:
+                            return {
+                                "success": False,
+                                "error": f"Content too large: {content_length} bytes (max: {self.max_content_size})",
+                                "url": url
+                            }
+
+                        # Get content
+                        content = await response.text()
+
+                        # Limit content size after download
+                        if len(content) > self.max_content_size:
+                            content = content[:self.max_content_size]
+                            truncated = True
+                        else:
+                            truncated = False
+
+                        result = {
+                            "success": True,
+                            "url": str(response.url),  # Final URL after redirects
+                            "status_code": response.status,
+                            "content_type": response.headers.get("Content-Type", ""),
+                            "content_length": len(content),
+                            "truncated": truncated
                         }
 
-                    # Get content
-                    content = await response.text()
+                        if extract_text:
+                            # For HTML, try to extract text content
+                            if "text/html" in result["content_type"]:
+                                text_content = await self._extract_text_from_html(content)
+                                result["text_content"] = text_content
+                            else:
+                                result["content"] = content
 
-                    # Limit content size after download
-                    if len(content) > self.max_content_size:
-                        content = content[:self.max_content_size]
-                        truncated = True
-                    else:
-                        truncated = False
+                        logger.info(f"Successfully fetched URL: {url} ({len(content)} bytes)")
+                        return result
 
-                    result = {
-                        "success": True,
-                        "url": str(response.url),  # Final URL after redirects
-                        "status_code": response.status,
-                        "content_type": response.headers.get("Content-Type", ""),
-                        "content_length": len(content),
-                        "truncated": truncated
-                    }
-
-                    if extract_text:
-                        # For HTML, try to extract text content
-                        if "text/html" in result["content_type"]:
-                            text_content = await self._extract_text_from_html(content)
-                            result["text_content"] = text_content
-                        else:
-                            result["content"] = content
-
-                    logger.info(f"Successfully fetched URL: {url} ({len(content)} bytes)")
-                    return result
+                return {
+                    "success": False,
+                    "error": "Exceeded maximum redirects (5)",
+                    "url": url,
+                }
 
         except asyncio.TimeoutError:
             logger.error(f"Timeout fetching URL: {url}")
@@ -537,6 +704,8 @@ class WebTools:
             results = []
 
             from services.tools.url_guard import is_url_allowed
+            from services.net_guard import assert_egress_allowed
+            from urllib.parse import urljoin
 
             async with aiohttp.ClientSession() as session:
                 for url in urls[:20]:  # Limit to 20 URLs
@@ -550,20 +719,46 @@ class WebTools:
                         })
                         continue
                     try:
-                        async with session.head(
-                            url,
-                            headers=self.headers,
-                            timeout=10,
-                            allow_redirects=True
-                        ) as response:
-                            results.append({
-                                "url": url,
-                                "status_code": response.status,
-                                "status_text": response.reason,
-                                "accessible": 200 <= response.status < 400,
-                                "final_url": str(response.url),
-                                "content_type": response.headers.get("Content-Type", "")
-                            })
+                        assert_egress_allowed(url, "url_status_check")
+                    except Exception as exc:
+                        results.append({
+                            "url": url,
+                            "status_code": None,
+                            "status_text": "Blocked",
+                            "accessible": False,
+                            "error": str(exc),
+                        })
+                        continue
+                    try:
+                        current_url = url
+                        response_info = None
+                        for _hop in range(6):
+                            async with session.head(
+                                current_url,
+                                headers=self.headers,
+                                timeout=10,
+                                allow_redirects=False,
+                            ) as response:
+                                if response.status in (301, 302, 303, 307, 308):
+                                    loc = response.headers.get("Location") or response.headers.get("location")
+                                    if loc:
+                                        next_url = urljoin(current_url, loc)
+                                        if not is_url_allowed(next_url):
+                                            raise ValueError("Redirect target URL is not allowed")
+                                        assert_egress_allowed(next_url, "url_status_check")
+                                        current_url = next_url
+                                        continue
+                                response_info = {
+                                    "url": url,
+                                    "status_code": response.status,
+                                    "status_text": response.reason,
+                                    "accessible": 200 <= response.status < 400,
+                                    "final_url": str(response.url),
+                                    "content_type": response.headers.get("Content-Type", ""),
+                                }
+                                break
+                        if response_info is not None:
+                            results.append(response_info)
                     except asyncio.TimeoutError:
                         results.append({
                             "url": url,

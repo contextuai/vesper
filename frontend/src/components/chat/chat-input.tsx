@@ -16,6 +16,7 @@ import {
   Paperclip,
   FileText,
   Loader2,
+  AlertTriangle,
 } from "lucide-react";
 import type { ModelConfig } from "@/lib/api/models-client";
 import { getModels } from "@/lib/api/models-client";
@@ -27,6 +28,12 @@ export interface AttachedChatFile {
   file_id: string;
   filename: string;
   size?: number;
+  previewUrl?: string;
+  isImage?: boolean;
+}
+
+function isImageAttachment(file: AttachedChatFile): boolean {
+  return Boolean(file.isImage || /\.(png|jpe?g|gif|webp)$/i.test(file.filename));
 }
 
 interface ChatInputProps {
@@ -259,10 +266,12 @@ export default function ChatInput({
     textareaRef.current?.focus();
   }, []);
 
+  const hasTextOrFiles = value.trim().length > 0 || attachedFiles.length > 0;
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!isStreaming && !disabled && !uploadingFiles && value.trim()) {
+      if (!isStreaming && !disabled && !uploadingFiles && hasTextOrFiles) {
         onSend();
       }
     }
@@ -301,7 +310,15 @@ export default function ChatInput({
   };
 
   const canSend =
-    value.trim().length > 0 && !isStreaming && !disabled && !uploadingFiles;
+    hasTextOrFiles && !isStreaming && !disabled && !uploadingFiles;
+
+  const selectedModel =
+    (showAllModels ? allModels : models).find((m) => m.id === selectedModelId) ??
+    models.find((m) => m.id === selectedModelId) ??
+    null;
+  const hasImageAttachment = attachedFiles.some(isImageAttachment);
+  const showVisionWarning =
+    hasImageAttachment && selectedModel !== null && selectedModel.supports_vision === false;
 
   return (
     <div className="px-4 pt-2 pb-3 bg-gradient-to-t from-neutral-50 via-neutral-50/95 to-transparent dark:from-neutral-950 dark:via-neutral-950/95">
@@ -367,12 +384,21 @@ export default function ChatInput({
           <div className="flex flex-wrap items-center gap-1.5 mb-2 px-1">
             {attachedFiles.map((file) => {
               const sizeStr = formatBytes(file.size);
+              const isImg = isImageAttachment(file);
               return (
                 <div
                   key={file.file_id}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border border-primary-200 dark:border-primary-700/60 bg-primary-50/70 dark:bg-primary-500/10 text-primary-700 dark:text-primary-300 max-w-[240px]"
                 >
-                  <FileText className="w-3 h-3 shrink-0 text-primary-500" />
+                  {isImg && file.previewUrl ? (
+                    <img
+                      src={file.previewUrl}
+                      alt={file.filename}
+                      className="w-7 h-7 rounded object-cover shrink-0 border border-primary-300/60 dark:border-primary-700/60"
+                    />
+                  ) : (
+                    <FileText className="w-3 h-3 shrink-0 text-primary-500" />
+                  )}
                   <span className="truncate">{file.filename}</span>
                   {sizeStr && (
                     <span className="text-[10px] opacity-70 shrink-0">
@@ -397,6 +423,16 @@ export default function ChatInput({
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border border-neutral-200 dark:border-neutral-700 bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300">
                 <Loader2 className="w-3 h-3 animate-spin text-primary-500" />
                 <span>Uploading...</span>
+              </span>
+            )}
+            {showVisionWarning && (
+              <span
+                data-testid="vision-unsupported-chip"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                title="Switch to a vision-capable model (with an mmproj projector) so the model can see attached images."
+              >
+                <AlertTriangle className="w-3 h-3 shrink-0 text-amber-500" />
+                <span>{selectedModel?.name} does not support vision</span>
               </span>
             )}
           </div>

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.contextuai.vesper</id>
+  <name>Vesper</name>
+  <summary>Open-source private local AI desktop workstation</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="com.contextuai">
+    <name>ContextuAI</name>
+  </developer>
+  <url type="homepage">https://contextuai.com/vesper</url>
+  <url type="vcs-browser">https://github.com/contextuai/vesper</url>
+  <url type="bugtracker">https://github.com/contextuai/vesper/issues</url>
+  <description>
+    <p>
+      Vesper is an open-source (Apache-2.0) local AI desktop workstation built for
+      private, offline-first inference on your own hardware.
+    </p>
+    <ul>
+      <li>Managed llama-server runtime with GPU offload across CUDA, Vulkan, and Apple Metal</li>
+      <li>Local multimodal vision via --mmproj GGUF projectors</li>
+      <li>Hybrid BM25 + vector local document RAG with Smart Context Bypass</li>
+      <li>OpenAI-compatible /v1 API with native tools support and offline MCP confirmation</li>
+      <li>Hardware X-Ray, On-Device Local DLP, Airplane Lock, and SQLite Audit + ABOM export</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">com.contextuai.vesper.desktop</launchable>
+  <releases>
+    <release version="1.3.0" date="2026-11-30">
+      <url type="details">https://github.com/contextuai/vesper/releases/tag/v1.3.0</url>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1" />
+</component>
