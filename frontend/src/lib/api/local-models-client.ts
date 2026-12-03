@@ -1,4 +1,4 @@
-import { api, getApiBaseUrl } from "@/lib/transport";
+import { api, getApiBaseUrl, getSidecarToken } from "@/lib/transport";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -103,6 +103,7 @@ export interface DownloadProgress {
   percent?: number;
   completed_mb?: number;
   total_mb?: number;
+  speed?: number;
   path?: string;
   detail?: string;
   already_exists?: boolean;
@@ -311,10 +312,15 @@ export async function downloadModel(
 ): Promise<void> {
   const baseUrl = await getApiBaseUrl();
   const url = `${baseUrl}${BASE}/download`;
+  const token = await getSidecarToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) {
+    headers["X-ContextuAI-Token"] = token;
+  }
 
   const response = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({ model_id: modelId }),
     signal,
   });
@@ -333,6 +339,20 @@ export async function downloadModel(
   const decoder = new TextDecoder();
   let buffer = "";
 
+  const emitLine = (rawLine: string) => {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("data:")) {
+      const jsonStr = trimmed.slice(5).trim();
+      if (!jsonStr) return;
+      try {
+        const parsed = JSON.parse(jsonStr) as DownloadProgress;
+        onProgress(parsed);
+      } catch {
+        // skip malformed lines
+      }
+    }
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -342,17 +362,25 @@ export async function downloadModel(
     buffer = lines.pop() || "";
 
     for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("data: ")) {
-        try {
-          const parsed = JSON.parse(trimmed.substring(6)) as DownloadProgress;
-          onProgress(parsed);
-        } catch {
-          // skip malformed lines
-        }
-      }
+      emitLine(line);
     }
   }
+
+  const tail = buffer + decoder.decode();
+  if (tail.trim()) {
+    for (const line of tail.split("\n")) {
+      emitLine(line);
+    }
+  }
+}
+
+export async function getActiveDownloads(): Promise<{
+  downloads: Record<string, DownloadProgress>;
+}> {
+  const { data } = await api.get<{
+    downloads: Record<string, DownloadProgress>;
+  }>(`${BASE}/downloads/active`);
+  return data;
 }
 
 export async function cancelDownload(

@@ -33,7 +33,12 @@ class ModelManager:
         self.models_dir = models_dir or DEFAULT_MODELS_DIR
         Path(self.models_dir).mkdir(parents=True, exist_ok=True)
         self._active_downloads: Dict[str, bool] = {}
+        self._download_progress: Dict[str, Dict[str, Any]] = {}
         logger.info("ModelManager ready — models dir: %s", self.models_dir)
+
+    def get_active_downloads(self) -> Dict[str, Dict[str, Any]]:
+        """Return live progress snapshots for all active model downloads."""
+        return {mid: dict(info) for mid, info in self._download_progress.items()}
 
     # ── System info ─────────────────────────────────────────────────────────
 
@@ -372,7 +377,7 @@ class ModelManager:
 
         self._active_downloads[model_id] = False
 
-        yield {
+        starting_event = {
             "status": "starting",
             "model_id": model_id,
             "repo": repo_id,
@@ -381,6 +386,8 @@ class ModelManager:
             "total": 0,
             "percent": 0.0,
         }
+        self._download_progress[model_id] = dict(starting_event)
+        yield starting_event
 
         # ── Pre-flight: verify download source is reachable ──────────────
         if not download_url or download_url.startswith(("http://", "https://")):
@@ -424,11 +431,12 @@ class ModelManager:
                 logger.warning("Pre-flight failed for %s: %s (raw: %s)", model_id, detail, reason)
                 yield {"status": "error", "detail": detail}
                 self._active_downloads.pop(model_id, None)
+                self._download_progress.pop(model_id, None)
                 return
             except Exception as exc:
                 logger.warning("Pre-flight error for %s: %s", model_id, exc)
 
-        yield {
+        connecting_event = {
             "status": "connecting",
             "model_id": model_id,
             "detail": (
@@ -437,6 +445,8 @@ class ModelManager:
                 else "Connected to HuggingFace, starting download..."
             ),
         }
+        self._download_progress[model_id] = dict(connecting_event)
+        yield connecting_event
 
         try:
             async for event in self._run_and_stream(
@@ -452,6 +462,8 @@ class ModelManager:
                 yield event
         except Exception as exc:
             logger.exception("Download failed: %s", model_id)
+            self._active_downloads.pop(model_id, None)
+            self._download_progress.pop(model_id, None)
             yield {"status": "error", "detail": str(exc)}
 
     @staticmethod
@@ -549,9 +561,11 @@ class ModelManager:
         # The worker checks the cancel flag between chunks, so it always
         # terminates; clear its slot whenever it does (including after the
         # SSE client disconnects and this generator is gone).
-        download_future.add_done_callback(
-            lambda _f: self._active_downloads.pop(model_id, None)
-        )
+        def _clear_active(_f):
+            self._active_downloads.pop(model_id, None)
+            self._download_progress.pop(model_id, None)
+
+        download_future.add_done_callback(_clear_active)
 
         while not download_future.done():
             await asyncio.sleep(0.3)
@@ -840,7 +854,7 @@ class ModelManager:
                         done_bytes = base_completed + completed
                         speed = window_bytes / max(now - window_start, 0.001)
                         window_start, window_bytes = now, 0
-                        progress_queue.put({
+                        progress_event = {
                             "status": "downloading",
                             "model_id": model_id,
                             "completed": done_bytes,
@@ -849,7 +863,9 @@ class ModelManager:
                             "completed_mb": round(done_bytes / (1024 * 1024), 1),
                             "total_mb": round(total / (1024 * 1024), 1) if total else 0.0,
                             "speed": round(speed),
-                        })
+                        }
+                        self._download_progress[model_id] = progress_event
+                        progress_queue.put(progress_event)
 
             if file_total and completed != file_total:
                 return {"error": (
@@ -1062,7 +1078,17 @@ class ModelManager:
             return
         self._active_downloads[model_id] = False
 
-        yield {"status": "starting", "repo": hf_repo, "filename": hf_filename, "completed": 0, "total": 0, "percent": 0.0}
+        starting_event = {
+            "status": "starting",
+            "model_id": model_id,
+            "repo": hf_repo,
+            "filename": hf_filename,
+            "completed": 0,
+            "total": 0,
+            "percent": 0.0,
+        }
+        self._download_progress[model_id] = dict(starting_event)
+        yield starting_event
 
         try:
             async for event in self._run_and_stream(
@@ -1075,6 +1101,8 @@ class ModelManager:
             ):
                 yield event
         except Exception as exc:
+            self._active_downloads.pop(model_id, None)
+            self._download_progress.pop(model_id, None)
             yield {"status": "error", "detail": str(exc)}
 
     def import_local_gguf(

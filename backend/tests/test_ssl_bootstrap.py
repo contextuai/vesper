@@ -239,3 +239,77 @@ async def test_refresh_ota_catalog_follows_redirects_and_warns_on_failure(
         )
     finally:
         hhd.restore_builtin_catalog()
+
+
+@pytest.mark.asyncio
+async def test_model_manager_tracks_active_download_progress_and_cleans_up(
+    tmp_path, monkeypatch
+):
+    import http.server
+    import threading
+    import time
+    import requests
+    from routers import local_models as lm_router
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    mgr = ModelManager(models_dir=str(models_dir))
+
+    payload = b"GGUF" + b"\x00" * (128 * 1024)
+
+    class _SlowHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            mid = len(payload) // 2
+            self.wfile.write(payload[:mid])
+            self.wfile.flush()
+            time.sleep(0.35)
+            self.wfile.write(payload[mid:])
+            self.wfile.flush()
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        fake_entry = {
+            "id": "progress-track-test",
+            "name": "Progress Track Test",
+            "hf_repo": "org/progress-test-GGUF",
+            "hf_filename": "progress-test.gguf",
+            "download_url": f"http://127.0.0.1:{port}/progress-test.gguf",
+            "supports_vision": False,
+        }
+        monkeypatch.setattr("services.model_catalog.get_model", lambda mid: fake_entry)
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: None)
+
+        seen_active_snapshots = []
+        events = []
+        async for ev in mgr.download_model("progress-track-test"):
+            events.append(ev)
+            snap = mgr.get_active_downloads()
+            if "progress-track-test" in snap:
+                seen_active_snapshots.append(snap["progress-track-test"])
+
+        assert events[-1]["status"] == "done"
+        assert any(s.get("status") in ("starting", "connecting", "downloading") for s in seen_active_snapshots)
+        assert mgr.get_active_downloads() == {}
+
+        # Verify /downloads/active router endpoint delegates to model_manager
+        monkeypatch.setattr(lm_router, "model_manager", mgr)
+        resp = await lm_router.get_active_downloads()
+        assert resp == {"downloads": {}}
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
