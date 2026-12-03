@@ -126,7 +126,7 @@ jobs:
         run: |
           NO_UPDATER_CFG="${RUNNER_TEMP:-/tmp}/tauri.no-updater.json"
           printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$NO_UPDATER_CFG"
-          npm run tauri build -- --target aarch64-apple-darwin --bundles dmg --config "$NO_UPDATER_CFG"
+          npm run tauri build -- --target aarch64-apple-darwin --bundles app,dmg --config "$NO_UPDATER_CFG"
 
       - name: Verify macOS bundle branding (Info.plist & binary)
         run: |
