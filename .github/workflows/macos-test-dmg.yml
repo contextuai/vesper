@@ -13,6 +13,8 @@ on:
       - "backend/contextuai-solo-backend.spec"
       - "backend/requirements.txt"
       - "backend/scripts/smoke_test_frozen_sidecar.py"
+      - "frontend/src-tauri/icons/**"
+      - "frontend/src-tauri/tauri.conf.json"
       - ".github/workflows/macos-test-dmg.yml"
 
 concurrency:
