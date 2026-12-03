@@ -1,0 +1,134 @@
+name: macOS Test DMG
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "backend/services/ssl_bootstrap.py"
+      - "backend/services/model_manager.py"
+      - "backend/services/hf_hub_discovery.py"
+      - "backend/__main__.py"
+      - "backend/app.py"
+      - "backend/contextuai-solo-backend.spec"
+      - "backend/requirements.txt"
+      - "backend/scripts/smoke_test_frozen_sidecar.py"
+      - ".github/workflows/macos-test-dmg.yml"
+
+concurrency:
+  group: macos-test-dmg-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-dmg:
+    name: Build & Smoke-Test macOS DMG
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: frontend/src-tauri/target
+          key: rust-macos-latest-${{ hashFiles('frontend/src-tauri/Cargo.lock') }}
+          restore-keys: rust-macos-latest-
+
+      - name: Install Python dependencies
+        working-directory: backend
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Fetch embedding model
+        working-directory: backend
+        env:
+          MODELS_DIR: ${{ github.workspace }}/backend/models
+        run: python scripts/fetch_embedding_model.py
+
+      - name: Build sidecar with PyInstaller
+        working-directory: backend
+        run: pyinstaller contextuai-solo-backend.spec --distpath ../frontend/src-tauri/sidecar --workpath ./build --noconfirm
+
+      - name: Flatten sidecar output
+        run: |
+          SIDECAR_DIR="frontend/src-tauri/sidecar"
+          NESTED="$SIDECAR_DIR/contextuai-solo-backend"
+          if [ -d "$NESTED" ]; then
+            TEMP_DIR="$SIDECAR_DIR/_pyinstaller_temp"
+            mv "$NESTED" "$TEMP_DIR"
+            mv "$TEMP_DIR"/* "$SIDECAR_DIR/"
+            rmdir "$TEMP_DIR"
+          fi
+          ls -la "$SIDECAR_DIR/contextuai-solo-backend"
+          if ! find "$SIDECAR_DIR" -type f -name "cacert.pem" | grep -q .; then
+            echo "::error::certifi cacert.pem missing from PyInstaller sidecar bundle"
+            exit 1
+          fi
+
+      - name: Smoke-test frozen sidecar HTTPS (catalog & HuggingFace)
+        run: |
+          python backend/scripts/smoke_test_frozen_sidecar.py \
+            --binary frontend/src-tauri/sidecar/contextuai-solo-backend \
+            --port 18749 \
+            --model-id qwen2.5-0.5b
+
+      - name: Fetch baseline llama-server binary
+        run: |
+          LLAMA_TAG="b12864"
+          BASE_URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}"
+          RUNTIMES_ROOT="frontend/src-tauri/sidecar/runtimes"
+          DEST="$RUNTIMES_ROOT/metal"
+          ARCHIVE="llama-${LLAMA_TAG}-bin-macos-arm64.tar.gz"
+          rm -rf "$RUNTIMES_ROOT"
+          mkdir -p "$DEST"
+          TMP_ARCHIVE="${RUNNER_TEMP:-/tmp}/${ARCHIVE}"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$TMP_ARCHIVE" "${BASE_URL}/${ARCHIVE}"
+          tar -xzf "$TMP_ARCHIVE" -C "$DEST"
+          find "$DEST" -type f \( -name "llama-server" -o -name "*.dylib" \) -exec chmod +x {} +
+          rm -f "$TMP_ARCHIVE"
+          if ! find "$DEST" -type f -name "llama-server" | grep -q .; then
+            echo "::error::llama-server binary missing after extracting ${ARCHIVE}"
+            exit 1
+          fi
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Clean stale bundle outputs from Rust cache
+        run: rm -rf frontend/src-tauri/target/*/release/bundle/
+
+      - name: Build unsigned macOS DMG
+        working-directory: frontend
+        run: |
+          NO_UPDATER_CFG="${RUNNER_TEMP:-/tmp}/tauri.no-updater.json"
+          printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$NO_UPDATER_CFG"
+          npm run tauri build -- --target aarch64-apple-darwin --bundles dmg --config "$NO_UPDATER_CFG"
+
+      - name: Upload macOS test DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-test-dmg
+          path: frontend/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          retention-days: 7
+          if-no-files-found: error

@@ -282,6 +282,14 @@ jobs:
             exit 1
           fi
 
+      - name: Smoke-test frozen sidecar HTTPS (catalog & HuggingFace)
+        shell: bash
+        run: |
+          python backend/scripts/smoke_test_frozen_sidecar.py \
+            --binary "frontend/src-tauri/sidecar/${{ matrix.platform.sidecar-bin }}" \
+            --port 18749 \
+            --model-id qwen2.5-0.5b
+
       - name: Fetch baseline llama-server binary
         shell: bash
         run: |
