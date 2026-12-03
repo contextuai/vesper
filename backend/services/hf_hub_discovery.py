@@ -132,7 +132,7 @@ async def search_hf_gguf_models(
         params["direction"] = "-1"
 
     headers = _build_hf_headers(hf_token)
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
         resp = await client.get(url, params=params, headers=headers)
         resp.raise_for_status()
         items = resp.json()
@@ -227,7 +227,7 @@ async def list_hf_repo_gguf_files(
         record_egress = None
 
     headers = _build_hf_headers(hf_token)
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
         resp = await client.get(url, params={"blobs": "true"}, headers=headers)
         resp.raise_for_status()
         data = resp.json()
@@ -533,7 +533,7 @@ async def refresh_ota_catalog(
                 except ImportError:
                     record_egress = None
 
-                async with httpx.AsyncClient(timeout=10.0) as client:
+                async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
                     resp = await client.get(candidate_url)
                     resp.raise_for_status()
                     payload = resp.json()
@@ -555,7 +555,14 @@ async def refresh_ota_catalog(
                 # If caller or enterprise policy explicitly targeted this URL, surface the error
                 if remote_url is not None or policy_url is not None:
                     raise
-                logger.debug("Remote OTA catalog sync skipped (%s); falling back to local cache/manifest", exc)
+                if type(exc).__name__ == "EgressBlockedError":
+                    logger.debug("Remote OTA catalog sync skipped (%s); falling back to local cache/manifest", exc)
+                else:
+                    logger.warning(
+                        "Remote OTA catalog sync from %s failed (%s); falling back to local cache/manifest",
+                        candidate_url,
+                        exc,
+                    )
 
     if not manifest_loaded and target_cache.is_file():
         try:

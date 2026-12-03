@@ -277,6 +277,10 @@ jobs:
             rmdir "$TEMP_DIR"
           fi
           ls -la "$SIDECAR_DIR/${{ matrix.platform.sidecar-bin }}"
+          if ! find "$SIDECAR_DIR" -type f -name "cacert.pem" | grep -q .; then
+            echo "::error::certifi cacert.pem missing from PyInstaller sidecar bundle"
+            exit 1
+          fi
 
       - name: Fetch baseline llama-server binary
         shell: bash

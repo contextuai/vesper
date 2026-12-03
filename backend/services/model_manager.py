@@ -386,6 +386,7 @@ class ModelManager:
         if not download_url or download_url.startswith(("http://", "https://")):
             import urllib.request
             import urllib.error
+            from services.ssl_bootstrap import create_ssl_context
 
             preflight_url = download_url or f"https://huggingface.co/api/models/{repo_id}"
             try:
@@ -394,7 +395,14 @@ class ModelManager:
                     effective_token = hf_token or os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
                     if effective_token:
                         req.add_header("Authorization", f"Bearer {effective_token}")
-                urllib.request.urlopen(req, timeout=15)
+                ssl_ctx = create_ssl_context()
+
+                def _preflight_open():
+                    resp = urllib.request.urlopen(req, timeout=15, context=ssl_ctx)
+                    if resp is not None and hasattr(resp, "close"):
+                        resp.close()
+
+                await asyncio.to_thread(_preflight_open)
                 logger.info("Pre-flight OK for %s", model_id)
             except urllib.error.HTTPError:
                 pass  # HTTP errors mean the server is reachable
@@ -408,11 +416,12 @@ class ModelManager:
                 elif "certificate" in reason.lower() or "ssl" in reason.lower():
                     detail = (
                         f"SSL error connecting to {host_label}. If you use a corporate "
-                        "proxy or VPN, it may be interfering with secure connections."
+                        "proxy or VPN that requires a custom CA certificate, set "
+                        "SSL_CERT_FILE or REQUESTS_CA_BUNDLE and try again."
                     )
                 else:
                     detail = f"Cannot reach {host_label}: {reason}"
-                logger.warning("Pre-flight failed for %s: %s", model_id, detail)
+                logger.warning("Pre-flight failed for %s: %s (raw: %s)", model_id, detail, reason)
                 yield {"status": "error", "detail": detail}
                 self._active_downloads.pop(model_id, None)
                 return
