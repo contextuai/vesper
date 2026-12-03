@@ -4,7 +4,7 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   ; Allow the main app through Windows Firewall
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="Vesper" dir=out action=allow program="$INSTDIR\contextuai-solo.exe" enable=yes profile=any'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="Vesper" dir=out action=allow program="$INSTDIR\Vesper.exe" enable=yes profile=any'
 
   ; Allow the Python sidecar (backend) through Windows Firewall
   ; This is the process that downloads models from huggingface.co

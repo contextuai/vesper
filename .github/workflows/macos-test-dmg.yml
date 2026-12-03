@@ -14,6 +14,7 @@ on:
       - "backend/requirements.txt"
       - "backend/scripts/smoke_test_frozen_sidecar.py"
       - "frontend/src-tauri/icons/**"
+      - "frontend/src-tauri/Info.plist"
       - "frontend/src-tauri/tauri.conf.json"
       - ".github/workflows/macos-test-dmg.yml"
 
@@ -126,6 +127,22 @@ jobs:
           NO_UPDATER_CFG="${RUNNER_TEMP:-/tmp}/tauri.no-updater.json"
           printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$NO_UPDATER_CFG"
           npm run tauri build -- --target aarch64-apple-darwin --bundles dmg --config "$NO_UPDATER_CFG"
+
+      - name: Verify macOS bundle branding (Info.plist & binary)
+        run: |
+          APP_DIR="frontend/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Vesper.app"
+          PLIST="$APP_DIR/Contents/Info.plist"
+          test -f "$APP_DIR/Contents/MacOS/Vesper" || { echo "::error::Missing Contents/MacOS/Vesper"; exit 1; }
+          test ! -e "$APP_DIR/Contents/MacOS/contextuai-solo" || { echo "::error::Unexpected Contents/MacOS/contextuai-solo"; exit 1; }
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
+          DISP_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$PLIST")
+          LOC_NET_DESC=$(/usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" "$PLIST")
+          echo "CFBundleExecutable=$EXEC_NAME"
+          echo "CFBundleDisplayName=$DISP_NAME"
+          echo "NSLocalNetworkUsageDescription=$LOC_NET_DESC"
+          test "$EXEC_NAME" = "Vesper"
+          test "$DISP_NAME" = "Vesper"
+          test -n "$LOC_NET_DESC"
 
       - name: Upload macOS test DMG artifact
         uses: actions/upload-artifact@v4
