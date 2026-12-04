@@ -50,7 +50,7 @@ jobs:
           targets: aarch64-apple-darwin
 
       - name: Cache Rust build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: frontend/src-tauri/target
           key: rust-macos-latest-${{ hashFiles('frontend/src-tauri/Cargo.lock') }}
