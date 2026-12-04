@@ -55,6 +55,7 @@ import {
   type HfSearchModel,
 } from "@/lib/api/local-models-client";
 import { getApiBaseUrl, getSidecarToken } from "@/lib/transport";
+import { isHuggingFaceUrl, parseHuggingFaceInput } from "@/lib/hf-url";
 import { useBackendStatus } from "@/contexts/backend-status-context";
 import { BackendWaiting } from "@/components/backend-waiting";
 import { Dialog } from "@/components/ui/dialog";
@@ -86,10 +87,14 @@ const SPEED_LABELS: Record<string, string> = {
 
 const QUANT_TOOLTIPS: Record<string, string> = {
   Q4_K_M: "Q4_K_M — Sweet-spot 4-bit quantization: ~99% of FP16 quality at 1/3 the RAM/VRAM.",
+  Q4_K_XL: "Q4_K_XL — Unsloth Dynamic 2.0 4-bit quantization with extra precision on sensitive layers.",
   Q4_K_S: "Q4_K_S — Compact 4-bit quantization for tighter RAM/VRAM budgets.",
   Q5_K_M: "Q5_K_M — High-precision 5-bit quantization with minimal perplexity loss.",
+  Q5_K_XL: "Q5_K_XL — Unsloth Dynamic 2.0 5-bit quantization for near-FP16 fidelity.",
   Q6_K: "Q6_K — Near-lossless 6-bit quantization for high-VRAM machines.",
+  Q6_K_XL: "Q6_K_XL — Unsloth Dynamic 2.0 6-bit quantization for high-VRAM machines.",
   Q8_0: "Q8_0 — Maximum 8-bit GGUF precision, virtually indistinguishable from original weights.",
+  Q8_K_XL: "Q8_K_XL — Unsloth Dynamic 2.0 8-bit quantization for maximum local precision.",
 };
 
 type Tab = "discover" | "installed" | "cloud";
@@ -732,9 +737,14 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
   const [importingLocal, setImportingLocal] = useState(false);
 
   const handleSearchHf = async () => {
+    const trimmedQuery = hfQuery.trim();
+    if (isHuggingFaceUrl(trimmedQuery)) {
+      await handleInspectRepo(trimmedQuery);
+      return;
+    }
     setSearchingHf(true);
     try {
-      const res = await searchHfGgufModels(hfQuery.trim(), true);
+      const res = await searchHfGgufModels(trimmedQuery, true);
       setHfResults(res.models || []);
     } catch {
       setHfResults([]);
@@ -744,13 +754,18 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
   };
 
   const handleInspectRepo = async (targetRepo: string) => {
-    const clean = targetRepo.trim();
+    const parsed = parseHuggingFaceInput(targetRepo);
+    const clean = parsed.repo;
     if (!clean) return;
     setRepo(clean);
+    if (parsed.filename) {
+      setFilename(parsed.filename);
+    }
     setLoadingFiles(true);
     try {
       const res = await listHfRepoGgufFiles(clean);
-      setRepoFiles(res.files || []);
+      const files = res.files || [];
+      setRepoFiles(files);
       const projectors = res.mmproj_files || [];
       setMmprojFiles(projectors);
       if (projectors.length > 0) {
@@ -764,10 +779,27 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
         setMmprojFilename("");
         setIncludeMmproj(false);
       }
-      if (res.recommended_filename) {
+      if (parsed.filename) {
+        const exact = files.find(
+          (f) => f.filename.toLowerCase() === parsed.filename!.toLowerCase()
+        );
+        setFilename(exact ? exact.filename : parsed.filename);
+      } else if (parsed.subdirHint) {
+        const prefix = `${parsed.subdirHint.toLowerCase()}/`;
+        const subdirMatch = files.find((f) =>
+          f.filename.toLowerCase().startsWith(prefix)
+        );
+        if (subdirMatch) {
+          setFilename(subdirMatch.filename);
+        } else if (res.recommended_filename) {
+          setFilename(res.recommended_filename);
+        } else if (files.length > 0) {
+          setFilename(files[0].filename);
+        }
+      } else if (res.recommended_filename) {
         setFilename(res.recommended_filename);
-      } else if (res.files?.length > 0) {
-        setFilename(res.files[0].filename);
+      } else if (files.length > 0) {
+        setFilename(files[0].filename);
       }
     } catch {
       setRepoFiles([]);
@@ -795,7 +827,10 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
   };
 
   const handleCustomDownload = async () => {
-    if (!repo.trim() || !filename.trim()) return;
+    const parsed = parseHuggingFaceInput(repo);
+    const resolvedRepo = parsed.repo || repo.trim();
+    const resolvedFilename = filename.trim() || parsed.filename || "";
+    if (!resolvedRepo || !resolvedFilename) return;
     setDownloading(true);
     setStatus("Downloading...");
 
@@ -805,8 +840,8 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (token) headers["X-ContextuAI-Token"] = token;
       const payload: Record<string, string> = {
-        hf_repo: repo.trim(),
-        hf_filename: filename.trim(),
+        hf_repo: resolvedRepo,
+        hf_filename: resolvedFilename,
       };
       if (includeMmproj && mmprojFilename.trim()) {
         payload.mmproj_filename = mmprojFilename.trim();
@@ -906,9 +941,23 @@ function CustomModelInput({ onDownload }: { onDownload: () => void }) {
             <input
               type="text"
               value={repo}
-              onChange={(e) => setRepo(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (isHuggingFaceUrl(val)) {
+                  const parsed = parseHuggingFaceInput(val);
+                  if (parsed.repo.includes("/")) {
+                    setRepo(parsed.repo);
+                    if (parsed.filename) {
+                      setFilename(parsed.filename);
+                    }
+                    void handleInspectRepo(val);
+                    return;
+                  }
+                }
+                setRepo(val);
+              }}
               onBlur={() => repo.includes("/") && repoFiles.length === 0 && handleInspectRepo(repo)}
-              placeholder="e.g. bartowski/Qwen2.5-7B-Instruct-GGUF"
+              placeholder="e.g. unsloth/Qwen4-35B-A3B-GGUF or https://huggingface.co/..."
               disabled={downloading}
               className="w-full px-3 py-2 text-xs rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-800 text-neutral-900 dark:text-white placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-primary-500/40"
             />

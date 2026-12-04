@@ -71,12 +71,16 @@ _EXCLUSIVE_MODE_ACTIVE: bool = False
 # Preferred quant priority when multiple quants fit comfortably in GPU/RAM
 _QUANT_PREFERENCE = {
     "Q4_K_M": 100,
+    "Q4_K_XL": 97,
     "Q4_K_L": 95,
     "Q5_K_M": 92,
+    "Q5_K_XL": 90,
     "Q5_K_S": 88,
     "Q4_K_S": 85,
     "Q6_K": 82,
+    "Q6_K_XL": 81,
     "Q8_0": 80,
+    "Q8_K_XL": 79,
     "Q4_0": 75,
     "IQ4_XS": 70,
     "Q3_K_M": 60,
@@ -84,6 +88,29 @@ _QUANT_PREFERENCE = {
     "F16": 30,
     "BF16": 30,
 }
+
+_SHARD_FILE_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_AUX_DIRS = {"mtp", "imatrix", "vocab", "draft"}
+
+
+def normalize_hf_repo_id(raw: str) -> str:
+    """Normalize a HuggingFace URL or repo path to ``owner/repo``."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = cleaned.split("?", 1)[0].split("#", 1)[0].strip()
+    cleaned = re.sub(
+        r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/+",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"^models/+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip("/")
+    parts = [p for p in cleaned.split("/") if p]
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    return cleaned
 
 
 def _build_hf_headers(hf_token: Optional[str] = None) -> Dict[str, str]:
@@ -216,6 +243,7 @@ async def list_hf_repo_gguf_files(
     hf_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """List all ``.gguf`` files in a HuggingFace repo and classify fit per quant (SPEC-34)."""
+    repo_id = normalize_hf_repo_id(repo_id)
     if not repo_id or "/" not in repo_id:
         raise ValueError(f"Invalid HuggingFace repo_id: {repo_id!r}")
 
@@ -240,6 +268,34 @@ async def list_hf_repo_gguf_files(
     quant_files: List[Dict[str, Any]] = []
     mmproj_files: List[Dict[str, Any]] = []
 
+    def _sib_size_bytes(s: Dict[str, Any]) -> int:
+        sz = s.get("size")
+        if not sz and isinstance(s.get("lfs"), dict):
+            sz = s["lfs"].get("size")
+        return int(sz or 0)
+
+    def _is_aux_gguf(rfn: str) -> bool:
+        parts = rfn.replace("\\", "/").split("/")
+        if any(p.lower() in _AUX_DIRS for p in parts[:-1]):
+            return True
+        base = parts[-1].lower()
+        return any(tok in base for tok in ("imatrix", "vocab", "draft", "mtp-"))
+
+    # Pre-compute combined byte sizes across all shards in each sharded GGUF group
+    shard_group_totals: Dict[tuple[str, int], int] = {}
+    for sib in siblings or []:
+        if not isinstance(sib, dict):
+            continue
+        rfn = str(sib.get("rfilename") or "")
+        if not rfn.lower().endswith(".gguf") or "mmproj" in rfn.lower() or _is_aux_gguf(rfn):
+            continue
+        sm = _SHARD_FILE_RE.search(rfn)
+        if sm:
+            total_shards = int(sm.group(2))
+            prefix = _SHARD_FILE_RE.sub("", rfn).lower()
+            key = (prefix, total_shards)
+            shard_group_totals[key] = shard_group_totals.get(key, 0) + _sib_size_bytes(sib)
+
     for sib in siblings or []:
         if not isinstance(sib, dict):
             continue
@@ -247,11 +303,7 @@ async def list_hf_repo_gguf_files(
         if not rfilename.lower().endswith(".gguf"):
             continue
 
-        # Size can be at top-level 'size' or inside 'lfs.size'
-        size_bytes = sib.get("size")
-        if not size_bytes and isinstance(sib.get("lfs"), dict):
-            size_bytes = sib["lfs"].get("size")
-        size_bytes = int(size_bytes or 0)
+        size_bytes = _sib_size_bytes(sib)
         size_gb = round(size_bytes / (1024 ** 3), 2) if size_bytes > 0 else 4.0
         sha256 = _extract_lfs_sha256(sib)
 
@@ -265,6 +317,21 @@ async def list_hf_repo_gguf_files(
                 mmproj_entry["sha256"] = sha256
             mmproj_files.append(mmproj_entry)
             continue
+
+        if _is_aux_gguf(rfilename):
+            continue
+
+        shard_match = _SHARD_FILE_RE.search(rfilename)
+        if shard_match:
+            shard_idx = int(shard_match.group(1))
+            total_shards = int(shard_match.group(2))
+            if shard_idx > 1:
+                continue
+            prefix = _SHARD_FILE_RE.sub("", rfilename).lower()
+            combined = shard_group_totals.get((prefix, total_shards), 0)
+            if combined > 0:
+                size_bytes = combined
+                size_gb = round(size_bytes / (1024 ** 3), 2)
 
         quant = infer_quantization_from_filename(rfilename)
         synthetic_entry = {
@@ -294,20 +361,19 @@ async def list_hf_repo_gguf_files(
             q_entry["mmproj_filename"] = preferred_mmproj
 
     # Choose the recommended quant for this hardware (prefer unsharded or shard 1)
-    shard_re = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
     recommended_filename: Optional[str] = None
     fitting = [f for f in quant_files if f["fit"]["verdict"] != "wont_fit"]
     primary_fitting = [
         f
         for f in fitting
-        if not (m := shard_re.search(f["filename"])) or int(m.group(1)) == 1
+        if not (m := _SHARD_FILE_RE.search(f["filename"])) or int(m.group(1)) == 1
     ]
     candidates = primary_fitting or fitting
     if candidates:
         def _quant_rank(f: Dict[str, Any]):
             verdict_score = 2 if f["fit"]["verdict"] == "fits_gpu" else 1
             q_pref = _QUANT_PREFERENCE.get(f["quantization"], 50)
-            is_sharded = bool(shard_re.search(f["filename"]))
+            is_sharded = bool(_SHARD_FILE_RE.search(f["filename"]))
             unsharded_bonus = 0 if is_sharded else 1
             return (verdict_score, q_pref, unsharded_bonus, -f["size_gb"])
 

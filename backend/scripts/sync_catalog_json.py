@@ -55,6 +55,47 @@ VERIFIED_ORGS = (
     "mistralai",
 )
 
+VERIFIED_ORG_AUTHORS = (
+    "Qwen",
+    "bartowski",
+    "unsloth",
+    "ggml-org",
+    "lmstudio-community",
+    "google",
+    "mistralai",
+)
+
+FAMILY_PROVIDERS: Dict[str, str] = {
+    "qwen": "Qwen",
+    "gemma": "Google",
+    "codegemma": "Google",
+    "llama": "Meta",
+    "deepseek": "DeepSeek",
+    "mistral": "Mistral AI",
+    "phi": "Microsoft",
+    "smollm": "HuggingFace",
+    "nvidia": "NVIDIA",
+    "cohere": "Cohere",
+    "zhipu": "Zhipu AI",
+    "moonshot": "Moonshot AI",
+    "minimax": "MiniMax",
+    "yi": "01.AI",
+    "internlm": "InternLM",
+    "stepfun": "StepFun",
+    "ibm": "IBM",
+    "openai": "OpenAI",
+    "claude": "Anthropic",
+}
+
+_QUANTIZER_ORGS = {"unsloth", "bartowski", "ggml-org", "lmstudio-community"}
+_PROVIDER_ALIASES = {
+    "alibaba qwen",
+    "alibaba",
+    "mistral",
+    "meta ai",
+    "google deepmind",
+}
+
 ALLOWED_PIPELINES = {None, "", "text-generation", "image-text-to-text"}
 DISALLOWED_TAGS = {
     "text-to-image",
@@ -70,24 +111,33 @@ DISALLOWED_TAGS = {
 
 QUANT_PREFERENCE = (
     "Q4_K_M",
+    "Q4_K_XL",
     "Q4_K_L",
     "Q4_K_S",
     "Q5_K_M",
+    "Q5_K_XL",
     "Q5_K_S",
     "Q4_0",
     "IQ4_XS",
     "IQ4_NL",
     "Q6_K",
+    "Q6_K_XL",
     "Q8_0",
+    "Q8_K_XL",
 )
 
 _QUANT_TOKEN_RE = re.compile(
     r"(?:^|[^a-z0-9])("
-    r"Q4_K_M|Q4_K_L|Q4_K_S|Q5_K_M|Q5_K_S|Q6_K|Q8_0|Q4_0|IQ4_XS|IQ4_NL|Q3_K_M|Q2_K|BF16|F16|F32"
+    r"Q4_K_XL|Q4_K_M|Q4_K_L|Q4_K_S|"
+    r"Q5_K_XL|Q5_K_M|Q5_K_S|"
+    r"Q6_K_XL|Q6_K|"
+    r"Q8_K_XL|Q8_0|"
+    r"Q4_0|IQ4_XS|IQ4_NL|Q3_K_M|Q2_K|BF16|F16|F32"
     r")(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )
-_SPLIT_SHARD_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
+_SPLIT_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_BLOCKED_DIRS = {"mtp", "imatrix", "vocab", "draft"}
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 FAMILY_LOGOS = EXTERNAL_LOGO_URLS
@@ -95,6 +145,29 @@ FAMILY_LOGOS = EXTERNAL_LOGO_URLS
 
 def _infer_family(repo_id: str) -> str:
     return infer_model_family(repo_id)
+
+
+def _infer_provider(
+    family: str,
+    repo_id: str,
+    info: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Map recognized model families or base_model metadata to canonical creator names."""
+    if family in FAMILY_PROVIDERS:
+        return FAMILY_PROVIDERS[family]
+
+    card = info.get("cardData") if isinstance((info or {}).get("cardData"), dict) else {}
+    base_model = card.get("base_model")
+    if isinstance(base_model, list):
+        base_model = base_model[0] if base_model else None
+    if isinstance(base_model, str) and "/" in base_model:
+        base_org = base_model.split("/", 1)[0].strip()
+        if base_org and base_org.lower() not in _QUANTIZER_ORGS:
+            return base_org
+
+    if "/" in repo_id:
+        return repo_id.split("/", 1)[0].strip() or "Community"
+    return "Community"
 
 
 def _resolve_hf_creator_avatar(repo_id: str, info: Dict[str, Any]) -> Optional[str]:
@@ -143,8 +216,11 @@ def _slugify(repo_id: str) -> str:
 
 
 def _infer_quantization(filename: str) -> Optional[str]:
-    stem = filename.rsplit(".", 1)[0] if filename.lower().endswith(".gguf") else filename
-    match = _QUANT_TOKEN_RE.search(stem)
+    stem = filename[:-5] if filename.lower().endswith(".gguf") else filename
+    basename = stem.rsplit("/", 1)[-1]
+    match = _QUANT_TOKEN_RE.search(basename)
+    if not match and "/" in stem:
+        match = _QUANT_TOKEN_RE.search(stem)
     if not match:
         return None
     return match.group(1).upper()
@@ -169,41 +245,125 @@ def _extract_size_and_sha256(sibling: Dict[str, Any]) -> Tuple[int, Optional[str
     return size_bytes, sha256
 
 
+def _is_valid_relative_path(filename: str) -> bool:
+    if not filename or "\\" in filename or filename.startswith("/"):
+        return False
+    parts = filename.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    if any(p.lower() in _BLOCKED_DIRS for p in parts[:-1]):
+        return False
+    return True
+
+
 def _is_candidate_gguf(filename: str) -> bool:
-    if not filename or "/" in filename or "\\" in filename:
+    if not _is_valid_relative_path(filename):
         return False
-    low = filename.lower()
-    if not low.endswith(".gguf"):
-        return False
-    if _SPLIT_SHARD_RE.search(low):
+    base = filename.rsplit("/", 1)[-1].lower()
+    if not base.endswith(".gguf"):
         return False
     for blocked in ("mmproj", "imatrix", "vocab", "draft", "mtp-"):
-        if blocked in low:
+        if blocked in base:
             return False
     return True
 
 
 def _pick_q4km(siblings: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    candidates: List[Tuple[str, Dict[str, Any]]] = []
+    unsharded: List[Tuple[str, Dict[str, Any]]] = []
+    shard_groups: Dict[Tuple[str, int], Dict[int, Dict[str, Any]]] = {}
+
     for sib in siblings or []:
         if not isinstance(sib, dict):
             continue
         rfilename = str(sib.get("rfilename") or "")
         if not _is_candidate_gguf(rfilename):
             continue
-        quant = _infer_quantization(rfilename)
-        if quant in QUANT_PREFERENCE:
-            candidates.append((quant, sib))
+
+        shard_match = _SPLIT_SHARD_RE.search(rfilename)
+        if shard_match:
+            shard_idx = int(shard_match.group(1))
+            total_shards = int(shard_match.group(2))
+            if total_shards < 2 or shard_idx < 1 or shard_idx > total_shards:
+                continue
+            prefix = _SPLIT_SHARD_RE.sub("", rfilename).lower()
+            shard_groups.setdefault((prefix, total_shards), {})[shard_idx] = sib
+        else:
+            quant = _infer_quantization(rfilename)
+            if quant in QUANT_PREFERENCE:
+                unsharded.append((quant, sib))
+
+    candidates: List[Tuple[str, bool, Dict[str, Any]]] = [
+        (quant, False, sib) for quant, sib in unsharded
+    ]
+
+    for (_prefix, total_shards), shard_map in shard_groups.items():
+        if any(idx not in shard_map for idx in range(1, total_shards + 1)):
+            continue
+        shard1 = shard_map[1]
+        rfilename1 = str(shard1.get("rfilename") or "")
+        quant = _infer_quantization(rfilename1)
+        if quant not in QUANT_PREFERENCE:
+            continue
+        total_size = sum(
+            _extract_size_and_sha256(shard_map[idx])[0]
+            for idx in range(1, total_shards + 1)
+        )
+        if total_size <= 0:
+            continue
+        merged_shard = copy.deepcopy(shard1)
+        merged_shard["size"] = total_size
+        merged_shard["shard_count"] = total_shards
+        candidates.append((quant, True, merged_shard))
 
     for target_quant in QUANT_PREFERENCE:
-        tier = [sib for q, sib in candidates if q == target_quant]
+        tier = [(is_sharded, sib) for q, is_sharded, sib in candidates if q == target_quant]
         if tier:
-            # Prefer canonical filename over Unsloth dynamic quant if both appear
-            for sib in tier:
-                if "-ud-" not in str(sib.get("rfilename", "")).lower():
-                    return sib
-            return tier[0]
+            def _sort_key(item: Tuple[bool, Dict[str, Any]]) -> Tuple[int, int, int]:
+                is_sharded, sib = item
+                rfn = str(sib.get("rfilename") or "")
+                low = rfn.lower()
+                is_subdir = 1 if "/" in rfn else 0
+                is_ud = 1 if ("-ud-" in low or "/ud-" in low) else 0
+                return (1 if is_sharded else 0, is_subdir, is_ud)
+
+            return min(tier, key=_sort_key)[1]
     return None
+
+
+def _pick_mmproj(siblings: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    mmproj_candidates: List[Dict[str, Any]] = []
+    for sib in siblings or []:
+        if not isinstance(sib, dict):
+            continue
+        rfilename = str(sib.get("rfilename") or "")
+        if not _is_valid_relative_path(rfilename):
+            continue
+        base = rfilename.rsplit("/", 1)[-1].lower()
+        if not base.endswith(".gguf") or "mmproj" not in base:
+            continue
+        if _SPLIT_SHARD_RE.search(base):
+            continue
+        mmproj_candidates.append(sib)
+
+    if not mmproj_candidates:
+        return None
+
+    def _rank(sib: Dict[str, Any]) -> Tuple[int, int, int]:
+        rfn = str(sib.get("rfilename") or "")
+        low = rfn.rsplit("/", 1)[-1].lower()
+        if "f16" in low and "bf16" not in low:
+            tier = 3
+        elif "bf16" in low:
+            tier = 2
+        elif "f32" in low:
+            tier = 1
+        else:
+            tier = 0
+        is_root = 0 if "/" in rfn else 1
+        size_bytes, _ = _extract_size_and_sha256(sib)
+        return (tier, is_root, -size_bytes)
+
+    return max(mmproj_candidates, key=_rank)
 
 
 def _build_request_headers(url: str) -> Dict[str, str]:
@@ -274,6 +434,64 @@ def _is_valid_catalog_entry(entry: Any) -> bool:
         and bool(entry.get("hf_repo"))
         and bool(entry.get("hf_filename"))
     )
+
+
+def _fetch_candidate_repos(limit: int) -> List[Dict[str, Any]]:
+    """Query global trending + each verified org on HuggingFace and merge by trendingScore."""
+    by_repo: Dict[str, Dict[str, Any]] = {}
+    global_exc: Optional[Exception] = None
+    global_succeeded = False
+
+    def _merge(items: Any) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            rid = str(item.get("id") or "").strip()
+            if not rid:
+                continue
+            key = rid.lower()
+            existing = by_repo.get(key)
+            if existing is None:
+                by_repo[key] = item
+            else:
+                new_score = float(item.get("trendingScore") or 0.0)
+                old_score = float(existing.get("trendingScore") or 0.0)
+                if new_score > old_score:
+                    by_repo[key] = item
+
+    try:
+        global_items = _http_get_json(
+            "https://huggingface.co/api/models",
+            params={"filter": "gguf", "sort": "trendingScore", "limit": max(limit, 100)},
+            timeout=20.0,
+        )
+        _merge(global_items)
+        global_succeeded = True
+    except Exception as exc:
+        global_exc = exc
+
+    org_limit = min(max(limit, 15), 30)
+    org_succeeded = False
+    for org in VERIFIED_ORG_AUTHORS:
+        try:
+            org_items = _http_get_json(
+                "https://huggingface.co/api/models",
+                params={"author": org, "filter": "gguf", "sort": "trendingScore", "limit": org_limit},
+                timeout=15.0,
+            )
+            _merge(org_items)
+            org_succeeded = True
+        except Exception:
+            continue
+
+    if not global_succeeded and not org_succeeded and global_exc is not None:
+        raise global_exc
+
+    merged = list(by_repo.values())
+    merged.sort(key=lambda item: float(item.get("trendingScore") or 0.0), reverse=True)
+    return merged
 
 
 def _fetch_live_models(live_url: str) -> List[Dict[str, Any]]:
@@ -406,18 +624,23 @@ def sync_catalog(
                 cleaned["family"] = inferred_fam
                 if is_stale_placeholder_logo(cleaned.get("logo_url")):
                     cleaned["logo_url"] = get_external_logo_url(inferred_fam)
+                cur_prov = str(cleaned.get("provider") or "").strip().lower()
+                if (
+                    not cur_prov
+                    or cur_prov in _QUANTIZER_ORGS
+                    or cur_prov in _PROVIDER_ALIASES
+                ):
+                    canonical_prov = FAMILY_PROVIDERS.get(inferred_fam)
+                    if canonical_prov:
+                        cleaned["provider"] = canonical_prov
             trending_models.append(cleaned)
             seen_ids.add(mid)
             seen_repos.add(repo_low)
 
-    repos = _http_get_json(
-        "https://huggingface.co/api/models",
-        params={"filter": "gguf", "sort": "trendingScore", "limit": limit},
-        timeout=20.0,
-    )
+    repos = _fetch_candidate_repos(limit)
 
     added = 0
-    for item in repos if isinstance(repos, list) else []:
+    for item in repos:
         if added >= max_new:
             break
         if not isinstance(item, dict):
@@ -462,12 +685,22 @@ def sync_catalog(
             continue
 
         fam = _infer_family(repo_id)
+        provider = _infer_provider(fam, repo_id, info)
         param_str, param_num = _infer_params(repo_id)
         ram_req = max(2, int(round(size_gb * 1.25)))
         display_name = repo_id.split("/")[-1].replace("-GGUF", "").replace("_", " ").replace("-", " ")
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         raw_mod = str(info.get("lastModified") or item.get("lastModified") or info.get("createdAt") or now_iso)
         released_at = raw_mod[:10] if len(raw_mod) >= 10 else now_iso[:10]
+
+        mmproj_sib = _pick_mmproj(info.get("siblings") or [])
+        supports_vision = bool(
+            mmproj_sib is not None
+            or info.get("pipeline_tag") == "image-text-to-text"
+            or "vl" in repo_id.lower()
+            or "vision" in repo_id.lower()
+        )
+        categories = ["general", "vision"] if supports_vision else ["general"]
 
         logo_url = (
             get_external_logo_url(fam)
@@ -479,24 +712,20 @@ def sync_catalog(
             "id": mid,
             "name": display_name[:52],
             "family": fam,
-            "provider": repo_id.split("/")[0],
+            "provider": provider,
             "parameter_size": param_str,
             "parameter_count": param_num,
             "size_gb": size_gb,
             "ram_required_gb": ram_req,
             "ram_recommended_gb": ram_req + 4,
-            "categories": ["general"],
+            "categories": categories,
             "description": f"Trending verified GGUF from {repo_id} ({param_str}).",
             "hf_repo": repo_id,
             "hf_filename": filename,
             "logo_url": logo_url,
             "quantization": quantization,
             "context_window": 32768,
-            "supports_vision": (
-                info.get("pipeline_tag") == "image-text-to-text"
-                or "vl" in repo_id.lower()
-                or "vision" in repo_id.lower()
-            ),
+            "supports_vision": supports_vision,
             "supports_tools": True,
             "quality_tier": "great",
             "speed_tier": "fast" if param_num <= 9 else "medium",
@@ -507,6 +736,11 @@ def sync_catalog(
         }
         if sha256:
             entry["sha256"] = sha256
+        if mmproj_sib is not None:
+            entry["mmproj_filename"] = str(mmproj_sib["rfilename"])
+            _, mmproj_sha256 = _extract_size_and_sha256(mmproj_sib)
+            if mmproj_sha256:
+                entry["mmproj_sha256"] = mmproj_sha256
 
         trending_models.append(entry)
         seen_ids.add(mid)

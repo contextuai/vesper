@@ -139,9 +139,11 @@ class ModelManager:
         for entry in LOCAL_MODEL_CATALOG:
             fn = entry["hf_filename"].lower()
             filename_to_catalog[fn] = entry
-            stripped = _strip_vendor_prefix(fn)
-            if stripped != fn:
-                filename_to_catalog[stripped] = entry
+            base_fn = Path(fn.replace("\\", "/")).name
+            filename_to_catalog.setdefault(base_fn, entry)
+            stripped = _strip_vendor_prefix(base_fn)
+            if stripped != base_fn:
+                filename_to_catalog.setdefault(stripped, entry)
 
         # Scan both root and chat/ subdirectory (legacy download location)
         gguf_files = list(sorted(models_path.glob("*.gguf")))
@@ -149,10 +151,11 @@ class ModelManager:
         if chat_dir.exists():
             gguf_files.extend(sorted(chat_dir.glob("*.gguf")))
         # Dedupe by filename (prefer root over chat/), excluding companion mmproj projectors
+        # and secondary shards (-00002-of-..., etc.)
         seen: set = set()
         unique_files = []
         for f in gguf_files:
-            if "mmproj" in f.name.lower():
+            if "mmproj" in f.name.lower() or self._is_secondary_shard(f.name):
                 continue
             if f.name.lower() not in seen:
                 seen.add(f.name.lower())
@@ -160,7 +163,15 @@ class ModelManager:
 
         installed = []
         for f in unique_files:
-            size_gb = round(f.stat().st_size / (1024 ** 3), 2)
+            if self._is_sharded_filename(f.name):
+                total_bytes = sum(
+                    s.stat().st_size
+                    for s in f.parent.glob(self._shard_pattern(f.name))
+                    if s.is_file()
+                )
+                size_gb = round(total_bytes / (1024 ** 3), 2)
+            else:
+                size_gb = round(f.stat().st_size / (1024 ** 3), 2)
             modified = f.stat().st_mtime
             catalog_entry = filename_to_catalog.get(f.name.lower())
 
@@ -219,17 +230,16 @@ class ModelManager:
         if not entry:
             return False
         filename = entry["hf_filename"]
-        stripped = _strip_vendor_prefix(filename)
-        candidates = [filename] if stripped == filename else [filename, stripped]
+        local_fn = Path(filename.replace("\\", "/")).name
+        stripped = _strip_vendor_prefix(local_fn)
+        candidates: List[str] = []
+        for cand in (filename, local_fn, stripped):
+            if cand and cand not in candidates:
+                candidates.append(cand)
 
         for name in candidates:
-            # For sharded files, check if the first shard exists
-            if self._is_sharded_filename(name):
-                if (Path(self.models_dir) / name).exists() or (Path(self.models_dir) / "chat" / name).exists():
-                    return True
-            else:
-                if (Path(self.models_dir) / name).exists() or (Path(self.models_dir) / "chat" / name).exists():
-                    return True
+            if (Path(self.models_dir) / name).exists() or (Path(self.models_dir) / "chat" / name).exists():
+                return True
         return False
 
     def get_model_path(self, model_id: str) -> Optional[str]:
@@ -243,8 +253,12 @@ class ModelManager:
         if not entry:
             return None
         filename = entry["hf_filename"]
-        stripped = _strip_vendor_prefix(filename)
-        candidates = [filename] if stripped == filename else [filename, stripped]
+        local_fn = Path(filename.replace("\\", "/")).name
+        stripped = _strip_vendor_prefix(local_fn)
+        candidates: List[str] = []
+        for cand in (filename, local_fn, stripped):
+            if cand and cand not in candidates:
+                candidates.append(cand)
         for name in candidates:
             for search_dir in [Path(self.models_dir), Path(self.models_dir) / "chat"]:
                 path = search_dir / name
@@ -295,13 +309,27 @@ class ModelManager:
             return
 
         repo_id = entry.get("hf_repo") or "enterprise"
-        filename = entry["hf_filename"]
+        try:
+            filename = self._sanitize_hf_path(entry["hf_filename"])
+        except ValueError as exc:
+            yield {"status": "error", "detail": str(exc)}
+            return
         download_url = (entry.get("download_url") or "").strip() or None
-        dest_path = os.path.join(self.models_dir, filename)
+        dest_path = os.path.join(self.models_dir, self._local_filename(filename))
         mmproj_fn, mmproj_sha = await self._resolve_mmproj_for_entry(
             entry, repo_id, download_url, hf_token
         )
-        mmproj_dest = os.path.join(self.models_dir, mmproj_fn) if mmproj_fn else None
+        if mmproj_fn:
+            try:
+                mmproj_fn = self._sanitize_hf_path(mmproj_fn)
+            except ValueError as exc:
+                yield {"status": "error", "detail": str(exc)}
+                return
+        mmproj_dest = (
+            os.path.join(self.models_dir, self._local_filename(mmproj_fn))
+            if mmproj_fn
+            else None
+        )
 
         if os.path.isfile(dest_path):
             expected_sha = None
@@ -467,10 +495,33 @@ class ModelManager:
             yield {"status": "error", "detail": str(exc)}
 
     @staticmethod
+    def _sanitize_hf_path(hf_path: str) -> str:
+        """Normalize a relative HuggingFace repo file path and reject traversal."""
+        cleaned = (hf_path or "").replace("\\", "/").strip().lstrip("/")
+        if not cleaned:
+            raise ValueError("Model filename is required")
+        parts = [p for p in cleaned.split("/") if p != ""]
+        if not parts or any(p in (".", "..") for p in parts):
+            raise ValueError(f"Invalid model filename path: {hf_path!r}")
+        return "/".join(parts)
+
+    @classmethod
+    def _local_filename(cls, hf_path: str) -> str:
+        """Return flattened local filename under models_dir for a (possibly nested) HF path."""
+        return cls._sanitize_hf_path(hf_path).rsplit("/", 1)[-1]
+
+    @staticmethod
     def _is_sharded_filename(filename: str) -> bool:
         """Check if a filename is a sharded GGUF (e.g. model-00001-of-00003.gguf)."""
         import re
-        return bool(re.search(r'-\d{5}-of-\d{5}\.gguf$', filename))
+        return bool(re.search(r"-\d{5}-of-\d{5}\.gguf$", filename, re.IGNORECASE))
+
+    @staticmethod
+    def _is_secondary_shard(filename: str) -> bool:
+        """Check if a filename is shard 2+ of a sharded GGUF."""
+        import re
+        m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", filename, re.IGNORECASE)
+        return bool(m and int(m.group(1)) > 1)
 
     @staticmethod
     def _shard_pattern(filename: str) -> str:
@@ -479,7 +530,7 @@ class ModelManager:
         e.g. 'model-00001-of-00003.gguf' -> 'model-*-of-*.gguf'
         """
         import re
-        return re.sub(r'-\d{5}-of-\d{5}\.gguf$', '-*-of-*.gguf', filename)
+        return re.sub(r"-\d{5}-of-\d{5}\.gguf$", "-*-of-*.gguf", filename, flags=re.IGNORECASE)
 
     @staticmethod
     def _audit_integrity_failed(
@@ -642,10 +693,11 @@ class ModelManager:
                 except Exception as exc:
                     return {"error": str(exc)}
 
+            filename = self._sanitize_hf_path(filename)
             if self._is_sharded_filename(filename):
-                m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", filename)
+                m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", filename, re.IGNORECASE)
                 total_shards = int(m.group(2))
-                base = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", filename)
+                base = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", filename, flags=re.IGNORECASE)
                 filenames = [
                     f"{base}-{i:05d}-of-{total_shards:05d}.gguf"
                     for i in range(1, total_shards + 1)
@@ -654,15 +706,20 @@ class ModelManager:
                 filenames = [filename]
 
             # Check if catalog entry or caller specifies a paired multimodal projector (mmproj)
-            mmproj_fn = (
+            mmproj_raw = (
                 (mmproj_filename or (entry.get("mmproj_filename") if entry else None) or "")
                 .strip()
                 or None
             )
+            mmproj_fn = self._sanitize_hf_path(mmproj_raw) if mmproj_raw else None
             if mmproj_fn and mmproj_fn not in filenames:
                 filenames.append(mmproj_fn)
 
-            mmproj_dest: Optional[str] = os.path.join(self.models_dir, mmproj_fn) if mmproj_fn else None
+            mmproj_dest: Optional[str] = (
+                os.path.join(self.models_dir, self._local_filename(mmproj_fn))
+                if mmproj_fn
+                else None
+            )
             newly_downloaded_paths: List[str] = []
 
             # Support local file:// URI or filesystem path for air-gapped enterprise mirrors
@@ -675,7 +732,8 @@ class ModelManager:
                 if not src_path.is_file():
                     return {"error": f"Model source file not found: {src_path}"}
                 Path(self.models_dir).mkdir(parents=True, exist_ok=True)
-                dest = os.path.join(self.models_dir, filename)
+                dest = os.path.join(self.models_dir, self._local_filename(filename))
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_path, dest)
                 total_size = os.path.getsize(dest)
                 downloaded_paths = [dest]
@@ -696,7 +754,7 @@ class ModelManager:
                 jobs = []  # (url, dest_path, size_or_None)
                 all_dests = []
                 for name in filenames:
-                    dest_item = os.path.join(self.models_dir, name)
+                    dest_item = os.path.join(self.models_dir, self._local_filename(name))
                     all_dests.append(dest_item)
                     # Skip files already fully present on disk (e.g. main GGUF exists, only mmproj missing)
                     if os.path.isfile(dest_item) and not os.path.isfile(dest_item + ".part"):
@@ -704,7 +762,7 @@ class ModelManager:
                     if download_url and name == filename:
                         url = download_url
                     else:
-                        url = f"https://huggingface.co/{repo_id}/resolve/main/{quote(name)}"
+                        url = f"https://huggingface.co/{repo_id}/resolve/main/{quote(name, safe='/')}"
                     size = None
                     try:
                         head = session.head(url, allow_redirects=True, timeout=30)
@@ -821,6 +879,7 @@ class ModelManager:
         ) as resp:
             if resp.status_code == 416:
                 # The .part file already covers the full range — finalise it
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
                 os.replace(part_path, dest)
                 return {"size": os.path.getsize(dest)}
             if resume_from and resp.status_code == 200:
@@ -836,6 +895,8 @@ class ModelManager:
             last_emit = 0.0
             window_start = time.time()
             window_bytes = 0
+            Path(part_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
             with open(part_path, "ab" if resume_from else "wb") as fh:
                 for chunk in resp.iter_content(chunk_size=1024 * 1024):
                     if self._active_downloads.get(model_id):
@@ -945,16 +1006,19 @@ class ModelManager:
         for cat in LOCAL_MODEL_CATALOG:
             fn = cat["hf_filename"].lower()
             filename_to_catalog[fn] = cat
-            stripped = _strip_vendor_prefix(fn)
-            if stripped != fn:
-                filename_to_catalog[stripped] = cat
+            base_fn = Path(fn.replace("\\", "/")).name
+            filename_to_catalog.setdefault(base_fn, cat)
+            stripped = _strip_vendor_prefix(base_fn)
+            if stripped != base_fn:
+                filename_to_catalog.setdefault(stripped, cat)
 
         for item in self.list_installed():
             item_path = Path(item["path"]).resolve()
             if item_path in deleting_paths:
                 continue
             cat = filename_to_catalog.get(Path(item["filename"]).name.lower())
-            if cat and (cat.get("mmproj_filename") or "").strip().lower() == mmproj_name.lower():
+            cat_mmproj = (cat.get("mmproj_filename") or "").strip() if cat else ""
+            if cat_mmproj and Path(cat_mmproj.replace("\\", "/")).name.lower() == mmproj_name.lower():
                 return True
             matched = find_matching_mmproj(item_path)
             if matched and Path(matched).name.lower() == mmproj_name.lower():
@@ -1053,9 +1117,27 @@ class ModelManager:
         mmproj_filename: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Download any GGUF file from HuggingFace by repo + filename (and optional mmproj)."""
-        dest_path = os.path.join(self.models_dir, hf_filename)
-        mmproj_fn = (mmproj_filename or "").strip() or None
-        mmproj_dest = os.path.join(self.models_dir, mmproj_fn) if mmproj_fn else None
+        from services.hf_hub_discovery import normalize_hf_repo_id
+
+        hf_repo = normalize_hf_repo_id(hf_repo)
+        if not hf_repo or "/" not in hf_repo:
+            yield {"status": "error", "detail": f"Invalid HuggingFace repository: {hf_repo!r}"}
+            return
+
+        try:
+            hf_filename = self._sanitize_hf_path(hf_filename)
+            mmproj_raw = (mmproj_filename or "").strip() or None
+            mmproj_fn = self._sanitize_hf_path(mmproj_raw) if mmproj_raw else None
+        except ValueError as exc:
+            yield {"status": "error", "detail": str(exc)}
+            return
+
+        dest_path = os.path.join(self.models_dir, self._local_filename(hf_filename))
+        mmproj_dest = (
+            os.path.join(self.models_dir, self._local_filename(mmproj_fn))
+            if mmproj_fn
+            else None
+        )
         mmproj_missing = bool(mmproj_fn and mmproj_dest and not os.path.isfile(mmproj_dest))
 
         if os.path.isfile(dest_path) and not mmproj_missing:
