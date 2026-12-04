@@ -10,10 +10,13 @@ updates existing ones.
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+_SECONDARY_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
 MODELS_DIR = os.getenv(
     "MODELS_DIR",
@@ -49,16 +52,18 @@ async def sync_local_models_to_db(db) -> int:
         models_path.mkdir(parents=True, exist_ok=True)
         return 0
 
-    # Build filename → catalog lookup (exact match + stripped-prefix match)
+    # Build filename → catalog lookup (exact match + basename + stripped-prefix match)
     filename_to_catalog: Dict[str, Dict] = {}
     for entry in LOCAL_MODEL_CATALOG:
         fn = entry["hf_filename"].lower()
         filename_to_catalog[fn] = entry
+        base_fn = Path(fn.replace("\\", "/")).name
+        filename_to_catalog.setdefault(base_fn, entry)
         # Also index without vendor prefix (e.g. "google_gemma-4-..." → "gemma-4-...")
         # so manually downloaded files without the prefix still match.
-        stripped = _strip_vendor_prefix(fn)
-        if stripped != fn:
-            filename_to_catalog[stripped] = entry
+        stripped = _strip_vendor_prefix(base_fn)
+        if stripped != base_fn:
+            filename_to_catalog.setdefault(stripped, entry)
 
     collection = db["models"]
 
@@ -73,6 +78,9 @@ async def sync_local_models_to_db(db) -> int:
 
     for f in gguf_files:
         if "mmproj" in f.name.lower():
+            continue
+        sm = _SECONDARY_SHARD_RE.search(f.name)
+        if sm and int(sm.group(1)) > 1:
             continue
         catalog_entry = filename_to_catalog.get(f.name.lower())
 

@@ -378,10 +378,18 @@ def resolve_expected_sha256(
         fn = str(filename).strip()
         candidates.append(fn)
         candidates.append(fn.lower())
+        base_fn = os.path.basename(fn.replace("\\", "/"))
+        if base_fn and base_fn != fn:
+            candidates.append(base_fn)
+            candidates.append(base_fn.lower())
     if catalog_entry and catalog_entry.get("hf_filename"):
         hfn = str(catalog_entry["hf_filename"]).strip()
         candidates.append(hfn)
         candidates.append(hfn.lower())
+        base_hfn = os.path.basename(hfn.replace("\\", "/"))
+        if base_hfn and base_hfn != hfn:
+            candidates.append(base_hfn)
+            candidates.append(base_hfn.lower())
 
     lower_map = {str(k).strip().lower(): v for k, v in allowed.items()}
     for cand in candidates:

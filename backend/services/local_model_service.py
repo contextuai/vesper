@@ -136,14 +136,14 @@ class LocalModelService:
         # 2. HuggingFace filename from catalog seeder — check MODELS_DIR root
         hf_filename = metadata.get("hf_filename")
         if hf_filename:
-            path = os.path.join(MODELS_DIR, hf_filename)
-            if os.path.isfile(path):
-                return path
             from services.local_model_seeder import _strip_vendor_prefix
 
-            stripped = _strip_vendor_prefix(hf_filename)
-            if stripped != hf_filename:
-                path = os.path.join(MODELS_DIR, stripped)
+            base_hf_filename = os.path.basename(hf_filename.replace("\\", "/"))
+            stripped = _strip_vendor_prefix(base_hf_filename)
+            for candidate_fn in (hf_filename, base_hf_filename, stripped):
+                if not candidate_fn:
+                    continue
+                path = os.path.join(MODELS_DIR, candidate_fn)
                 if os.path.isfile(path):
                     return path
 
@@ -239,7 +239,7 @@ class LocalModelService:
             fname_lower = os.path.basename(model_path).lower()
             stripped_fname = _strip_vendor_prefix(fname_lower)
             for entry in LOCAL_MODEL_CATALOG:
-                cat_fn = str(entry.get("hf_filename") or "").lower()
+                cat_fn = os.path.basename(str(entry.get("hf_filename") or "").replace("\\", "/")).lower()
                 if not cat_fn:
                     continue
                 if (

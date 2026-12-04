@@ -54,18 +54,49 @@ def test_pick_q4km_and_infer_quantization():
     assert sc._infer_quantization("Qwen3-8B-Q4_K_M.gguf") == "Q4_K_M"
     assert sc._infer_quantization("google_gemma-3-12b-it-Q5_K_M.gguf") == "Q5_K_M"
     assert sc._infer_quantization("Model-BF16.gguf") == "BF16"
+    assert sc._infer_quantization("medgemma-2-26B-A4B-it-UD-Q4_K_XL.gguf") == "Q4_K_XL"
+    assert sc._infer_quantization("Q5_K_XL/Model-00001-of-00002.gguf") == "Q5_K_XL"
 
-    # Ignores mmproj, MTP/ subdirectories, and split shards; prefers Q4_K_M
+    # Ignores mmproj and MTP/ subdirectories; prefers unsharded Q4_K_M over sharded
     siblings = [
         {"rfilename": "mmproj-model-f16.gguf", "size": 800_000_000},
         {"rfilename": "MTP/mtp-model-Q4_K_M.gguf", "size": 2_000_000_000},
-        {"rfilename": "Model-Q4_K_M-00001-of-00003.gguf", "size": 4_000_000_000},
+        {"rfilename": "Model-Q4_K_M-00001-of-00003.gguf", "size": 2_000_000_000},
+        {"rfilename": "Model-Q4_K_M-00002-of-00003.gguf", "size": 2_000_000_000},
+        {"rfilename": "Model-Q4_K_M-00003-of-00003.gguf", "size": 1_000_000_000},
         {"rfilename": "Model-Q5_K_M.gguf", "size": 6_000_000_000},
         {"rfilename": "Model-Q4_K_M.gguf", "size": 5_000_000_000},
     ]
     picked = sc._pick_q4km(siblings)
     assert picked is not None
     assert picked["rfilename"] == "Model-Q4_K_M.gguf"
+
+    # Supports complete sharded + subdirectory GGUFs and sums all shard sizes
+    sharded_subdir = [
+        {"rfilename": "MTP/mtp-Model-Q4_K_M.gguf", "size": 2_000_000_000},
+        {
+            "rfilename": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "size": 11_000_000_000,
+            "lfs": {"size": 11_000_000_000, "sha256": "1" * 64},
+        },
+        {
+            "rfilename": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+            "size": 10_000_000_000,
+            "lfs": {"size": 10_000_000_000, "sha256": "2" * 64},
+        },
+    ]
+    picked_sharded = sc._pick_q4km(sharded_subdir)
+    assert picked_sharded is not None
+    assert picked_sharded["rfilename"] == "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+    total_size, shard1_sha = sc._extract_size_and_sha256(picked_sharded)
+    assert total_size == 21_000_000_000
+    assert shard1_sha == "1" * 64
+
+    # Incomplete shard set must not be picked
+    incomplete_shards = [
+        {"rfilename": "UD-Q4_K_M/Model-Q4_K_M-00001-of-00002.gguf", "size": 11_000_000_000},
+    ]
+    assert sc._pick_q4km(incomplete_shards) is None
 
     # Falls back to Q5_K_M with accurate quant label when Q4_K_* not present
     fallback_siblings = [
@@ -260,13 +291,17 @@ def test_sync_catalog_merges_live_filters_non_llm_and_renders_site(tmp_path: Pat
     assert qwen_entry["size_gb"] == 15.5
     assert qwen_entry["quantization"] == "Q4_K_M"
     assert qwen_entry["sha256"] == valid_sha_qwen
+    assert qwen_entry["provider"] == "Qwen"
     assert qwen_entry["supports_vision"] is False
 
     gemma_entry = by_id["gemma-3-12b-vl-q5km"]
     assert gemma_entry["size_gb"] == 8.25
     assert gemma_entry["quantization"] == "Q5_K_M"
     assert gemma_entry["sha256"] == valid_sha_gemma
+    assert gemma_entry["provider"] == "Google"
     assert gemma_entry["supports_vision"] is True
+    assert gemma_entry["mmproj_filename"] == "mmproj-model-f16.gguf"
+    assert "vision" in gemma_entry["categories"]
 
     # Ensure index.html escapes HTML from model names/metadata and distinguishes tiers
     html_text = index_file.read_text(encoding="utf-8")
@@ -320,3 +355,193 @@ def test_resolve_local_logo_url_and_creator_avatar(monkeypatch):
         "bartowski/RadixArk_DaisyRose-27B-GGUF",
         {"cardData": {"base_model": "RadixArk/DaisyRose-27B"}},
     ) == "https://cdn-avatars.huggingface.co/ra.png"
+
+
+def test_per_org_discovery_ud_xl_mmproj_sha256_and_canonical_providers(tmp_path: Path, monkeypatch):
+    baseline_path = tmp_path / "models.json"
+    baseline_path.write_text(
+        json.dumps({"schema_version": 1, "updated_at": "2026-12-01T00:00:00Z", "models": []}),
+        encoding="utf-8",
+    )
+    live_url = "https://contextuai.github.io/vesper/models.json"
+    site_dir = tmp_path / "_site"
+
+    shard1_sha = "d" * 64
+    shard2_sha = "e" * 64
+    medgemma_sha = "f" * 64
+    mmproj_sha = "a" * 64
+
+    shard1_bytes = int(11.0 * (1024 ** 3))
+    shard2_bytes = int(10.5 * (1024 ** 3))
+    medgemma_bytes = int(16.0 * (1024 ** 3))
+    mmproj_bytes = int(0.8 * (1024 ** 3))
+
+    def fake_get(url: str, params=None, headers=None, timeout=None):
+        if url == live_url:
+            return _FakeResponse(
+                200,
+                {
+                    "schema_version": 1,
+                    "models": [
+                        {
+                            "id": "existing-qwen3-5-9b-q4km",
+                            "name": "Qwen 3.5 9B",
+                            "provider": "unsloth",
+                            "hf_repo": "unsloth/Qwen3.5-9B-GGUF",
+                            "hf_filename": "Qwen3.5-9B-Q4_K_M.gguf",
+                            "size_gb": 5.5,
+                            "quantization": "Q4_K_M",
+                            "is_new": True,
+                        }
+                    ],
+                },
+            )
+        if url == "https://huggingface.co/api/models":
+            author = (params or {}).get("author")
+            if not author:
+                # Global trending crowded by unverified community repos
+                return _FakeResponse(
+                    200,
+                    [{"id": f"random-user/fork-{i}-GGUF", "trendingScore": 100 - i} for i in range(30)],
+                )
+            if author == "unsloth":
+                return _FakeResponse(
+                    200,
+                    [
+                        {
+                            "id": "unsloth/Qwen4-35B-A3B-GGUF",
+                            "pipeline_tag": "text-generation",
+                            "trendingScore": 950,
+                        },
+                        {
+                            "id": "unsloth/medgemma-2-26B-A4B-it-GGUF",
+                            "pipeline_tag": "image-text-to-text",
+                            "trendingScore": 620,
+                        },
+                    ],
+                )
+            if author == "Qwen":
+                return _FakeResponse(
+                    200,
+                    [
+                        {
+                            "id": "Qwen/Qwen4-14B-GGUF",
+                            "pipeline_tag": "text-generation",
+                            "trendingScore": 800,
+                        }
+                    ],
+                )
+            return _FakeResponse(200, [])
+
+        if url == "https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF":
+            return _FakeResponse(
+                200,
+                {
+                    "gated": False,
+                    "pipeline_tag": "text-generation",
+                    "siblings": [
+                        {
+                            "rfilename": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                            "size": shard1_bytes,
+                            "lfs": {"size": shard1_bytes, "sha256": shard1_sha},
+                        },
+                        {
+                            "rfilename": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+                            "size": shard2_bytes,
+                            "lfs": {"size": shard2_bytes, "sha256": shard2_sha},
+                        },
+                    ],
+                },
+            )
+        if url == "https://huggingface.co/api/models/Qwen/Qwen4-14B-GGUF":
+            return _FakeResponse(
+                200,
+                {
+                    "gated": False,
+                    "pipeline_tag": "text-generation",
+                    "siblings": [
+                        {
+                            "rfilename": "Qwen4-14B-Q4_K_M.gguf",
+                            "size": int(9.0 * (1024 ** 3)),
+                            "lfs": {"size": int(9.0 * (1024 ** 3)), "sha256": "9" * 64},
+                        }
+                    ],
+                },
+            )
+        if url == "https://huggingface.co/api/models/unsloth/medgemma-2-26B-A4B-it-GGUF":
+            return _FakeResponse(
+                200,
+                {
+                    "gated": False,
+                    "pipeline_tag": "image-text-to-text",
+                    "siblings": [
+                        {
+                            "rfilename": "medgemma-2-26B-A4B-it-UD-Q4_K_XL.gguf",
+                            "size": medgemma_bytes,
+                            "lfs": {"size": medgemma_bytes, "sha256": medgemma_sha},
+                        },
+                        {
+                            "rfilename": "mmproj-F16.gguf",
+                            "size": mmproj_bytes,
+                            "lfs": {"size": mmproj_bytes, "sha256": mmproj_sha},
+                        },
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected HTTP GET: {url}")
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+
+    added = sc.sync_catalog(
+        limit=30,
+        max_new=5,
+        base_path=baseline_path,
+        live_url=live_url,
+        max_trending=10,
+        site_dir=site_dir,
+    )
+    assert added == 3
+
+    out = json.loads((site_dir / "models.json").read_text(encoding="utf-8"))
+    by_id = {m["id"]: m for m in out["models"]}
+
+    # Stale live entry provider "unsloth" was upgraded to canonical "Qwen"
+    assert by_id["existing-qwen3-5-9b-q4km"]["provider"] == "Qwen"
+
+    # Sharded + subdirectory GGUF from unsloth/Qwen4-35B-A3B-GGUF
+    qwen4 = by_id["qwen4-35b-a3b-q4km"]
+    assert qwen4["provider"] == "Qwen"
+    assert qwen4["hf_filename"] == "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+    assert qwen4["size_gb"] == 21.5
+    assert qwen4["sha256"] == shard1_sha
+
+    # Unsloth UD-Q4_K_XL + mmproj_sha256 + vision category
+    medgemma = by_id["medgemma-2-26b-a4b-it-q4kxl"]
+    assert medgemma["provider"] == "Google"
+    assert medgemma["quantization"] == "Q4_K_XL"
+    assert medgemma["supports_vision"] is True
+    assert "vision" in medgemma["categories"]
+    assert medgemma["mmproj_filename"] == "mmproj-F16.gguf"
+    assert medgemma["mmproj_sha256"] == mmproj_sha
+
+    # Newly added models appear ordered by trendingScore descending
+    newly_added_repos = [m["hf_repo"] for m in out["models"] if m["id"] != "existing-qwen3-5-9b-q4km"]
+    assert newly_added_repos == [
+        "unsloth/Qwen4-35B-A3B-GGUF",
+        "Qwen/Qwen4-14B-GGUF",
+        "unsloth/medgemma-2-26B-A4B-it-GGUF",
+    ]
+
+
+def test_infer_provider_fallback_for_custom_family():
+    assert sc._infer_provider("qwen", "unsloth/Qwen4-35B-A3B-GGUF") == "Qwen"
+    assert sc._infer_provider("mistral", "bartowski/Devstral-24B-GGUF") == "Mistral AI"
+    assert (
+        sc._infer_provider(
+            "custom",
+            "bartowski/RadixArk_DaisyRose-27B-GGUF",
+            {"cardData": {"base_model": "RadixArk/DaisyRose-27B"}},
+        )
+        == "RadixArk"
+    )
+    assert sc._infer_provider("custom", "unsloth/Unknown-Model-GGUF", {}) == "unsloth"
