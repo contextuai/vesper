@@ -50,7 +50,7 @@ ollama>=0.4.0
 onnxruntime>=1.17.0
 huggingface-hub>=0.20.0
 tqdm>=4.66.0
-tokenizers>=0.15.0
+tokenizers>=0.23.3
 
 # AWS SDK (for Bedrock model access)
 boto3==1.40.41
