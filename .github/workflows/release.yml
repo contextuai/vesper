@@ -277,6 +277,18 @@ jobs:
             rmdir "$TEMP_DIR"
           fi
           ls -la "$SIDECAR_DIR/${{ matrix.platform.sidecar-bin }}"
+          if ! find "$SIDECAR_DIR" -type f -name "cacert.pem" | grep -q .; then
+            echo "::error::certifi cacert.pem missing from PyInstaller sidecar bundle"
+            exit 1
+          fi
+
+      - name: Smoke-test frozen sidecar HTTPS (catalog & HuggingFace)
+        shell: bash
+        run: |
+          python backend/scripts/smoke_test_frozen_sidecar.py \
+            --binary "frontend/src-tauri/sidecar/${{ matrix.platform.sidecar-bin }}" \
+            --port 18749 \
+            --model-id qwen2.5-0.5b
 
       - name: Fetch baseline llama-server binary
         shell: bash

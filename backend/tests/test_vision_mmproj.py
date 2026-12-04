@@ -77,7 +77,7 @@ async def test_hf_repo_gguf_files_extracts_sha256_and_mmproj(monkeypatch):
             assert params == {"blobs": "true"}
             return _FakeResp()
 
-    monkeypatch.setattr(hhd.httpx, "AsyncClient", lambda timeout=15.0: _FakeClient())
+    monkeypatch.setattr(hhd.httpx, "AsyncClient", lambda timeout=15.0, **kwargs: _FakeClient())
 
     res = await hhd.list_hf_repo_gguf_files(
         "unsloth/Demo-VL-7B-GGUF",

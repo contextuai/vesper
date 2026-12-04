@@ -401,7 +401,11 @@ async def download_model(request: DownloadRequest):
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -428,7 +432,11 @@ async def download_custom_model(request: CustomDownloadRequest):
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -440,6 +448,12 @@ async def cancel_download(request: CancelRequest):
         "status": "cancelled" if cancelled else "not_found",
         "model_id": request.model_id,
     }
+
+
+@router.get("/downloads/active")
+async def get_active_downloads():
+    """Return live progress snapshots for all active model downloads."""
+    return {"downloads": model_manager.get_active_downloads()}
 
 
 @router.post("/{model_id}/preload")

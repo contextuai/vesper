@@ -37,6 +37,7 @@ import {
   benchmarkLocalModel,
   refreshModelCatalog,
   downloadModel,
+  getActiveDownloads,
   cancelDownload,
   deleteModel,
   syncLocalModels,
@@ -215,6 +216,91 @@ function ModelLogo({
   );
 }
 
+function formatDownloadSpeed(bytesPerSec?: number): string | null {
+  if (!bytesPerSec || bytesPerSec <= 0) return null;
+  if (bytesPerSec >= 1024 * 1024) {
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  return `${Math.round(bytesPerSec / 1024)} KB/s`;
+}
+
+function DownloadProgressBar({
+  modelId,
+  progress,
+  onCancel,
+  barWidthClass = "w-24",
+}: {
+  modelId: string;
+  progress?: DownloadProgress;
+  onCancel: (id: string) => void;
+  barWidthClass?: string;
+}) {
+  if (progress?.status === "error") {
+    return (
+      <div className="flex flex-col gap-1 max-w-xs">
+        <span className="text-[11px] text-red-500 font-semibold">Download failed</span>
+        <span className="text-[10px] text-red-400 leading-tight">
+          {progress.detail || "Unknown error"}
+        </span>
+      </div>
+    );
+  }
+
+  if (!progress || progress.status === "starting" || progress.status === "connecting") {
+    return (
+      <div className="flex items-center gap-2">
+        <Loader2 className="w-3.5 h-3.5 animate-spin text-primary-500" />
+        <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+          {progress?.status === "connecting" ? "Connecting..." : "Preparing..."}
+        </span>
+        <button
+          type="button"
+          onClick={() => onCancel(modelId)}
+          className="p-1 rounded-full hover:bg-neutral-100 dark:hover:bg-neutral-800"
+          title="Cancel download"
+        >
+          <X className="w-3.5 h-3.5 text-neutral-400" />
+        </button>
+      </div>
+    );
+  }
+
+  const percent = Math.min(100, Math.max(0, progress.percent ?? 0));
+  const speedLabel = formatDownloadSpeed(progress.speed);
+
+  return (
+    <div className="flex items-center gap-2 flex-wrap">
+      <div className={cn(barWidthClass, "h-1.5 rounded-full bg-neutral-200 dark:bg-neutral-700 overflow-hidden")}>
+        <div
+          className="h-full rounded-full bg-primary-500 transition-all duration-300"
+          style={{ width: `${percent}%` }}
+        />
+      </div>
+      <span className="text-[11px] text-neutral-700 dark:text-neutral-200 tabular-nums font-semibold">
+        {Math.round(percent)}%
+      </span>
+      {progress.total_mb ? (
+        <span className="text-[10px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+          {progress.completed_mb ?? 0} / {progress.total_mb} MB
+          {speedLabel ? ` · ${speedLabel}` : ""}
+        </span>
+      ) : speedLabel ? (
+        <span className="text-[10px] text-neutral-500 dark:text-neutral-400 tabular-nums">
+          {speedLabel}
+        </span>
+      ) : null}
+      <button
+        type="button"
+        onClick={() => onCancel(modelId)}
+        className="p-1 rounded-full hover:bg-neutral-100 dark:hover:bg-neutral-800"
+        title="Cancel download"
+      >
+        <X className="w-3.5 h-3.5 text-neutral-400" />
+      </button>
+    </div>
+  );
+}
+
 // ── Model Card ───────────────────────────────────────────────────────────
 
 function ModelCard({
@@ -234,7 +320,6 @@ function ModelCard({
   onCancel: (id: string) => void;
   onChat: (id: string) => void;
 }) {
-  const percent = progress?.percent ?? 0;
   const quantTip =
     QUANT_TOOLTIPS[model.quantization] ||
     `${model.quantization} — GGUF quantized weights optimized for local inference.`;
@@ -361,54 +446,12 @@ function ModelCard({
             </button>
           </div>
         ) : downloading ? (
-          <div className="flex items-center gap-2">
-            {progress?.status === "error" ? (
-              <div className="flex flex-col gap-1 max-w-xs">
-                <span className="text-[11px] text-red-500 font-semibold">Download failed</span>
-                <span className="text-[10px] text-red-400 leading-tight">
-                  {progress.detail || "Unknown error"}
-                </span>
-              </div>
-            ) : progress?.status === "starting" || progress?.status === "connecting" ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-primary-500" />
-                <span className="text-[10px] text-neutral-500">
-                  {progress?.status === "connecting"
-                    ? "Starting download..."
-                    : "Preparing..."}
-                </span>
-                <button
-                  onClick={() => onCancel(model.id)}
-                  className="p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
-                >
-                  <X className="w-3 h-3 text-neutral-400" />
-                </button>
-              </>
-            ) : (
-              <>
-                <div className="w-24 h-1.5 rounded-full bg-neutral-200 dark:bg-neutral-700 overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-primary-500 transition-all duration-300"
-                    style={{ width: `${percent}%` }}
-                  />
-                </div>
-                <span className="text-[10px] text-neutral-500 tabular-nums font-medium">
-                  {Math.round(percent)}%
-                </span>
-                {progress?.total_mb ? (
-                  <span className="text-[10px] text-neutral-400 tabular-nums">
-                    {progress.completed_mb ?? 0} / {progress.total_mb} MB
-                  </span>
-                ) : null}
-                <button
-                  onClick={() => onCancel(model.id)}
-                  className="p-1 rounded hover:bg-neutral-100 dark:hover:bg-neutral-800"
-                >
-                  <X className="w-3 h-3 text-neutral-400" />
-                </button>
-              </>
-            )}
-          </div>
+          <DownloadProgressBar
+            modelId={model.id}
+            progress={progress}
+            onCancel={onCancel}
+            barWidthClass="w-24"
+          />
         ) : (
           <button
             onClick={() => onDownload(model.id)}
@@ -441,7 +484,6 @@ function ModelListRow({
   onChat: (id: string) => void;
 }) {
   const fit = model.fit;
-  const percent = progress?.percent ?? 0;
   const fitBadgeClassMap: Record<string, string> = {
     fits_gpu: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
     fits_ram: "bg-sky-500/15 text-sky-700 dark:text-sky-300",
@@ -514,24 +556,12 @@ function ModelListRow({
             Chat <ArrowRight className="w-3 h-3" />
           </button>
         ) : downloading ? (
-          <div className="flex items-center gap-2">
-            <div className="w-20 h-1.5 rounded-full bg-neutral-200 dark:bg-neutral-700 overflow-hidden">
-              <div
-                className="h-full rounded-full bg-primary-500 transition-all duration-300"
-                style={{ width: `${percent}%` }}
-              />
-            </div>
-            <span className="text-[11px] text-neutral-500 tabular-nums font-medium">
-              {Math.round(percent)}%
-            </span>
-            <button
-              onClick={() => onCancel(model.id)}
-              className="p-1 rounded-full hover:bg-neutral-100 dark:hover:bg-neutral-800"
-              title="Cancel download"
-            >
-              <X className="w-3.5 h-3.5 text-neutral-400" />
-            </button>
-          </div>
+          <DownloadProgressBar
+            modelId={model.id}
+            progress={progress}
+            onCancel={onCancel}
+            barWidthClass="w-28"
+          />
         ) : (
           <button
             onClick={() => onDownload(model.id)}
@@ -1039,6 +1069,9 @@ export default function ModelsPage() {
     }
   };
   const [downloads, setDownloads] = useState<Record<string, DownloadProgress>>({});
+  const downloadsRef = useRef<Record<string, DownloadProgress>>({});
+  downloadsRef.current = downloads;
+  const hasActiveDownloads = Object.keys(downloads).length > 0;
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [errorModal, setErrorModal] = useState<{ title: string; message: string } | null>(null);
   const abortControllers = useRef<Record<string, AbortController>>({});
@@ -1048,11 +1081,12 @@ export default function ModelsPage() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [sysInfo, catalogRes, installedRes, loadedRes] = await Promise.all([
+      const [sysInfo, catalogRes, installedRes, loadedRes, activeRes] = await Promise.all([
         getSystemInfo(),
         getCatalog(),
         getInstalledModels(),
         getLoadedModel().catch(() => ({ loaded: false, model_id: undefined })),
+        getActiveDownloads().catch(() => ({ downloads: {} as Record<string, DownloadProgress> })),
       ]);
       setSystemInfo(sysInfo);
       setCatalog(catalogRes.models);
@@ -1061,6 +1095,19 @@ export default function ModelsPage() {
       setInstalled(installedRes.models);
       setDiskUsage(installedRes.disk_usage);
       setLoadedModelId(loadedRes.model_id ?? null);
+      const serverActive = activeRes?.downloads || {};
+      if (Object.keys(serverActive).length > 0) {
+        setDownloads((prev) => {
+          const next = { ...prev };
+          for (const [id, info] of Object.entries(serverActive)) {
+            const cur = next[id];
+            if (!cur || (info.completed ?? 0) >= (cur.completed ?? 0)) {
+              next[id] = info;
+            }
+          }
+          return next;
+        });
+      }
     } catch (err) {
       console.error("Failed to load model data:", err);
     } finally {
@@ -1071,6 +1118,56 @@ export default function ModelsPage() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    if (!hasActiveDownloads) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await getActiveDownloads();
+        if (cancelled) return;
+        const serverActive = res?.downloads || {};
+        const prevSnapshot = downloadsRef.current;
+        const finishedWithoutStream = Object.keys(prevSnapshot).some(
+          (id) => !serverActive[id] && !abortControllers.current[id]
+        );
+        setDownloads((prev) => {
+          let changed = false;
+          const next: Record<string, DownloadProgress> = { ...prev };
+          for (const [id, info] of Object.entries(serverActive)) {
+            const cur = next[id];
+            if (
+              !cur ||
+              (info.completed ?? 0) > (cur.completed ?? 0) ||
+              (cur.status !== "downloading" && info.status === "downloading")
+            ) {
+              next[id] = info;
+              changed = true;
+            }
+          }
+          for (const id of Object.keys(next)) {
+            if (!serverActive[id] && !abortControllers.current[id]) {
+              delete next[id];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        if (finishedWithoutStream) {
+          void loadData();
+        }
+      } catch {
+        // ignore transient poll failures while SSE is active
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [hasActiveDownloads, loadData]);
 
   const handleRescanHardware = async () => {
     setRescanningHw(true);
@@ -1191,6 +1288,8 @@ export default function ModelsPage() {
       if (!controller.signal.aborted) {
         setErrorModal({ title: "Download Failed", message: msg });
       }
+    } finally {
+      delete abortControllers.current[modelId];
     }
   }, [loadData]);
 
@@ -1460,11 +1559,24 @@ export default function ModelsPage() {
               Cloud
             </button>
           </div>
-          {activeDownloadCount > 0 && (
-            <span className="ml-2 px-2.5 py-1 text-[11px] font-bold rounded-full bg-primary-500/15 text-primary-700 dark:text-primary-300 animate-pulse">
-              {activeDownloadCount} downloading
-            </span>
-          )}
+          {activeDownloadCount > 0 && (() => {
+            const activeList = Object.values(downloads);
+            const avgPercent = Math.round(
+              activeList.reduce((acc, d) => acc + (d.percent ?? 0), 0) / activeList.length
+            );
+            const singleProgress = activeList.length === 1 ? activeList[0] : null;
+            return (
+              <span className="ml-2 px-2.5 py-1 text-[11px] font-bold rounded-full bg-primary-500/15 text-primary-700 dark:text-primary-300 tabular-nums animate-pulse">
+                {singleProgress
+                  ? singleProgress.status === "downloading"
+                    ? `Downloading ${Math.round(singleProgress.percent ?? 0)}%`
+                    : singleProgress.status === "connecting"
+                    ? "Connecting..."
+                    : "Preparing download..."
+                  : `${activeDownloadCount} downloading (${avgPercent}%)`}
+              </span>
+            );
+          })()}
         </div>
       </div>
 
@@ -1582,14 +1694,22 @@ export default function ModelsPage() {
                     <span className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
                       <Check className="w-4 h-4" /> Ready on Disk
                     </span>
+                  ) : downloads[bestModel.id] ? (
+                    <div className="px-3 py-2 rounded-lg bg-white/80 dark:bg-neutral-900/80 border border-primary-500/25">
+                      <DownloadProgressBar
+                        modelId={bestModel.id}
+                        progress={downloads[bestModel.id]}
+                        onCancel={handleCancel}
+                        barWidthClass="w-28"
+                      />
+                    </div>
                   ) : (
                     <button
                       onClick={() => handleDownload(bestModel.id)}
-                      disabled={!!downloads[bestModel.id]}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-primary-500 hover:bg-primary-600 text-white transition-colors disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-primary-500 hover:bg-primary-600 text-white transition-colors"
                     >
                       <Download className="w-4 h-4" />
-                      {downloads[bestModel.id] ? "Downloading..." : `1-Click Download (${bestModel.size_gb} GB)`}
+                      {`1-Click Download (${bestModel.size_gb} GB)`}
                     </button>
                   )}
                 </div>

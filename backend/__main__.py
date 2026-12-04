@@ -30,6 +30,10 @@ def main():
         if base not in sys.path:
             sys.path.insert(0, base)
 
+    from services.ssl_bootstrap import configure_ssl_certificates
+
+    configure_ssl_certificates()
+
     import uvicorn
     from app import app  # noqa: F401 — ensure PyInstaller includes it
 

@@ -16,6 +16,10 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from services.ssl_bootstrap import configure_ssl_certificates
+
+configure_ssl_certificates()
+
 import database
 from database_factory import get_database_adapter, close_database_adapter
 from scheduler_factory import get_scheduler_adapter, stop_scheduler_adapter

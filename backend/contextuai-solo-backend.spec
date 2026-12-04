@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_submodules, collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs
 
-hiddenimports = ['uvicorn.logging', 'uvicorn.loops', 'uvicorn.loops.auto', 'uvicorn.protocols', 'uvicorn.protocols.http', 'uvicorn.protocols.http.auto', 'uvicorn.protocols.websockets', 'uvicorn.protocols.websockets.auto', 'uvicorn.lifespan', 'uvicorn.lifespan.on', 'sqlite3', 'aiosqlite', 'apscheduler', 'apscheduler.schedulers.background', 'apscheduler.jobstores.sqlalchemy', 'sqlalchemy', 'pydantic', 'pydantic_settings', 'anyio', 'anyio._backends', 'anyio._backends._asyncio', 'starlette', 'sse_starlette', 'httpx', 'httpx_sse', 'multipart']
+hiddenimports = ['uvicorn.logging', 'uvicorn.loops', 'uvicorn.loops.auto', 'uvicorn.protocols', 'uvicorn.protocols.http', 'uvicorn.protocols.http.auto', 'uvicorn.protocols.websockets', 'uvicorn.protocols.websockets.auto', 'uvicorn.lifespan', 'uvicorn.lifespan.on', 'sqlite3', 'aiosqlite', 'apscheduler', 'apscheduler.schedulers.background', 'apscheduler.jobstores.sqlalchemy', 'sqlalchemy', 'pydantic', 'pydantic_settings', 'anyio', 'anyio._backends', 'anyio._backends._asyncio', 'starlette', 'sse_starlette', 'httpx', 'httpx_sse', 'multipart', 'certifi']
 hiddenimports += collect_submodules('strands')
 hiddenimports += collect_submodules('strands_tools')
 hiddenimports += collect_submodules('mcp', filter=lambda name: not name.startswith('mcp.cli'))
@@ -30,6 +30,7 @@ a = Analysis(
         # all-MiniLM-L6-v2/, exactly where embedding_service._resolve_model_dir
         # looks in a frozen bundle.
         ('models/embedding/all-MiniLM-L6-v2', 'models/embedding/all-MiniLM-L6-v2'),
+        *collect_data_files('certifi'),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],

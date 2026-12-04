@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key>
+  <string>Vesper</string>
+  <key>CFBundleName</key>
+  <string>Vesper</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Vesper communicates with its local AI engine and optional local model servers (such as Ollama or MCP servers) on your machine.</string>
+</dict>
+</plist>
