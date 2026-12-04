@@ -26,6 +26,7 @@ import {
   ArrowUpDown,
   LayoutGrid,
   List,
+  Filter,
 } from "lucide-react";
 import {
   getCatalog,
@@ -92,6 +93,26 @@ const QUANT_TOOLTIPS: Record<string, string> = {
 };
 
 type Tab = "discover" | "installed" | "cloud";
+
+const PROVIDER_ALIASES: Record<string, string> = {
+  "alibaba qwen": "Qwen",
+  alibaba: "Qwen",
+  qwen: "Qwen",
+  mistral: "Mistral AI",
+  "mistral ai": "Mistral AI",
+  meta: "Meta",
+  "meta ai": "Meta",
+  google: "Google",
+  "google deepmind": "Google",
+  microsoft: "Microsoft",
+  deepseek: "DeepSeek",
+};
+
+function normalizeProviderLabel(provider?: string): string {
+  const trimmed = (provider ?? "").trim();
+  if (!trimmed) return "Other";
+  return PROVIDER_ALIASES[trimmed.toLowerCase()] ?? trimmed;
+}
 
 // ── RAM indicator ────────────────────────────────────────────────────────
 
@@ -1041,6 +1062,7 @@ export default function ModelsPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
+  const [activeProvider, setActiveProvider] = useState<string>("");
   type ModelSortBy = "recent" | "best_fit" | "size_asc" | "size_desc" | "params_desc" | "name";
   const [sortBy, setSortBy] = useState<ModelSortBy>(() => {
     try {
@@ -1334,14 +1356,28 @@ export default function ModelsPage() {
 
   // ── Filter catalog ─────────────────────────────────────────────────────
 
+  const providerOptions = Array.from(
+    catalog.reduce((map, m) => {
+      const label = normalizeProviderLabel(m.provider);
+      map.set(label, (map.get(label) ?? 0) + 1);
+      return map;
+    }, new Map<string, number>())
+  )
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+
+  const hasActiveFilters = Boolean(search || activeCategory || activeProvider);
+
   const filteredCatalog = catalog
     .filter((m) => {
       if (activeCategory && !m.categories.includes(activeCategory)) return false;
+      if (activeProvider && normalizeProviderLabel(m.provider) !== activeProvider) return false;
       if (search) {
         const q = search.toLowerCase();
         return (
           m.name.toLowerCase().includes(q) ||
           m.provider.toLowerCase().includes(q) ||
+          normalizeProviderLabel(m.provider).toLowerCase().includes(q) ||
           m.description.toLowerCase().includes(q) ||
           m.categories.some((c) => c.includes(q))
         );
@@ -1613,8 +1649,25 @@ export default function ModelsPage() {
                   </button>
                 ))}
               </div>
-              {/* Order By + M3 Grid / List View Toggle */}
-              <div className="ml-auto flex items-center gap-2">
+              {/* Provider + Order By + M3 Grid / List View Toggle */}
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-neutral-100/90 dark:bg-neutral-900 border border-neutral-200/75 dark:border-neutral-800 text-xs text-neutral-600 dark:text-neutral-300">
+                  <Filter className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+                  <span className="hidden sm:inline text-neutral-500">Provider</span>
+                  <select
+                    aria-label="Filter models by provider"
+                    value={activeProvider}
+                    onChange={(e) => setActiveProvider(e.target.value)}
+                    className="bg-transparent font-medium text-neutral-800 dark:text-neutral-200 focus:outline-none cursor-pointer"
+                  >
+                    <option value="">All Providers</option>
+                    {providerOptions.map((p) => (
+                      <option key={p.label} value={p.label}>
+                        {p.label} ({p.count})
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <label className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-neutral-100/90 dark:bg-neutral-900 border border-neutral-200/75 dark:border-neutral-800 text-xs text-neutral-600 dark:text-neutral-300">
                   <ArrowUpDown className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
                   <span className="hidden sm:inline text-neutral-500">Order by</span>
@@ -1666,7 +1719,7 @@ export default function ModelsPage() {
             </div>
 
             {/* SPEC-27: Best Model for Your Machine Hero Banner */}
-            {bestModel && !search && !activeCategory && (
+            {bestModel && !hasActiveFilters && (
               <div className="mb-6 p-4 m3-card-tonal flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
                 <div>
                   <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-primary-600 dark:text-primary-400 mb-1">
@@ -1717,7 +1770,7 @@ export default function ModelsPage() {
             )}
 
             {/* Recommended section */}
-            {recommendedModels.length > 0 && !search && !activeCategory && (
+            {recommendedModels.length > 0 && !hasActiveFilters && (
               <div className="mb-8">
                 <h2 className="flex items-center gap-2 text-sm font-semibold text-neutral-900 dark:text-white mb-3">
                   <Star className="w-4 h-4 text-primary-500" />
@@ -1756,15 +1809,28 @@ export default function ModelsPage() {
             {/* All models */}
             <div>
               <h2 className="text-sm font-semibold text-neutral-900 dark:text-white mb-3">
-                {search || activeCategory ? `Results (${filteredCatalog.length})` : "All Models"}
+                {hasActiveFilters ? `Results (${filteredCatalog.length})` : "All Models"}
               </h2>
-              {(search || activeCategory ? filteredCatalog : otherModels).length === 0 ? (
-                <div className="text-center py-12">
-                  <p className="text-sm text-neutral-500">No models found matching your search.</p>
+              {(hasActiveFilters ? filteredCatalog : otherModels).length === 0 ? (
+                <div className="text-center py-12 space-y-2">
+                  <p className="text-sm text-neutral-500">No models found matching your filters.</p>
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearch("");
+                        setActiveCategory(null);
+                        setActiveProvider("");
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full bg-primary-500/15 text-primary-700 dark:text-primary-300 hover:bg-primary-500/25 transition-colors"
+                    >
+                      Clear filters
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className={viewMode === "list" ? "space-y-2.5" : "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"}>
-                  {(search || activeCategory ? filteredCatalog : otherModels).map((m) =>
+                  {(hasActiveFilters ? filteredCatalog : otherModels).map((m) =>
                     viewMode === "list" ? (
                       <ModelListRow
                         key={m.id}
