@@ -101,21 +101,22 @@ Backend API returns camelCase (`messageType`, `messageId`, `sessionId`) while fr
 
 ## Release Process & CI
 
+- **Canonical Playbook**: Follow [`docs/RELEASE-PLAYBOOK.md`](docs/RELEASE-PLAYBOOK.md) for every production release (pre-release readiness, version PR, CI/DMG verification, auto-triggered release workflow, `latest.json` verification, and the post-release narrated walkthrough video in `docs/video-guides/vesper-vX.Y.Z-release-tour.mp4`).
 - **Feature/fix PRs do NOT cut releases**: Merging `feat:`, `fix:`, `docs:`, etc. into `main` triggers `.github/workflows/release.yml`, which intentionally skips (`should_release=false`).
 - **Strict trigger rule**: `.github/workflows/release.yml` only creates a tag, builds platform installers, and publishes a GitHub Release on `main` pushes whose squash-merge commit subject strictly matches:
   `^chore: release (v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?)( \(#[0-9]+\))?$`
   Non-numeric prereleases (such as `-beta.3`) break the Windows MSI bundler and are rejected.
-- **Exact 4 version files to bump in sync** (never edit `frontend/package-lock.json` or `frontend/src-tauri/Cargo.lock`):
+- **Exact 3 active version files to bump in sync** (never edit `frontend/package-lock.json` or `frontend/src-tauri/Cargo.lock`):
   1. `frontend/package.json` (`"version"`)
   2. `frontend/src-tauri/tauri.conf.json` (`"version"`) — checked by `release.yml`
   3. `frontend/src-tauri/Cargo.toml` (`version = "..."` under `[package]`) — checked by `release.yml`
-  4. `frontend/src-tauri/tauri.lite.conf.json` (`"version"`)
 - **Step-by-step release procedure**:
   1. Create branch `chore/release-vX.Y.Z` from updated `origin/main`.
-  2. Bump the 4 version files above to `X.Y.Z`.
+  2. Bump the 3 version files above to `X.Y.Z`.
   3. Commit (`chore: release vX.Y.Z`), push, and open a PR against `main` with the **exact PR title `chore: release vX.Y.Z`**.
-  4. Wait for all required `PR Checks` (`Build & Type Check`, `Backend Unit Tests (pytest)`, `Playwright E2E`) to pass.
+  4. Wait for all required `PR Checks` (`Build & Type Check`, `Backend Unit Tests (pytest)`, `Playwright E2E`) and `macOS Test DMG` to pass.
   5. After explicit user confirmation, **squash-merge** the PR (`gh pr merge <pr#> --squash`). Do **not** manually run `git tag`, `git push origin vX.Y.Z`, or `gh workflow run release.yml` — the squash-merge commit auto-triggers `release.yml`, which creates tag `vX.Y.Z` via the GitHub REST API, builds Windows/macOS/Linux installers, publishes the GitHub Release, and uploads `latest.json` (containing only platforms whose updater assets exist in `release-assets/`).
+  6. Produce and visually QA-verify the narrated release tour video (`docs/video-guides/vesper-vX.Y.Z-release-tour.mp4`) per [`docs/RELEASE-PLAYBOOK.md`](docs/RELEASE-PLAYBOOK.md).
 - **Rules**: Never commit directly to `main` or manually push tags.
 - **Living Model Catalog CI**: `.github/workflows/sync-model-catalog.yml` runs daily (`06:00 UTC`) and on `main` pushes touching `catalog/models.json`, `backend/scripts/sync_catalog_json.py`, or the workflow file, deploying to GitHub Pages (`https://contextuai.github.io/vesper/models.json`) via `actions/deploy-pages@v4`.
 
