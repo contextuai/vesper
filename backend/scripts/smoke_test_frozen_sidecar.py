@@ -1,6 +1,6 @@
 """Smoke-test a PyInstaller-frozen Vesper sidecar against live HTTPS endpoints.
 
-Launches the compiled ``contextuai-solo-backend`` binary inside a stripped
+Launches the compiled ``vesper-backend`` binary inside a stripped
 environment (deliberately omitting ``SSL_CERT_FILE``, ``REQUESTS_CA_BUNDLE``,
 and ``CURL_CA_BUNDLE``) to simulate a macOS/desktop GUI launch and verifies:
 1. ``POST /api/v1/local-models/catalog/refresh`` succeeds with ``source="remote"``.
@@ -252,7 +252,7 @@ def main() -> int:
     parser.add_argument(
         "--binary",
         required=True,
-        help="Path to the PyInstaller contextuai-solo-backend binary.",
+        help="Path to the PyInstaller vesper-backend binary.",
     )
     parser.add_argument(
         "--port",
