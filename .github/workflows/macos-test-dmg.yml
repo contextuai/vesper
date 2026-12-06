@@ -10,9 +10,10 @@ on:
       - "backend/services/hf_hub_discovery.py"
       - "backend/__main__.py"
       - "backend/app.py"
-      - "backend/contextuai-solo-backend.spec"
+      - "backend/vesper-backend.spec"
       - "backend/requirements.txt"
       - "backend/scripts/smoke_test_frozen_sidecar.py"
+      - "frontend/src-tauri/src/sidecar.rs"
       - "frontend/src-tauri/icons/**"
       - "frontend/src-tauri/Info.plist"
       - "frontend/src-tauri/tauri.conf.json"
@@ -70,19 +71,20 @@ jobs:
 
       - name: Build sidecar with PyInstaller
         working-directory: backend
-        run: pyinstaller contextuai-solo-backend.spec --distpath ../frontend/src-tauri/sidecar --workpath ./build --noconfirm
+        run: pyinstaller vesper-backend.spec --distpath ../frontend/src-tauri/sidecar --workpath ./build --noconfirm
 
       - name: Flatten sidecar output
         run: |
           SIDECAR_DIR="frontend/src-tauri/sidecar"
-          NESTED="$SIDECAR_DIR/contextuai-solo-backend"
+          NESTED="$SIDECAR_DIR/vesper-backend"
           if [ -d "$NESTED" ]; then
             TEMP_DIR="$SIDECAR_DIR/_pyinstaller_temp"
             mv "$NESTED" "$TEMP_DIR"
             mv "$TEMP_DIR"/* "$SIDECAR_DIR/"
             rmdir "$TEMP_DIR"
           fi
-          ls -la "$SIDECAR_DIR/contextuai-solo-backend"
+          chmod +x "$SIDECAR_DIR/vesper-backend"
+          ls -la "$SIDECAR_DIR/vesper-backend"
           if ! find "$SIDECAR_DIR" -type f -name "cacert.pem" | grep -q .; then
             echo "::error::certifi cacert.pem missing from PyInstaller sidecar bundle"
             exit 1
@@ -91,7 +93,7 @@ jobs:
       - name: Smoke-test frozen sidecar HTTPS (catalog & HuggingFace)
         run: |
           python backend/scripts/smoke_test_frozen_sidecar.py \
-            --binary frontend/src-tauri/sidecar/contextuai-solo-backend \
+            --binary frontend/src-tauri/sidecar/vesper-backend \
             --port 18749 \
             --model-id qwen2.5-0.5b
 
@@ -132,8 +134,11 @@ jobs:
         run: |
           APP_DIR="frontend/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Vesper.app"
           PLIST="$APP_DIR/Contents/Info.plist"
+          RES_DIR="$APP_DIR/Contents/Resources"
           test -f "$APP_DIR/Contents/MacOS/Vesper" || { echo "::error::Missing Contents/MacOS/Vesper"; exit 1; }
           test ! -e "$APP_DIR/Contents/MacOS/contextuai-solo" || { echo "::error::Unexpected Contents/MacOS/contextuai-solo"; exit 1; }
+          test -x "$RES_DIR/sidecar/vesper-backend" || { echo "::error::Missing or non-executable Resources/sidecar/vesper-backend"; exit 1; }
+          test ! -e "$RES_DIR/sidecar/contextuai-solo-backend" || { echo "::error::Unexpected Resources/sidecar/contextuai-solo-backend"; exit 1; }
           EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
           DISP_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$PLIST")
           LOC_NET_DESC=$(/usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" "$PLIST")

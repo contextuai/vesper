@@ -22,6 +22,7 @@ pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 "quit" => {
+                    crate::sidecar::stop_sidecar();
                     app.exit(0);
                 }
                 _ => {}

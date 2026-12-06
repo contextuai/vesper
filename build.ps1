@@ -28,7 +28,7 @@ try {
         exit 1
     }
 
-    $output = & .venv\Scripts\pyinstaller.exe contextuai-solo-backend.spec `
+    $output = & .venv\Scripts\pyinstaller.exe vesper-backend.spec `
         --distpath "$sidecar" `
         --workpath .\build `
         --noconfirm 2>&1
@@ -42,15 +42,16 @@ try {
     }
 
     # PyInstaller COLLECT outputs a subdirectory — flatten it
-    $nested = "$sidecar\contextuai-solo-backend"
+    $nested = "$sidecar\vesper-backend"
     if (Test-Path $nested) {
+        Remove-Item "$sidecar\vesper-backend.exe" -ErrorAction SilentlyContinue
         Remove-Item "$sidecar\contextuai-solo-backend.exe" -ErrorAction SilentlyContinue
         Remove-Item "$sidecar\_internal" -Recurse -ErrorAction SilentlyContinue
         Copy-Item "$nested\*" "$sidecar\" -Recurse -Force
         Remove-Item $nested -Recurse -Force
     }
 
-    $exe = "$sidecar\contextuai-solo-backend.exe"
+    $exe = "$sidecar\vesper-backend.exe"
     if (Test-Path $exe) {
         $size = [math]::Round((Get-Item $exe).Length / 1MB)
         Write-Host "  Sidecar built: $exe ($size MB)" -ForegroundColor Green

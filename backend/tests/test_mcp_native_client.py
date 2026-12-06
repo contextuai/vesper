@@ -19,7 +19,7 @@ def test_packaging_and_strands_removal():
     reqs = (backend_dir / "requirements.txt").read_text(encoding="utf-8")
     assert "mcp>=1.2.0" in reqs
 
-    spec = (backend_dir / "contextuai-solo-backend.spec").read_text(encoding="utf-8")
+    spec = (backend_dir / "vesper-backend.spec").read_text(encoding="utf-8")
     assert "collect_submodules('mcp'" in spec
     assert "mcp.cli" in spec
 
