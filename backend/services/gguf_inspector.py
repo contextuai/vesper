@@ -137,6 +137,29 @@ def _read_value(stream: BinaryIO, val_type: int) -> Any:
     raise ValueError(f"Unknown GGUF value type: {val_type}")
 
 
+def _extract_arch_int(
+    kv: Dict[str, Any],
+    arch: str,
+    suffix: str,
+    default: int = 0,
+) -> int:
+    """Extract a positive integer ``<arch>.<suffix>`` (or any ``*.<suffix>``) from GGUF KV."""
+    val = kv.get(f"{arch}.{suffix}")
+    if not (isinstance(val, int) and not isinstance(val, bool) and val > 0):
+        val = None
+        dot_suffix = f".{suffix}"
+        for k, v in kv.items():
+            if (
+                k.endswith(dot_suffix)
+                and isinstance(v, int)
+                and not isinstance(v, bool)
+                and v > 0
+            ):
+                val = v
+                break
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else default
+
+
 def inspect_gguf_stream(
     stream: BinaryIO,
     filename: Optional[str] = None,
@@ -172,14 +195,17 @@ def inspect_gguf_stream(
     name = str(kv.get("general.name") or "").strip()
     file_type = kv.get("general.file_type")
 
-    # Find context length: check <arch>.context_length or any *.context_length key
-    context_length = kv.get(f"{arch}.context_length")
-    if context_length is None:
-        for k, v in kv.items():
-            if k.endswith(".context_length") and isinstance(v, int) and v > 0:
-                context_length = v
-                break
-    context_length = int(context_length) if isinstance(context_length, int) and context_length > 0 else 4096
+    # Find context length and structural MoE metadata: check <arch>.* or any *.* key
+    context_length = _extract_arch_int(kv, arch, "context_length", default=4096)
+    block_count = _extract_arch_int(kv, arch, "block_count", default=0)
+    expert_count = _extract_arch_int(kv, arch, "expert_count", default=0)
+    expert_used_count = _extract_arch_int(kv, arch, "expert_used_count", default=0)
+    is_moe = bool(expert_count > 1)
+    active_param_ratio = (
+        round(min(1.0, (expert_used_count / expert_count) + 0.08), 3)
+        if is_moe and expert_used_count > 0
+        else 1.0
+    )
 
     chat_template = str(kv.get("tokenizer.chat_template") or "")
     tmpl_lower = chat_template.lower()
@@ -211,6 +237,11 @@ def inspect_gguf_stream(
         "file_type": file_type,
         "quantization": quantization,
         "context_length": context_length,
+        "block_count": block_count,
+        "expert_count": expert_count,
+        "expert_used_count": expert_used_count,
+        "is_moe": is_moe,
+        "active_param_ratio": active_param_ratio,
         "chat_template": chat_template,
         "supports_tools": supports_tools,
         "supports_thinking": supports_thinking,

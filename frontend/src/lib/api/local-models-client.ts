@@ -20,12 +20,72 @@ export interface ModelCategory {
   description: string;
 }
 
+export type RuntimeId = "llama-server" | "strata";
+export type DefaultRuntimeMode = "auto" | RuntimeId;
+
+export interface RuntimeCapabilities {
+  supports_arbitrary_gguf: boolean;
+  supports_vision_mmproj: boolean;
+  supports_gbnf_grammar: boolean;
+  supports_openai_tools: boolean;
+  supports_fim_completions: boolean;
+  supports_moe_expert_cache: boolean;
+  supports_slot_kv_cache: boolean;
+}
+
+export interface RuntimeCompatibility {
+  runtime_id: RuntimeId | string;
+  compatible: boolean;
+  recommended: boolean;
+  reason: string;
+  requires_repack?: boolean;
+}
+
+export interface ModelOffloadPlan {
+  is_moe: boolean;
+  active_gb: number;
+  mode: "full_gpu" | "moe_hybrid_cache" | "partial_gpu" | "cpu";
+  recommended_gpu_layers: number;
+  recommended_cpu_moe: boolean;
+  recommended_moe_cache_mib?: number | null;
+  recommended_moe_cache_cpu_share?: number | null;
+}
+
+export interface ModelProfile {
+  model_id: string;
+  model_path: string;
+  architecture: string;
+  quantization: string;
+  size_gb: number;
+  context_length: number;
+  block_count: number;
+  expert_count: number;
+  expert_used_count: number;
+  is_moe: boolean;
+  has_mmproj: boolean;
+  mmproj_path?: string | null;
+  strata_pack_dir?: string | null;
+  strata_config_path?: string | null;
+}
+
 export interface ModelFit {
   verdict: "fits_gpu" | "partial_offload" | "wont_fit";
   badge_label: string;
   estimated_tps: number;
   recommended_n_ctx: number;
   reason: string;
+  offload_plan?: ModelOffloadPlan;
+}
+
+export interface ModelCompatibilityResponse {
+  model_id: string;
+  is_moe?: boolean;
+  profile: ModelProfile;
+  compatibilities: RuntimeCompatibility[];
+  supported_runtimes?: string[];
+  selected_runtime: RuntimeId | string;
+  offload_plan?: ModelOffloadPlan | null;
+  fit?: ModelFit;
 }
 
 export interface HardwareProfile {
@@ -72,6 +132,10 @@ export interface CatalogModel {
   catalog_source?: string;
   ota_order?: number;
   fit?: ModelFit;
+  is_moe?: boolean;
+  supported_runtimes?: string[];
+  selected_runtime?: string;
+  runtime_compatibilities?: RuntimeCompatibility[];
 }
 
 export interface InstalledModel {
@@ -86,6 +150,10 @@ export interface InstalledModel {
   ram_required_gb: number | null;
   hf_repo?: string;
   modified_at: string;
+  is_moe?: boolean;
+  supported_runtimes?: string[];
+  selected_runtime?: string;
+  runtime_compatibilities?: RuntimeCompatibility[];
 }
 
 export interface DiskUsage {
@@ -282,6 +350,9 @@ export interface LoadedModelStatus {
   n_ctx_reduced?: boolean;
   supports_vision?: boolean;
   runtime_backend?: string | null;
+  active_runtime_id?: string | null;
+  active_runtime_name?: string | null;
+  offload_mode?: string | null;
 }
 
 const COMPUTE_BACKEND_LABELS: Record<string, string> = {
@@ -305,26 +376,10 @@ export async function getLoadedModel(): Promise<LoadedModelStatus> {
 
 // ── Download with SSE progress ─────────────────────────────────────────
 
-export async function downloadModel(
-  modelId: string,
-  onProgress: (progress: DownloadProgress) => void,
-  signal?: AbortSignal
+async function readSseProgressStream(
+  response: Response,
+  onProgress: (progress: DownloadProgress) => void
 ): Promise<void> {
-  const baseUrl = await getApiBaseUrl();
-  const url = `${baseUrl}${BASE}/download`;
-  const token = await getSidecarToken();
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) {
-    headers["X-ContextuAI-Token"] = token;
-  }
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ model_id: modelId }),
-    signal,
-  });
-
   if (!response.ok) {
     onProgress({ status: "error", detail: `HTTP ${response.status}` });
     return;
@@ -374,6 +429,29 @@ export async function downloadModel(
   }
 }
 
+export async function downloadModel(
+  modelId: string,
+  onProgress: (progress: DownloadProgress) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const baseUrl = await getApiBaseUrl();
+  const url = `${baseUrl}${BASE}/download`;
+  const token = await getSidecarToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) {
+    headers["X-ContextuAI-Token"] = token;
+  }
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ model_id: modelId }),
+    signal,
+  });
+
+  await readSseProgressStream(response, onProgress);
+}
+
 export async function getActiveDownloads(): Promise<{
   downloads: Record<string, DownloadProgress>;
 }> {
@@ -403,32 +481,57 @@ export interface BenchmarkResult {
   model_id: string;
   tokens_generated?: number;
   elapsed_seconds?: number;
+  elapsed_ms?: number;
   tokens_per_second: number;
+  prompt_tokens_per_second?: number | null;
+  ttft_ms?: number | null;
+  words_per_second?: number;
+  speed_label?: string;
+  load_time_ms?: number | null;
+  memory_rss_mb?: number | null;
+  timings_source?: "engine" | "wall_clock";
+  n_ctx?: number | null;
   context_window?: number;
   gpu_offload?: boolean;
+  gpu_active?: boolean;
+  active_runtime_id?: string | null;
+  active_runtime_name?: string | null;
+  offload_mode?: string | null;
 }
 
 /** Preload a local GGUF model into RAM/VRAM so first-token latency is instant (SPEC-09). */
 export async function preloadLocalModel(
-  modelId: string
-): Promise<{ status?: string; model_id?: string; context_window?: number }> {
+  modelId: string,
+  runtimeId?: RuntimeId
+): Promise<{
+  status?: string;
+  model_id?: string;
+  context_window?: number;
+  active_runtime_id?: string | null;
+  offload_mode?: string | null;
+}> {
   const clean = modelId.replace(/^local:/, "");
+  const body = runtimeId ? { runtime_id: runtimeId } : {};
   const { data } = await api.post<{
     status?: string;
     model_id?: string;
     context_window?: number;
-  }>(`${BASE}/${encodeURIComponent(clean)}/preload`, {});
+    active_runtime_id?: string | null;
+    offload_mode?: string | null;
+  }>(`${BASE}/${encodeURIComponent(clean)}/preload`, body);
   return data;
 }
 
 /** Run a quick 64-token warmup + speed benchmark on a local GGUF model (SPEC-15). */
 export async function benchmarkLocalModel(
-  modelId: string
+  modelId: string,
+  runtimeId?: RuntimeId
 ): Promise<BenchmarkResult> {
   const clean = modelId.replace(/^local:/, "");
+  const body = runtimeId ? { runtime_id: runtimeId } : {};
   const { data } = await api.post<BenchmarkResult>(
     `${BASE}/${encodeURIComponent(clean)}/benchmark`,
-    {}
+    body
   );
   return data;
 }
@@ -448,8 +551,67 @@ export interface RuntimeStatus {
   last_error?: string | null;
 }
 
+export interface ManagedRuntimeInfo extends RuntimeStatus {
+  runtime_id: RuntimeId | string;
+  display_name: string;
+  license: string;
+  capabilities?: RuntimeCapabilities;
+  installable?: boolean;
+}
+
+export interface RuntimesOverviewResponse {
+  runtimes: ManagedRuntimeInfo[];
+  default_runtime: DefaultRuntimeMode;
+  model_runtime_overrides: Record<string, RuntimeId | "auto" | string>;
+  active_runtime_id?: RuntimeId | string | null;
+}
+
+function normalizeRuntimesOverview(raw: RuntimesOverviewResponse | {
+  runtimes: ManagedRuntimeInfo[] | Record<string, ManagedRuntimeInfo>;
+  default_runtime?: DefaultRuntimeMode;
+  model_runtime_overrides?: Record<string, string>;
+  active_runtime_id?: string | null;
+}): RuntimesOverviewResponse {
+  const runtimesList = Array.isArray(raw.runtimes)
+    ? raw.runtimes
+    : Object.values(raw.runtimes ?? {});
+  return {
+    runtimes: runtimesList,
+    default_runtime: raw.default_runtime ?? "auto",
+    model_runtime_overrides: raw.model_runtime_overrides ?? {},
+    active_runtime_id: raw.active_runtime_id ?? null,
+  };
+}
+
 export async function getRuntimeStatus(): Promise<RuntimeStatus> {
   const { data } = await api.get<RuntimeStatus>(`${BASE}/runtime/status`);
+  return data;
+}
+
+export async function getManagedRuntimes(): Promise<RuntimesOverviewResponse> {
+  const { data } = await api.get<RuntimesOverviewResponse>(`${BASE}/runtimes`);
+  return normalizeRuntimesOverview(data);
+}
+
+export async function updateRuntimeConfig(payload: {
+  default_runtime?: DefaultRuntimeMode;
+  model_id?: string;
+  runtime_id?: RuntimeId | "auto";
+}): Promise<RuntimesOverviewResponse> {
+  const { data } = await api.post<RuntimesOverviewResponse>(
+    `${BASE}/runtimes/config`,
+    payload
+  );
+  return normalizeRuntimesOverview(data);
+}
+
+export async function getModelRuntimeCompatibility(
+  modelId: string
+): Promise<ModelCompatibilityResponse> {
+  const clean = modelId.replace(/^local:/, "");
+  const { data } = await api.get<ModelCompatibilityResponse>(
+    `${BASE}/${encodeURIComponent(clean)}/compatibility`
+  );
   return data;
 }
 
@@ -461,52 +623,29 @@ export async function unloadLocalModel(): Promise<{ status: string }> {
 export async function installRuntime(
   backend: string | undefined,
   onProgress: (progress: DownloadProgress) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  runtimeId?: RuntimeId
 ): Promise<void> {
   const baseUrl = await getApiBaseUrl();
   const url = `${baseUrl}${BASE}/runtime/install`;
+  const token = await getSidecarToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) {
+    headers["X-ContextuAI-Token"] = token;
+  }
+
+  const bodyPayload: { backend?: string; runtime_id?: RuntimeId } = {};
+  if (backend) bodyPayload.backend = backend;
+  if (runtimeId) bodyPayload.runtime_id = runtimeId;
 
   const response = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(backend ? { backend } : {}),
+    headers,
+    body: JSON.stringify(bodyPayload),
     signal,
   });
 
-  if (!response.ok) {
-    onProgress({ status: "error", detail: `HTTP ${response.status}` });
-    return;
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) {
-    onProgress({ status: "error", detail: "No response body" });
-    return;
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("data: ")) {
-        try {
-          const parsed = JSON.parse(trimmed.substring(6)) as DownloadProgress;
-          onProgress(parsed);
-        } catch {
-          // skip malformed lines
-        }
-      }
-    }
-  }
+  await readSseProgressStream(response, onProgress);
 }
 
 /** Refresh curated catalog from OTA manifest cache (SPEC-34). */
