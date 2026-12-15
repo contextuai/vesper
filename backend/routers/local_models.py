@@ -142,18 +142,22 @@ def _enrich_model_runtime_fields(
     item: Dict,
     hw: Dict,
     model_path: Optional[str] = None,
+    catalog_entry: Optional[Dict] = None,
 ) -> Dict:
     from services.runtime_registry import runtime_registry
 
     model_id = str(item.get("id") or "")
+    effective_catalog = catalog_entry if catalog_entry is not None else item
     profile = runtime_registry.inspect_model_profile(
         model_id=model_id,
         model_path=model_path,
-        catalog_entry=item,
+        catalog_entry=effective_catalog,
     )
-    compat_map = runtime_registry.get_model_compatibility(profile, catalog_entry=item)
+    compat_map = runtime_registry.get_model_compatibility(
+        profile, catalog_entry=effective_catalog
+    )
     supported = [rid for rid, c in compat_map.items() if c.compatible]
-    selected_rt = _resolve_selected_runtime_safe(model_id, profile, item, hw)
+    selected_rt = _resolve_selected_runtime_safe(model_id, profile, effective_catalog, hw)
 
     item["is_moe"] = bool(profile.is_moe)
     item["supported_runtimes"] = supported
@@ -417,13 +421,12 @@ async def list_installed_models():
     hw = get_hardware_profile()
     for item in models:
         cat_entry = get_model(item.get("id") or "")
-        merged_cat = dict(cat_entry) if cat_entry else dict(item)
-        _enrich_model_runtime_fields(item, hw, model_path=item.get("path"))
-        if cat_entry and item.get("is_moe") is False:
-            # Re-evaluate with catalog metadata if header didn't carry MoE keys
-            _enrich_model_runtime_fields(merged_cat, hw, model_path=item.get("path"))
-            for key in ("is_moe", "supported_runtimes", "selected_runtime", "runtime_compatibilities"):
-                item[key] = merged_cat[key]
+        _enrich_model_runtime_fields(
+            item,
+            hw,
+            model_path=item.get("path"),
+            catalog_entry=cat_entry,
+        )
     disk = model_manager.get_disk_usage()
     return {
         "models": models,

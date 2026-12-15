@@ -607,8 +607,8 @@ class LocalModelService:
                     "moe_hybrid_cache",
                 ))
                 rec_layers = int(offload_plan.get("recommended_gpu_layers") or 0)
-                if rec_layers > 0:
-                    raw_attempts.append((n_ctx, n_batch, rec_layers, True, False, None, None, "partial_gpu"))
+                fallback_layers = rec_layers if rec_layers > 0 else max(1, block_count // 2)
+                raw_attempts.append((n_ctx, n_batch, fallback_layers, True, False, None, None, "partial_gpu"))
             elif gpu_layers != 0 and block_count > 0 and plan_mode == "partial_gpu":
                 rec_layers = int(offload_plan.get("recommended_gpu_layers") or 0)
                 if explicit_gpu_pin:

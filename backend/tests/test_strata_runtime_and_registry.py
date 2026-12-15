@@ -151,6 +151,21 @@ def test_strata_manifest_spec_and_asset_selection(monkeypatch):
     lin_cuda = strata_manifest.get_strata_runtime_spec("linux", "x86_64", "cuda")
     assert strata_manifest.select_release_asset(assets, lin_cuda)["name"] == "strata-linux-x86_64-cpu.tar.gz"
 
+    # Real Niko1221/Strata release layout: prefer strata-control CLI over GUI installers & helper packs
+    real_release_assets = [
+        {"name": "Strata-0.2.31-macos-arm64.dmg", "browser_download_url": "https://example/Strata.dmg"},
+        {"name": "Strata-0.2.31-linux-x86_64.AppImage", "browser_download_url": "https://example/Strata.AppImage"},
+        {"name": "Strata-0.2.31-windows-x64-setup.exe", "browser_download_url": "https://example/Strata-setup.exe"},
+        {"name": "Strata.app.tar.gz", "browser_download_url": "https://example/Strata.app.tar.gz"},
+        {"name": "strata-q4-lite-0.1.79-macos-arm64-metal.tar.gz", "browser_download_url": "https://example/q4-lite.tar.gz"},
+        {"name": "strata-control-0.1.80-macos-arm64.tar.gz", "browser_download_url": "https://example/control-mac.tar.gz"},
+        {"name": "strata-control-0.1.80-linux-x86_64.tar.gz", "browser_download_url": "https://example/control-lin.tar.gz"},
+        {"name": "strata-control-0.1.80-windows-x86_64.zip", "browser_download_url": "https://example/control-win.zip"},
+    ]
+    assert strata_manifest.select_release_asset(real_release_assets, mac_metal)["name"] == "strata-control-0.1.80-macos-arm64.tar.gz"
+    assert strata_manifest.select_release_asset(real_release_assets, lin_cuda)["name"] == "strata-control-0.1.80-linux-x86_64.tar.gz"
+    assert strata_manifest.select_release_asset(real_release_assets, win_cuda)["name"] == "strata-control-0.1.80-windows-x86_64.zip"
+
 
 # ---------------------------------------------------------------------------
 # 2. StrataRuntimeManager Discovery, Security Guards & Installer

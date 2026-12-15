@@ -523,7 +523,7 @@ class LlamaRuntimeManager(InferenceRuntime):
                 [key, "--help"],
                 capture_output=True,
                 text=True,
-                timeout=2.0,
+                timeout=5.0,
             )
             if res.returncode == 0:
                 output = f"{res.stdout or ''}\n{res.stderr or ''}"
@@ -593,7 +593,7 @@ class LlamaRuntimeManager(InferenceRuntime):
         else:
             resolved_parallel = max(1, int(parallel))
 
-        supported_flags = self._probe_supported_flags(binary)
+        supported_flags = await asyncio.to_thread(self._probe_supported_flags, binary)
 
         cmd: List[str] = [
             str(binary),

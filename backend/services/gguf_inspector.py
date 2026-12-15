@@ -74,7 +74,7 @@ _FILE_TYPE_TO_QUANT = {
 }
 
 _QUANT_REGEX = re.compile(
-    r"(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|BF16|F16|F32)",
+    r"(MXFP4|NVFP4|IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|BF16|FP16|FP8|F16|F32)",
     re.IGNORECASE,
 )
 
@@ -256,7 +256,7 @@ def inspect_gguf_bytes(data: bytes, filename: Optional[str] = None) -> Dict[str,
 
 _SHARD_SUFFIX_RE = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
 _TRAILING_QUANT_RE = re.compile(
-    r"[-_.](?:UD[-_])?(?:IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|Q[2-8]|BF16|F16|F32)$",
+    r"[-_.](?:UD[-_])?(?:MXFP4|NVFP4|IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|Q[2-8]|BF16|FP16|FP8|F16|F32)$",
     re.IGNORECASE,
 )
 _VENDOR_PREFIXES_NORM = ("google-", "meta-llama-", "microsoft-", "qwen-", "mistralai-")

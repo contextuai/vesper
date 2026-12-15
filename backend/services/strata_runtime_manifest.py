@@ -26,6 +26,20 @@ _SKIP_EXTENSIONS = (
     ".md",
     ".json",
     ".dsym",
+    ".dmg",
+    ".appimage",
+    ".pkg",
+    ".msi",
+    ".sh",
+    ".ps1",
+)
+
+_SKIP_NAME_PATTERNS = (
+    "-setup.exe",
+    "setup.exe",
+    ".app.tar.gz",
+    "strata-q4-lite",
+    "strata-feed",
 )
 
 _ARCHIVE_EXTENSIONS = (".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar", ".zip")
@@ -183,7 +197,12 @@ def select_release_asset(
             continue
 
         low = name.lower()
-        if any(low.endswith(ext) for ext in _SKIP_EXTENSIONS) or "sha256" in low or "checksum" in low:
+        if (
+            any(low.endswith(ext) for ext in _SKIP_EXTENSIONS)
+            or any(pat in low for pat in _SKIP_NAME_PATTERNS)
+            or "sha256" in low
+            or "checksum" in low
+        ):
             continue
 
         # Must match target OS and must not explicitly target a different OS
@@ -208,7 +227,10 @@ def select_release_asset(
         elif target_os == "darwin" and target_arch == "arm64" and "universal" in low:
             score += 5
 
-        if backend_tokens and _contains_any(low, backend_tokens):
+        if "strata-control" in low:
+            # Official Strata Terminal CLI control archive (fetches matching GPU engine on demand)
+            score += 25
+        elif backend_tokens and _contains_any(low, backend_tokens):
             score += 20
         elif target_backend == "cpu" and not _contains_any(low, conflicting_backends):
             # Generic binary with no backend tag works as CPU build

@@ -136,6 +136,10 @@ def test_gguf_inspector_clamps_active_param_ratio():
     assert meta["is_moe"] is True
     assert meta["active_param_ratio"] == 1.0
 
+    # Filename fallback recognizes MXFP4 / NVFP4 / FP8 quant tags
+    mxfp4_meta = inspect_gguf_bytes(raw, filename="gpt-oss-20b-MXFP4.gguf")
+    assert mxfp4_meta["quantization"] == "MXFP4"
+
 
 # ---------------------------------------------------------------------------
 # 2. Fit Engine: Dense vs MoE & Offload Plans

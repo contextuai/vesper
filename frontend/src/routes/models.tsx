@@ -854,7 +854,7 @@ function InstalledRow({
           onClick={() => onBenchmark(model.id, selectedRuntime)}
           disabled={benchmarking}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-neutral-800 transition-colors disabled:opacity-50"
-          title="Run 64-token speed benchmark on your hardware"
+          title="Run quick speed benchmark on your hardware"
         >
           {benchmarking ? (
             <Loader2 className="w-3.5 h-3.5 animate-spin text-primary-500" />
