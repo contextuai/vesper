@@ -10,18 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import hashlib
 import logging
 import os
+import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
-import tarfile
 import threading
 import time
-import zipfile
 from collections import deque
 from pathlib import Path
 from typing import Any, AsyncGenerator, Deque, Dict, List, Optional, Tuple
@@ -29,11 +26,32 @@ from typing import Any, AsyncGenerator, Deque, Dict, List, Optional, Tuple
 import httpx
 
 from services.llama_runtime_manifest import get_runtime_spec, get_runtime_tag
+from services.runtime_base import (
+    InferenceRuntime,
+    ModelProfile,
+    RuntimeCapabilities,
+    RuntimeCompatibility,
+    RuntimeLaunchConfig,
+    compute_sha256,
+    pick_free_port,
+    safe_extract_archive,
+    safe_extract_tar,
+    safe_extract_zip,
+)
 
 logger = logging.getLogger(__name__)
 
 _BINARY_NAME = "llama-server.exe" if sys.platform == "win32" else "llama-server"
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_LLAMA_CAPABILITIES = RuntimeCapabilities(
+    supports_arbitrary_gguf=True,
+    supports_vision_mmproj=True,
+    supports_gbnf_grammar=True,
+    supports_openai_tools=True,
+    supports_fim_completions=True,
+    supports_moe_expert_cache=True,
+    supports_slot_kv_cache=True,
+)
 
 
 def _binary_candidates() -> Tuple[str, ...]:
@@ -42,7 +60,7 @@ def _binary_candidates() -> Tuple[str, ...]:
     return ("llama-server", "llama-server.exe")
 
 
-class LlamaRuntimeManager:
+class LlamaRuntimeManager(InferenceRuntime):
     """Discover, download, and manage the lifecycle of ``llama-server``."""
 
     def __init__(self) -> None:
@@ -53,11 +71,28 @@ class LlamaRuntimeManager:
         self._last_error: Optional[str] = None
         self._active_binary: Optional[Path] = None
         self._active_backend: Optional[str] = None
+        self._flag_cache: Dict[str, set[str]] = {}
         atexit.register(self.stop_sync)
 
     # ------------------------------------------------------------------
     # Properties & helpers
     # ------------------------------------------------------------------
+
+    @property
+    def runtime_id(self) -> str:
+        return "llama-server"
+
+    @property
+    def display_name(self) -> str:
+        return "llama-server (llama.cpp)"
+
+    @property
+    def license_name(self) -> str:
+        return "MIT"
+
+    @property
+    def capabilities(self) -> RuntimeCapabilities:
+        return _LLAMA_CAPABILITIES
 
     @property
     def is_running(self) -> bool:
@@ -194,6 +229,11 @@ class LlamaRuntimeManager:
             pass
 
         return {
+            "runtime_id": self.runtime_id,
+            "display_name": self.display_name,
+            "license": self.license_name,
+            "capabilities": self.capabilities.to_dict(),
+            "installable": True,
             "available": binary is not None,
             "binary_path": str(binary) if binary else None,
             "tag": spec["tag"] if spec else get_runtime_tag(),
@@ -209,87 +249,51 @@ class LlamaRuntimeManager:
             "last_error": self._last_error,
         }
 
+    def check_model_compatibility(
+        self,
+        profile: ModelProfile,
+        catalog_entry: Optional[Dict[str, Any]] = None,
+    ) -> RuntimeCompatibility:
+        """Assess whether ``profile`` can run on ``llama-server``."""
+        is_gguf = str(profile.model_path or "").strip().lower().endswith(".gguf")
+        if not is_gguf:
+            return RuntimeCompatibility(
+                runtime_id=self.runtime_id,
+                compatible=False,
+                recommended=False,
+                reason="llama-server requires a standard .gguf model file.",
+                requires_repack=False,
+            )
+
+        recommended = not bool(profile.strata_config_path)
+        reason = (
+            "Universal GGUF runtime (supports dense, MoE hybrid cache, vision, and grammar)."
+            if recommended
+            else "Compatible GGUF fallback; Strata pack detected so Strata is recommended when installed."
+        )
+        return RuntimeCompatibility(
+            runtime_id=self.runtime_id,
+            compatible=True,
+            recommended=recommended,
+            reason=reason,
+            requires_repack=False,
+        )
+
     # ------------------------------------------------------------------
     # Safe archive extraction & permissions
     # ------------------------------------------------------------------
 
     @staticmethod
     def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
-        dest_resolved = dest_dir.resolve()
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            for info in zf.infolist():
-                member_name = info.filename
-                if not member_name or member_name.startswith(("/", "\\")):
-                    raise ValueError(f"Unsafe zip member path: {member_name!r}")
-                target = (dest_resolved / member_name).resolve()
-                if not target.is_relative_to(dest_resolved):
-                    raise ValueError(f"Zip-slip path traversal blocked: {member_name!r}")
-                # Reject symlinks inside zip (POSIX symlink mode 0o120000)
-                unix_mode = (info.external_attr >> 16) & 0o170000
-                if unix_mode == 0o120000:
-                    raise ValueError(f"Symlink in zip archive blocked: {member_name!r}")
-                if info.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info, "r") as src, open(target, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
+        safe_extract_zip(archive_path, dest_dir)
 
     @staticmethod
     def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
-        dest_resolved = dest_dir.resolve()
-        with tarfile.open(archive_path, "r:*") as tf:
-            for member in tf.getmembers():
-                name = member.name
-                if not name or name.startswith(("/", "\\")):
-                    raise ValueError(f"Unsafe tar member path: {name!r}")
-                target = (dest_resolved / name).resolve()
-                if not target.is_relative_to(dest_resolved):
-                    raise ValueError(f"Tar-slip path traversal blocked: {name!r}")
-
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                elif member.isfile():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    src = tf.extractfile(member)
-                    if src is not None:
-                        with src, open(target, "wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                elif member.issym():
-                    linkname = member.linkname
-                    if not linkname or linkname.startswith(("/", "\\")):
-                        raise ValueError(f"Unsafe tar symlink target: {linkname!r}")
-                    link_target = (target.parent / linkname).resolve()
-                    if not link_target.is_relative_to(dest_resolved):
-                        raise ValueError(f"Tar-slip symlink traversal blocked: {name!r} -> {linkname!r}")
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.exists() or target.is_symlink():
-                        target.unlink()
-                    os.symlink(linkname, target)
-                elif member.islnk():
-                    linkname = member.linkname
-                    if not linkname or linkname.startswith(("/", "\\")):
-                        raise ValueError(f"Unsafe tar hardlink target: {linkname!r}")
-                    link_target = (dest_resolved / linkname).resolve()
-                    if not link_target.is_relative_to(dest_resolved):
-                        raise ValueError(f"Tar-slip hardlink traversal blocked: {name!r} -> {linkname!r}")
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.exists() or target.is_symlink():
-                        target.unlink()
-                    if link_target.exists():
-                        os.link(link_target, target)
-                else:
-                    raise ValueError(f"Unsupported special file in tar archive: {name!r}")
+        safe_extract_tar(archive_path, dest_dir)
 
     @classmethod
     def _extract_archive(cls, archive_path: Path, dest_dir: Path) -> None:
-        lower = archive_path.name.lower()
-        if lower.endswith(".zip"):
-            cls._safe_extract_zip(archive_path, dest_dir)
-        elif lower.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")):
-            cls._safe_extract_tar(archive_path, dest_dir)
-        else:
-            raise ValueError(f"Unsupported archive format: {archive_path.name}")
+        safe_extract_archive(archive_path, dest_dir)
 
     @staticmethod
     def _ensure_posix_executable(root: Path) -> None:
@@ -308,14 +312,7 @@ class LlamaRuntimeManager:
 
     @staticmethod
     def _compute_sha256(path: Path) -> str:
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            while True:
-                chunk = f.read(1024 * 1024)
-                if not chunk:
-                    break
-                h.update(chunk)
-        return h.hexdigest().lower()
+        return compute_sha256(path)
 
     # ------------------------------------------------------------------
     # On-demand runtime installer (SSE progress async generator)
@@ -511,9 +508,32 @@ class LlamaRuntimeManager:
 
     @staticmethod
     def _pick_free_port() -> int:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            return int(s.getsockname()[1])
+        return pick_free_port()
+
+    def _probe_supported_flags(self, binary: Path) -> set[str]:
+        """Probe long CLI flags supported by ``binary`` via ``--help`` (cached by path)."""
+        key = str(binary)
+        cached = self._flag_cache.get(key)
+        if cached is not None:
+            return cached
+
+        flags: set[str] = set()
+        try:
+            res = subprocess.run(
+                [key, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            if res.returncode == 0:
+                output = f"{res.stdout or ''}\n{res.stderr or ''}"
+                flags = set(re.findall(r"--[a-z0-9][a-z0-9-]*", output))
+        except Exception as exc:
+            logger.debug("Failed to probe CLI flags for %s: %s", key, exc)
+            flags = set()
+
+        self._flag_cache[key] = flags
+        return flags
 
     def _drain_stderr(self, pipe) -> None:
         try:
@@ -540,6 +560,16 @@ class LlamaRuntimeManager:
         n_gpu_layers: int,
         mmproj_path: Optional[str] = None,
         flash_attn: bool = True,
+        n_threads_batch: Optional[int] = None,
+        n_ubatch: Optional[int] = None,
+        parallel: Optional[int] = None,
+        cpu_moe: bool = False,
+        n_cpu_moe: Optional[int] = None,
+        moe_cache_mib: Optional[int] = None,
+        moe_cache_cpu_share: Optional[float] = None,
+        use_fit: bool = False,
+        slot_save_path: Optional[str] = None,
+        extra_args: Optional[List[str]] = None,
     ) -> str:
         """Spawn ``llama-server`` on an ephemeral loopback port and wait until healthy."""
         binary = self.find_binary()
@@ -554,6 +584,16 @@ class LlamaRuntimeManager:
 
         port = self._pick_free_port()
         ngl = 999 if int(n_gpu_layers) < 0 else int(n_gpu_layers)
+
+        if parallel is None:
+            try:
+                resolved_parallel = max(1, int(os.getenv("VESPER_LLAMA_PARALLEL", "1")))
+            except ValueError:
+                resolved_parallel = 1
+        else:
+            resolved_parallel = max(1, int(parallel))
+
+        supported_flags = await asyncio.to_thread(self._probe_supported_flags, binary)
 
         cmd: List[str] = [
             str(binary),
@@ -572,7 +612,7 @@ class LlamaRuntimeManager:
             "--batch-size",
             str(int(n_batch)),
             "--parallel",
-            "2",
+            str(resolved_parallel),
             "--jinja",
             "--no-webui",
             "--cache-type-k",
@@ -584,10 +624,41 @@ class LlamaRuntimeManager:
         if flash_attn and ngl != 0:
             cmd.extend(["--flash-attn", "on"])
 
+        if n_threads_batch is not None and int(n_threads_batch) > 0 and "--threads-batch" in supported_flags:
+            cmd.extend(["--threads-batch", str(int(n_threads_batch))])
+
+        if n_ubatch is not None and int(n_ubatch) > 0 and "--ubatch-size" in supported_flags:
+            cmd.extend(["--ubatch-size", str(int(n_ubatch))])
+
+        if cpu_moe and "--cpu-moe" in supported_flags:
+            cmd.append("--cpu-moe")
+
+        if n_cpu_moe is not None and int(n_cpu_moe) > 0 and "--n-cpu-moe" in supported_flags:
+            cmd.extend(["--n-cpu-moe", str(int(n_cpu_moe))])
+
+        if moe_cache_mib is not None and int(moe_cache_mib) > 0 and "--moe-cache-mib" in supported_flags:
+            cmd.extend(["--moe-cache-mib", str(int(moe_cache_mib))])
+
+        if (
+            moe_cache_cpu_share is not None
+            and float(moe_cache_cpu_share) > 0
+            and "--moe-cache-cpu-share" in supported_flags
+        ):
+            cmd.extend(["--moe-cache-cpu-share", str(float(moe_cache_cpu_share))])
+
+        if use_fit and "--fit" in supported_flags:
+            cmd.extend(["--fit", "on"])
+
+        if slot_save_path and str(slot_save_path).strip() and "--slot-save-path" in supported_flags:
+            cmd.extend(["--slot-save-path", str(slot_save_path).strip()])
+
         if mmproj_path:
             cmd.extend(["--mmproj", str(mmproj_path)])
             if ngl == 0:
                 cmd.append("--no-mmproj-offload")
+
+        if extra_args:
+            cmd.extend(str(a) for a in extra_args)
 
         env = os.environ.copy()
         bin_dir = str(binary.parent)
@@ -695,6 +766,28 @@ class LlamaRuntimeManager:
         self._last_error = msg
         self.stop_sync()
         raise RuntimeError(msg)
+
+    async def start_with_config(self, config: RuntimeLaunchConfig) -> str:
+        """Launch ``llama-server`` using a unified ``RuntimeLaunchConfig``."""
+        return await self.start(
+            model_path=config.model_path,
+            n_ctx=config.n_ctx,
+            n_batch=config.n_batch,
+            n_threads=config.n_threads,
+            n_gpu_layers=config.n_gpu_layers,
+            mmproj_path=config.mmproj_path,
+            flash_attn=config.flash_attn,
+            n_threads_batch=config.n_threads_batch,
+            n_ubatch=config.n_ubatch,
+            parallel=config.parallel,
+            cpu_moe=config.cpu_moe,
+            n_cpu_moe=config.n_cpu_moe,
+            moe_cache_mib=config.moe_cache_mib,
+            moe_cache_cpu_share=config.moe_cache_cpu_share,
+            use_fit=config.use_fit,
+            slot_save_path=config.slot_save_path,
+            extra_args=config.extra_args,
+        )
 
     def stop_sync(self) -> None:
         """Synchronously terminate and reap the managed ``llama-server`` subprocess."""

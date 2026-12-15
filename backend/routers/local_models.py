@@ -77,6 +77,93 @@ class ServerConfigRequest(BaseModel):
 
 class RuntimeInstallRequest(BaseModel):
     backend: Optional[str] = None
+    runtime_id: Optional[str] = None
+
+
+class RuntimeConfigRequest(BaseModel):
+    model_config = {"protected_namespaces": ()}
+    default_runtime: Optional[str] = None
+    model_id: Optional[str] = None
+    runtime_id: Optional[str] = None
+
+
+class ModelRuntimeActionRequest(BaseModel):
+    runtime_id: Optional[str] = None
+
+
+def _resolve_model_entry_and_path(model_id: str):
+    """Locate catalog entry and/or installed file path for ``model_id`` without blind fallback."""
+    clean_id = str(model_id or "").strip()
+    if clean_id.lower().startswith("local:"):
+        clean_id = clean_id[len("local:"):]
+
+    catalog_entry = get_model(clean_id) or get_model(model_id)
+    model_path = model_manager.get_model_path(clean_id)
+    if not model_path:
+        clean_low = clean_id.lower()
+        for inst in model_manager.list_installed():
+            inst_id = str(inst.get("id") or "").lower()
+            inst_fn = str(inst.get("filename") or "").lower()
+            inst_stem = Path(inst_fn).stem.lower() if inst_fn else ""
+            if clean_low in (inst_id, inst_fn, inst_stem, f"custom-{inst_stem}"):
+                model_path = inst.get("path")
+                if not catalog_entry and inst_id:
+                    catalog_entry = get_model(inst_id)
+                break
+    return clean_id, catalog_entry, model_path
+
+
+def _resolve_selected_runtime_safe(
+    model_id: str,
+    profile,
+    catalog_entry: Optional[Dict],
+    hw: Dict,
+) -> str:
+    from services.runtime_base import RuntimeCompatibilityError
+    from services.runtime_registry import runtime_registry
+
+    try:
+        selected_rt, _, _ = runtime_registry.resolve_runtime_for_model(
+            model_id=model_id,
+            profile=profile,
+            catalog_entry=catalog_entry,
+            hardware_profile=hw,
+        )
+        return selected_rt
+    except RuntimeError:
+        pinned = runtime_registry.get_model_runtime_override(model_id)
+        selected = pinned or runtime_registry.get_default_runtime()
+        return "llama-server" if selected == "auto" else selected
+    except RuntimeCompatibilityError:
+        return "llama-server"
+
+
+def _enrich_model_runtime_fields(
+    item: Dict,
+    hw: Dict,
+    model_path: Optional[str] = None,
+    catalog_entry: Optional[Dict] = None,
+) -> Dict:
+    from services.runtime_registry import runtime_registry
+
+    model_id = str(item.get("id") or "")
+    effective_catalog = catalog_entry if catalog_entry is not None else item
+    profile = runtime_registry.inspect_model_profile(
+        model_id=model_id,
+        model_path=model_path,
+        catalog_entry=effective_catalog,
+    )
+    compat_map = runtime_registry.get_model_compatibility(
+        profile, catalog_entry=effective_catalog
+    )
+    supported = [rid for rid, c in compat_map.items() if c.compatible]
+    selected_rt = _resolve_selected_runtime_safe(model_id, profile, effective_catalog, hw)
+
+    item["is_moe"] = bool(profile.is_moe)
+    item["supported_runtimes"] = supported
+    item["selected_runtime"] = selected_rt
+    item["runtime_compatibilities"] = [c.to_dict() for c in compat_map.values()]
+    return item
 
 
 _DEFAULT_V1_ENDPOINT_BASE = "http://127.0.0.1:18741/v1"
@@ -241,6 +328,7 @@ async def get_model_catalog(
         item["installed"] = model_manager.is_installed(item["id"])
         item["is_recommended"] = item["id"] in rec_ids
         item["fit"] = classify_model_fit(item, hw)
+        _enrich_model_runtime_fields(item, hw)
         models.append(item)
 
     models = sort_catalog_models(models, sort_by=sort)
@@ -330,6 +418,15 @@ async def hf_repo_files_endpoint(
 async def list_installed_models():
     """List all locally downloaded GGUF models."""
     models = model_manager.list_installed()
+    hw = get_hardware_profile()
+    for item in models:
+        cat_entry = get_model(item.get("id") or "")
+        _enrich_model_runtime_fields(
+            item,
+            hw,
+            model_path=item.get("path"),
+            catalog_entry=cat_entry,
+        )
     disk = model_manager.get_disk_usage()
     return {
         "models": models,
@@ -456,26 +553,89 @@ async def get_active_downloads():
     return {"downloads": model_manager.get_active_downloads()}
 
 
+@router.get("/{model_id}/compatibility")
+async def get_model_runtime_compatibility(model_id: str):
+    """Inspect model profile, per-runtime compatibility, selected runtime, and offload_plan."""
+    from services.runtime_registry import runtime_registry
+
+    clean_id, catalog_entry, model_path = _resolve_model_entry_and_path(model_id)
+    if not catalog_entry and not model_path:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
+
+    hw = get_hardware_profile()
+    profile = runtime_registry.inspect_model_profile(
+        model_id=clean_id,
+        model_path=model_path,
+        catalog_entry=catalog_entry,
+    )
+    compat_map = runtime_registry.get_model_compatibility(profile, catalog_entry=catalog_entry)
+    fit_input: Dict = dict(catalog_entry or {})
+    fit_input.update({
+        "size_gb": profile.size_gb or fit_input.get("size_gb") or 0.0,
+        "context_window": profile.context_length or fit_input.get("context_window") or 32768,
+        "is_moe": profile.is_moe,
+        "expert_count": profile.expert_count,
+        "expert_used_count": profile.expert_used_count,
+        "block_count": profile.block_count,
+        "quantization": profile.quantization,
+    })
+    fit = classify_model_fit(fit_input, hw)
+    selected_rt = _resolve_selected_runtime_safe(clean_id, profile, catalog_entry, hw)
+
+    return {
+        "model_id": clean_id,
+        "is_moe": bool(profile.is_moe),
+        "profile": profile.to_dict(),
+        "compatibilities": [c.to_dict() for c in compat_map.values()],
+        "supported_runtimes": [rid for rid, c in compat_map.items() if c.compatible],
+        "selected_runtime": selected_rt,
+        "offload_plan": fit.get("offload_plan"),
+        "fit": fit,
+    }
+
+
 @router.post("/{model_id}/preload")
-async def preload_local_model(model_id: str):
-    """Preload a local GGUF model into memory (SPEC-09)."""
+async def preload_local_model(
+    model_id: str,
+    request: Optional[ModelRuntimeActionRequest] = None,
+):
+    """Preload a local model into memory (SPEC-09 / SPEC-35)."""
     from services.local_model_service import local_model_service
+    from services.runtime_base import RuntimeCompatibilityError
+
     try:
+        if request and request.runtime_id:
+            return await local_model_service.preload_model(
+                model_id, runtime_id=request.runtime_id
+            )
         return await local_model_service.preload_model(model_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (RuntimeCompatibilityError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.post("/{model_id}/benchmark")
-async def benchmark_local_model(model_id: str):
-    """Run a quick speed benchmark on a local GGUF model and return tok/s (SPEC-15)."""
+async def benchmark_local_model(
+    model_id: str,
+    request: Optional[ModelRuntimeActionRequest] = None,
+):
+    """Run a quick speed benchmark on a local model and return tok/s (SPEC-15 / SPEC-35)."""
     from services.local_model_service import local_model_service
+    from services.runtime_base import RuntimeCompatibilityError
+
     try:
+        if request and request.runtime_id:
+            return await local_model_service.benchmark_model(
+                model_id, runtime_id=request.runtime_id
+            )
         return await local_model_service.benchmark_model(model_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (RuntimeCompatibilityError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -594,6 +754,51 @@ async def unload_local_model():
     return {"status": "unloaded", **local_model_service.get_status()}
 
 
+@router.get("/runtimes")
+async def get_all_runtimes():
+    """Return status of all managed runtimes, default_runtime, overrides, and active_runtime_id."""
+    from services.local_model_service import local_model_service
+    from services.runtime_registry import runtime_registry
+
+    active_id = local_model_service.get_status().get("active_runtime_id")
+    return runtime_registry.get_all_runtimes_status(active_runtime_id=active_id)
+
+
+@router.post("/runtimes/config")
+async def update_runtimes_config(request: RuntimeConfigRequest):
+    """Persist ``default_runtime`` and/or per-model ``runtime_id`` override (SPEC-35)."""
+    from services.local_model_service import local_model_service
+    from services.runtime_base import RuntimeCompatibilityError
+    from services.runtime_registry import runtime_registry
+
+    try:
+        if request.default_runtime is not None:
+            runtime_registry.set_default_runtime(request.default_runtime)
+
+        if request.model_id is not None:
+            clean_id, catalog_entry, model_path = _resolve_model_entry_and_path(
+                request.model_id
+            )
+            profile = runtime_registry.inspect_model_profile(
+                model_id=clean_id,
+                model_path=model_path,
+                catalog_entry=catalog_entry,
+            )
+            runtime_registry.set_model_runtime_override(
+                model_id=clean_id,
+                runtime_id=request.runtime_id,
+                profile=profile,
+                catalog_entry=catalog_entry,
+            )
+    except RuntimeCompatibilityError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    active_id = local_model_service.get_status().get("active_runtime_id")
+    return runtime_registry.get_all_runtimes_status(active_runtime_id=active_id)
+
+
 @router.get("/runtime/status")
 async def get_runtime_status():
     """Return status of the managed llama-server runtime binary and hardware backend."""
@@ -604,15 +809,23 @@ async def get_runtime_status():
 
 @router.post("/runtime/install")
 async def install_runtime(request: Optional[RuntimeInstallRequest] = None):
-    """Download and extract the hardware-selected llama-server runtime (SSE)."""
+    """Download and extract the hardware-selected runtime (llama-server or strata) via SSE."""
     import services.local_model_service as lms
     from services.llama_runtime_manager import llama_runtime_manager
+    from services.strata_runtime_manager import strata_runtime_manager
 
     req = request or RuntimeInstallRequest()
+    target_runtime_id = (req.runtime_id or "llama-server").strip().lower()
+    if target_runtime_id == "llama-server":
+        manager = llama_runtime_manager
+    elif target_runtime_id == "strata":
+        manager = strata_runtime_manager
+    else:
+        raise HTTPException(status_code=400, detail=f"Unknown runtime_id: {req.runtime_id}")
 
     async def event_stream():
-        async for progress in llama_runtime_manager.install_runtime(backend=req.backend):
-            if progress.get("status") == "done":
+        async for progress in manager.install_runtime(backend=req.backend):
+            if progress.get("status") == "done" and target_runtime_id == "llama-server":
                 lms.LLAMA_CPP_AVAILABLE = llama_runtime_manager.is_available()
             yield f"data: {json.dumps(progress)}\n\n"
 

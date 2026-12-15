@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { cn } from "@/lib/utils";
 import {
   Download,
@@ -34,6 +34,8 @@ import {
   getSystemInfo,
   getHardwareProfile,
   getLoadedModel,
+  getManagedRuntimes,
+  updateRuntimeConfig,
   preloadLocalModel,
   benchmarkLocalModel,
   refreshModelCatalog,
@@ -53,6 +55,9 @@ import {
   type HardwareProfile,
   type HfRepoFile,
   type HfSearchModel,
+  type RuntimeId,
+  type RuntimesOverviewResponse,
+  type BenchmarkResult,
 } from "@/lib/api/local-models-client";
 import { getApiBaseUrl, getSidecarToken } from "@/lib/transport";
 import { isHuggingFaceUrl, parseHuggingFaceInput } from "@/lib/hf-url";
@@ -329,6 +334,17 @@ function DownloadProgressBar({
 
 // ── Model Card ───────────────────────────────────────────────────────────
 
+function MoeBadge() {
+  return (
+    <span
+      title="Mixture-of-Experts (MoE) architecture"
+      className="px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/25 shrink-0"
+    >
+      MoE
+    </span>
+  );
+}
+
 function ModelCard({
   model,
   systemRam,
@@ -372,6 +388,7 @@ function ModelCard({
           <div className="min-w-0">
             <h3 className="text-sm font-semibold text-neutral-900 dark:text-white truncate flex items-center gap-1.5">
               <span className="truncate">{model.name}</span>
+              {model.is_moe && <MoeBadge />}
               {model.is_new && (
                 <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 shrink-0">
                   New
@@ -527,6 +544,7 @@ function ModelListRow({
             <span className="text-sm font-semibold text-neutral-900 dark:text-white truncate">
               {model.name}
             </span>
+            {model.is_moe && <MoeBadge />}
             {model.is_new && (
               <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
                 New
@@ -604,13 +622,67 @@ function ModelListRow({
 
 // ── Installed Model Row ──────────────────────────────────────────────────
 
+function getModelRuntimeState(
+  model: InstalledModel,
+  runtimesOverview: RuntimesOverviewResponse | null
+) {
+  const llamaCompat = model.runtime_compatibilities?.find(
+    (c) => c.runtime_id === "llama-server"
+  );
+  const strataCompat = model.runtime_compatibilities?.find(
+    (c) => c.runtime_id === "strata"
+  );
+  const llamaCompatible = llamaCompat
+    ? llamaCompat.compatible
+    : model.supported_runtimes
+      ? model.supported_runtimes.includes("llama-server")
+      : true;
+  const strataCompatible = strataCompat
+    ? strataCompat.compatible
+    : Boolean(model.supported_runtimes?.includes("strata"));
+  const strataReason =
+    strataCompat?.reason ||
+    "Strata only supports compatible MoE models (dense/unsupported GGUF models run on llama-server).";
+
+  const cleanModelId = model.id.replace(/^local:/, "");
+  const overrideRuntime =
+    runtimesOverview?.model_runtime_overrides?.[model.id] ||
+    runtimesOverview?.model_runtime_overrides?.[cleanModelId];
+  const rawSelected =
+    model.selected_runtime && model.selected_runtime !== "auto"
+      ? model.selected_runtime
+      : overrideRuntime && overrideRuntime !== "auto"
+        ? overrideRuntime
+        : "llama-server";
+  const selectedRuntime: RuntimeId =
+    rawSelected === "strata" && strataCompatible ? "strata" : "llama-server";
+
+  const strataRuntimeInfo = runtimesOverview?.runtimes.find(
+    (r) => r.runtime_id === "strata"
+  );
+  const strataInstalled = Boolean(strataRuntimeInfo?.available);
+
+  return {
+    llamaCompat,
+    strataCompat,
+    llamaCompatible,
+    strataCompatible,
+    strataReason,
+    selectedRuntime,
+    strataInstalled,
+  };
+}
+
 function InstalledRow({
   model,
   deleting,
   isLoaded,
   preloading,
   benchmarking,
-  benchmarkTps,
+  benchmarkResult,
+  runtimesOverview,
+  switchingRuntime,
+  onSelectRuntime,
   onPreload,
   onBenchmark,
   onChat,
@@ -621,12 +693,27 @@ function InstalledRow({
   isLoaded: boolean;
   preloading: boolean;
   benchmarking: boolean;
-  benchmarkTps?: number;
-  onPreload: (id: string) => void;
-  onBenchmark: (id: string) => void;
+  benchmarkResult?: BenchmarkResult;
+  runtimesOverview: RuntimesOverviewResponse | null;
+  switchingRuntime: boolean;
+  onSelectRuntime: (id: string, runtimeId: RuntimeId) => void;
+  onPreload: (id: string, runtimeId?: RuntimeId) => void;
+  onBenchmark: (id: string, runtimeId?: RuntimeId) => void;
   onChat: (id: string) => void;
   onDelete: (id: string) => void;
 }) {
+  const {
+    llamaCompat,
+    strataCompat,
+    llamaCompatible,
+    strataCompatible,
+    strataReason,
+    selectedRuntime,
+    strataInstalled,
+  } = getModelRuntimeState(model, runtimesOverview);
+
+  const benchmarkTps = benchmarkResult?.tokens_per_second;
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-white dark:bg-neutral-900 rounded-xl border border-neutral-200 dark:border-neutral-800">
       <div className="flex items-center gap-3 min-w-0">
@@ -638,6 +725,7 @@ function InstalledRow({
             <h4 className="text-sm font-semibold text-neutral-900 dark:text-white truncate">
               {model.name}
             </h4>
+            {model.is_moe && <MoeBadge />}
             {isLoaded && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
@@ -645,15 +733,96 @@ function InstalledRow({
               </span>
             )}
             {benchmarkTps !== undefined && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-primary-100 text-primary-700 dark:bg-primary-500/20 dark:text-primary-300 tabular-nums">
+              <span
+                title={
+                  benchmarkResult
+                    ? `${benchmarkTps.toFixed(1)} tokens/sec (~${(benchmarkResult.words_per_second ?? benchmarkTps * 0.75).toFixed(1)} words/sec)${benchmarkResult.speed_label ? ` · ${benchmarkResult.speed_label}` : ""}`
+                    : undefined
+                }
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-primary-100 text-primary-700 dark:bg-primary-500/20 dark:text-primary-300 tabular-nums"
+              >
                 <Gauge className="w-3 h-3" />
                 {benchmarkTps.toFixed(1)} tok/s
+                {benchmarkResult?.speed_label ? ` · ${benchmarkResult.speed_label}` : ""}
               </span>
             )}
           </div>
           <p className="text-[11px] text-neutral-500 truncate">
             {model.provider} · {model.parameter_size} · {model.size_gb} GB on disk
           </p>
+          {benchmarkResult && (
+            <p className="text-[11px] text-primary-700 dark:text-primary-300 mt-1 tabular-nums">
+              Generate {benchmarkResult.tokens_per_second.toFixed(1)} tok/s (~
+              {(
+                benchmarkResult.words_per_second ??
+                benchmarkResult.tokens_per_second * 0.75
+              ).toFixed(1)}{" "}
+              words/s)
+              {typeof benchmarkResult.prompt_tokens_per_second === "number"
+                ? ` · Read ${benchmarkResult.prompt_tokens_per_second.toFixed(1)} tok/s`
+                : ""}
+              {typeof benchmarkResult.ttft_ms === "number"
+                ? ` · TTFT ${benchmarkResult.ttft_ms} ms`
+                : ""}
+              {typeof benchmarkResult.memory_rss_mb === "number"
+                ? ` · ${(benchmarkResult.memory_rss_mb / 1024).toFixed(2)} GB RAM`
+                : ""}
+              {benchmarkResult.active_runtime_id
+                ? ` · ${benchmarkResult.active_runtime_id}`
+                : ""}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center gap-2 mt-1.5">
+            <div
+              role="group"
+              aria-label={`Runtime for ${model.name}`}
+              className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-800/90 border border-neutral-200/80 dark:border-neutral-700/80"
+            >
+              <button
+                type="button"
+                disabled={!llamaCompatible || switchingRuntime}
+                onClick={() => onSelectRuntime(model.id, "llama-server")}
+                title={
+                  llamaCompat?.reason ||
+                  "Run with llama-server (Universal GGUF)"
+                }
+                className={cn(
+                  "px-2 py-0.5 rounded-md text-[11px] font-medium transition-all disabled:opacity-50",
+                  selectedRuntime === "llama-server"
+                    ? "bg-white dark:bg-neutral-900 text-neutral-900 dark:text-white shadow-sm"
+                    : "text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200"
+                )}
+              >
+                llama-server
+              </button>
+              <button
+                type="button"
+                disabled={!strataCompatible || switchingRuntime}
+                onClick={() => onSelectRuntime(model.id, "strata")}
+                title={
+                  strataCompatible
+                    ? strataCompat?.reason || "Run with Strata (MoE Turbo)"
+                    : strataReason
+                }
+                className={cn(
+                  "px-2 py-0.5 rounded-md text-[11px] font-medium transition-all disabled:opacity-45 disabled:cursor-not-allowed",
+                  selectedRuntime === "strata"
+                    ? "bg-violet-500/15 text-violet-700 dark:text-violet-300 shadow-sm ring-1 ring-violet-500/25"
+                    : "text-neutral-500 dark:text-neutral-400 hover:text-neutral-800 dark:hover:text-neutral-200"
+                )}
+              >
+                Strata
+              </button>
+            </div>
+            {strataCompatible && runtimesOverview !== null && !strataInstalled && (
+              <Link
+                to="/server"
+                className="text-[11px] text-primary-600 dark:text-primary-400 hover:underline"
+              >
+                Install Strata in Local Server
+              </Link>
+            )}
+          </div>
         </div>
       </div>
 
@@ -668,7 +837,7 @@ function InstalledRow({
         </button>
         <button
           type="button"
-          onClick={() => onPreload(model.id)}
+          onClick={() => onPreload(model.id, selectedRuntime)}
           disabled={preloading || isLoaded}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-neutral-800 transition-colors disabled:opacity-50"
           title="Preload GGUF weights into RAM/VRAM for instant first-token response"
@@ -682,10 +851,10 @@ function InstalledRow({
         </button>
         <button
           type="button"
-          onClick={() => onBenchmark(model.id)}
+          onClick={() => onBenchmark(model.id, selectedRuntime)}
           disabled={benchmarking}
           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-neutral-800 transition-colors disabled:opacity-50"
-          title="Run 64-token speed benchmark on your hardware"
+          title="Run quick speed benchmark on your hardware"
         >
           {benchmarking ? (
             <Loader2 className="w-3.5 h-3.5 animate-spin text-primary-500" />
@@ -1087,9 +1256,12 @@ export default function ModelsPage() {
   const [installed, setInstalled] = useState<InstalledModel[]>([]);
   const [diskUsage, setDiskUsage] = useState<DiskUsage | null>(null);
   const [loadedModelId, setLoadedModelId] = useState<string | null>(null);
+  const [loadedRuntimeId, setLoadedRuntimeId] = useState<string | null>(null);
+  const [runtimesOverview, setRuntimesOverview] = useState<RuntimesOverviewResponse | null>(null);
+  const [switchingRuntimeId, setSwitchingRuntimeId] = useState<string | null>(null);
   const [preloadingId, setPreloadingId] = useState<string | null>(null);
   const [benchmarkingId, setBenchmarkingId] = useState<string | null>(null);
-  const [benchmarks, setBenchmarks] = useState<Record<string, number>>({});
+  const [benchmarks, setBenchmarks] = useState<Record<string, BenchmarkResult>>({});
   const [rescanningHw, setRescanningHw] = useState(false);
   const [viewMode, setViewMode] = useState<"grid" | "list">(() => {
     try {
@@ -1152,12 +1324,13 @@ export default function ModelsPage() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [sysInfo, catalogRes, installedRes, loadedRes, activeRes] = await Promise.all([
+      const [sysInfo, catalogRes, installedRes, loadedRes, activeRes, runtimesRes] = await Promise.all([
         getSystemInfo(),
         getCatalog(),
         getInstalledModels(),
-        getLoadedModel().catch(() => ({ loaded: false, model_id: undefined })),
+        getLoadedModel().catch(() => ({ loaded: false, model_id: undefined, active_runtime_id: undefined })),
         getActiveDownloads().catch(() => ({ downloads: {} as Record<string, DownloadProgress> })),
+        getManagedRuntimes().catch(() => null),
       ]);
       setSystemInfo(sysInfo);
       setCatalog(catalogRes.models);
@@ -1166,6 +1339,10 @@ export default function ModelsPage() {
       setInstalled(installedRes.models);
       setDiskUsage(installedRes.disk_usage);
       setLoadedModelId(loadedRes.model_id ?? null);
+      setLoadedRuntimeId(loadedRes.active_runtime_id ?? null);
+      if (runtimesRes) {
+        setRuntimesOverview(runtimesRes);
+      }
       const serverActive = activeRes?.downloads || {};
       if (Object.keys(serverActive).length > 0) {
         setDownloads((prev) => {
@@ -1254,11 +1431,42 @@ export default function ModelsPage() {
     }
   };
 
-  const handlePreload = async (modelId: string) => {
+  const handleSelectModelRuntime = async (modelId: string, runtimeId: RuntimeId) => {
+    setSwitchingRuntimeId(modelId);
+    try {
+      const updated = await updateRuntimeConfig({
+        model_id: modelId,
+        runtime_id: runtimeId,
+      });
+      setRuntimesOverview(updated);
+      setInstalled((prev) =>
+        prev.map((m) =>
+          m.id === modelId ? { ...m, selected_runtime: runtimeId } : m
+        )
+      );
+    } catch (err) {
+      setErrorModal({
+        title: "Runtime Switch Notice",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Could not switch runtime for this model.",
+      });
+    } finally {
+      setSwitchingRuntimeId(null);
+    }
+  };
+
+  const handlePreload = async (modelId: string, runtimeId?: RuntimeId) => {
     setPreloadingId(modelId);
     try {
-      const res = await preloadLocalModel(modelId);
+      const res = await preloadLocalModel(modelId, runtimeId);
       setLoadedModelId(res.model_id ?? modelId);
+      if (res.active_runtime_id !== undefined) {
+        setLoadedRuntimeId(res.active_runtime_id ?? null);
+      } else if (runtimeId) {
+        setLoadedRuntimeId(runtimeId);
+      }
     } catch (err) {
       setErrorModal({
         title: "Preload Notice",
@@ -1272,14 +1480,19 @@ export default function ModelsPage() {
     }
   };
 
-  const handleBenchmark = async (modelId: string) => {
+  const handleBenchmark = async (modelId: string, runtimeId?: RuntimeId) => {
     setBenchmarkingId(modelId);
     try {
-      const res = await benchmarkLocalModel(modelId);
+      const res = await benchmarkLocalModel(modelId, runtimeId);
       if (typeof res.tokens_per_second === "number") {
-        setBenchmarks((prev) => ({ ...prev, [modelId]: res.tokens_per_second }));
+        setBenchmarks((prev) => ({ ...prev, [modelId]: res }));
       }
       setLoadedModelId(res.model_id || modelId);
+      if (res.active_runtime_id !== undefined) {
+        setLoadedRuntimeId(res.active_runtime_id ?? null);
+      } else if (runtimeId) {
+        setLoadedRuntimeId(runtimeId);
+      }
     } catch (err) {
       setErrorModal({
         title: "Benchmark Notice",
@@ -1987,25 +2200,38 @@ export default function ModelsPage() {
                     </button>
                   </div>
                 )}
-                {installed.map((m) => (
-                  <InstalledRow
-                    key={m.id}
-                    model={m}
-                    deleting={deletingId === m.id}
-                    isLoaded={
-                      !!loadedModelId &&
-                      (loadedModelId === m.id ||
-                        loadedModelId === m.id.replace(/^local:/, ""))
-                    }
-                    preloading={preloadingId === m.id}
-                    benchmarking={benchmarkingId === m.id}
-                    benchmarkTps={benchmarks[m.id]}
-                    onPreload={handlePreload}
-                    onBenchmark={handleBenchmark}
-                    onChat={handleOpenInChat}
-                    onDelete={handleDelete}
-                  />
-                ))}
+                {installed.map((m) => {
+                  const modelMatchesLoaded =
+                    !!loadedModelId &&
+                    (loadedModelId === m.id ||
+                      loadedModelId === m.id.replace(/^local:/, ""));
+                  const { selectedRuntime } = getModelRuntimeState(
+                    m,
+                    runtimesOverview
+                  );
+                  const isLoadedOnSelectedRuntime =
+                    modelMatchesLoaded &&
+                    (!loadedRuntimeId || loadedRuntimeId === selectedRuntime);
+
+                  return (
+                    <InstalledRow
+                      key={m.id}
+                      model={m}
+                      deleting={deletingId === m.id}
+                      isLoaded={isLoadedOnSelectedRuntime}
+                      preloading={preloadingId === m.id}
+                      benchmarking={benchmarkingId === m.id}
+                      benchmarkResult={benchmarks[m.id]}
+                      runtimesOverview={runtimesOverview}
+                      switchingRuntime={switchingRuntimeId === m.id}
+                      onSelectRuntime={handleSelectModelRuntime}
+                      onPreload={handlePreload}
+                      onBenchmark={handleBenchmark}
+                      onChat={handleOpenInChat}
+                      onDelete={handleDelete}
+                    />
+                  );
+                })}
               </div>
             )}
           </>
