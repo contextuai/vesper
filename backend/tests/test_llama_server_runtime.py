@@ -44,6 +44,9 @@ def _reset_net_guard_and_env(monkeypatch):
     monkeypatch.delenv("VESPER_LLAMA_SERVER_BIN", raising=False)
     monkeypatch.delenv("VESPER_LLAMA_BACKEND", raising=False)
     monkeypatch.delenv("VESPER_LLAMA_RUNTIME_TAG", raising=False)
+    monkeypatch.delenv("VESPER_LLAMA_DRAFT_MTP", raising=False)
+    monkeypatch.delenv("VESPER_LLAMA_SPEC_DRAFT_N_MAX", raising=False)
+    monkeypatch.delenv("VESPER_LLAMA_PARALLEL", raising=False)
     monkeypatch.delenv("VESPER_RUNTIMES_DIR", raising=False)
     monkeypatch.delenv("LOCAL_MODEL_GPU_LAYERS", raising=False)
     yield
@@ -63,41 +66,47 @@ def _make_gguf_bytes(payload: bytes = b"dummy-gguf") -> bytes:
 # ---------------------------------------------------------------------------
 
 def test_manifest_exact_assets_and_fallback(monkeypatch):
-    assert manifest.DEFAULT_LLAMA_RUNTIME_TAG == "b12864"
+    assert manifest.DEFAULT_LLAMA_RUNTIME_TAG == "b13334"
 
     win_cuda = manifest.get_runtime_spec("windows", "AMD64", "cuda")
     assert win_cuda is not None
     assert [a["filename"] for a in win_cuda["archives"]] == [
-        "llama-b12864-bin-win-cuda-12.4-x64.zip",
+        "llama-b13334-bin-win-cuda-12.4-x64.zip",
         "cudart-llama-bin-win-cuda-12.4-x64.zip",
     ]
+    assert all(a["sha256"] for a in win_cuda["archives"])
 
     linux_cuda = manifest.get_runtime_spec("linux", "x86_64", "cuda")
     assert linux_cuda is not None
     assert [a["filename"] for a in linux_cuda["archives"]] == [
-        "llama-b12864-bin-ubuntu-cuda-12.8-x64.tar.gz",
-        "cudart-llama-b12864-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        "llama-b13334-bin-ubuntu-cuda-12.8-x64.tar.gz",
+        "cudart-llama-b13334-bin-ubuntu-cuda-12.8-x64.tar.gz",
     ]
+    assert all(a["sha256"] for a in linux_cuda["archives"])
 
     mac_metal = manifest.get_runtime_spec("darwin", "arm64", "metal")
     assert mac_metal is not None
     assert [a["filename"] for a in mac_metal["archives"]] == [
-        "llama-b12864-bin-macos-arm64.tar.gz"
+        "llama-b13334-bin-macos-arm64.tar.gz"
     ]
+    assert mac_metal["archives"][0]["sha256"] == (
+        "4a240b639fe857c7ae3cbce9a703eed8ed472e269943905ca42f6d060bb5e82e"
+    )
 
     # Missing accelerated backend falls back to cpu (or metal on darwin/arm64)
     win_metal_fallback = manifest.get_runtime_spec("windows", "x86_64", "metal")
     assert win_metal_fallback is not None
     assert win_metal_fallback["backend"] == "cpu"
     assert win_metal_fallback["fallback_to_cpu"] is True
-    assert win_metal_fallback["archives"][0]["filename"] == "llama-b12864-bin-win-cpu-x64.zip"
+    assert win_metal_fallback["archives"][0]["filename"] == "llama-b13334-bin-win-cpu-x64.zip"
 
-    # Tag override
+    # Tag override omits default tag digests
     monkeypatch.setenv("VESPER_LLAMA_RUNTIME_TAG", "b99999")
     lin_cpu = manifest.get_runtime_spec("linux", "x86_64", "cpu")
     assert lin_cpu is not None
     assert lin_cpu["tag"] == "b99999"
-    assert lin_cpu["archives"][0]["filename"] == "llama-b99999-bin-ubuntu-x64.tar.gz"
+    assert lin_cpu["archives"][0]["filename"] == "llama-b13334-bin-ubuntu-x64.tar.gz".replace("b13334", "b99999")
+    assert lin_cpu["archives"][0]["sha256"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -113,7 +122,7 @@ def test_runtime_discovery_priority(tmp_path, monkeypatch):
     monkeypatch.setattr("shutil.which", lambda _: None)
 
     # Managed cache discovery
-    cache_dir = mgr.get_cache_dir(tag="b12864", backend="cpu") / "nested"
+    cache_dir = mgr.get_cache_dir(tag="b13334", backend="cpu") / "nested"
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached_bin = cache_dir / bin_name
     cached_bin.write_bytes(b"fake-bin")
@@ -644,3 +653,85 @@ async def test_model_dispatcher_local_stream_supports_custom_gguf(tmp_path):
     assert [e.get("content") for e in events if e["type"] == "delta"] == ["hello ", "custom"]
     assert events[-1]["type"] == "done"
     assert events[-1]["finish_reason"] == "stop"
+
+
+@pytest.mark.asyncio
+async def test_ensure_model_enables_draft_mtp_with_fallback_retry(tmp_path, monkeypatch):
+    import struct
+
+    def _pstr(s: str) -> bytes:
+        raw = s.encode("utf-8")
+        return struct.pack("<Q", len(raw)) + raw
+
+    pairs = [
+        ("general.architecture", 8, "qwen4exp"),
+        ("qwen4exp.context_length", 4, 1048576),
+        ("qwen4exp.block_count", 4, 41),
+        ("qwen4exp.expert_count", 4, 256),
+        ("qwen4exp.expert_used_count", 4, 8),
+        ("qwen4exp.nextn_predict_layers", 4, 1),
+    ]
+    hdr = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 120, len(pairs)))
+    for k, vt, val in pairs:
+        hdr.extend(_pstr(k) + struct.pack("<I", vt))
+        hdr.extend(struct.pack("<I", int(val)) if vt == 4 else _pstr(str(val)))
+
+    gguf = tmp_path / "qwen4exp-mtp.gguf"
+    gguf.write_bytes(bytes(hdr))
+
+    calls: List[Dict[str, Any]] = []
+
+    class _MtpMgr:
+        def __init__(self, fail_first: bool = False):
+            self._running = False
+            self._fail_first = fail_first
+
+        @property
+        def is_running(self):
+            return self._running
+
+        @property
+        def base_url(self):
+            return "http://127.0.0.1:17799" if self._running else None
+
+        def is_available(self):
+            return True
+
+        def get_recent_stderr(self):
+            return []
+
+        def get_runtime_status(self):
+            return {"available": True, "binary_path": "/bin/llama-server", "backend": "metal"}
+
+        async def start(self, **kwargs):
+            calls.append(kwargs)
+            if self._fail_first and len(calls) == 1:
+                raise RuntimeError("draft-mtp initialization failed")
+            self._running = True
+            return "http://127.0.0.1:17799"
+
+        async def stop(self):
+            self._running = False
+
+        def stop_sync(self):
+            self._running = False
+
+    monkeypatch.setattr(lms, "_supports_gpu_offload", lambda: True)
+
+    # Default auto: enables draft-mtp with n_max=2, and if MTP init fails retries GPU without draft-mtp
+    svc = lms.LocalModelService(runtime_manager=_MtpMgr(fail_first=True))
+    await svc._ensure_model(str(gguf), model_id="qwen4exp-mtp")
+    assert len(calls) == 2
+    assert calls[0]["n_gpu_layers"] == -1
+    assert calls[0]["spec_type"] == "draft-mtp"
+    assert calls[0]["spec_draft_n_max"] == 2
+    assert calls[1]["n_gpu_layers"] == -1
+    assert "spec_type" not in calls[1]
+
+    # Env override disables draft-mtp cleanly
+    calls.clear()
+    monkeypatch.setenv("VESPER_LLAMA_DRAFT_MTP", "off")
+    svc2 = lms.LocalModelService(runtime_manager=_MtpMgr(fail_first=False))
+    await svc2._ensure_model(str(gguf), model_id="qwen4exp-mtp")
+    assert len(calls) == 1
+    assert "spec_type" not in calls[0]

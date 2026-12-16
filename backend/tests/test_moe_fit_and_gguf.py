@@ -29,15 +29,18 @@ def _build_synthetic_gguf_kv(
     kv_pairs: List[tuple[str, int, Any]],
     version: int = 3,
     tensor_count: int = 120,
+    tensor_names: List[str] | None = None,
 ) -> bytes:
-    """Build a synthetic GGUF v2/v3 header with arbitrary scalar/string KV pairs."""
+    """Build a synthetic GGUF v2/v3 header with KV pairs and optional tensor info entries."""
+    names = list(tensor_names or [])
+    effective_tensor_count = len(names) if names else tensor_count
     buf = bytearray()
     buf.extend(b"GGUF")
     buf.extend(struct.pack("<I", version))
     if version == 1:
-        buf.extend(struct.pack("<II", tensor_count, len(kv_pairs)))
+        buf.extend(struct.pack("<II", effective_tensor_count, len(kv_pairs)))
     else:
-        buf.extend(struct.pack("<QQ", tensor_count, len(kv_pairs)))
+        buf.extend(struct.pack("<QQ", effective_tensor_count, len(kv_pairs)))
 
     for key, vtype, val in kv_pairs:
         buf.extend(_pack_str(key))
@@ -46,8 +49,24 @@ def _build_synthetic_gguf_kv(
             buf.extend(struct.pack("<I", int(val)))
         elif vtype == 8:  # STRING
             buf.extend(_pack_str(str(val)))
+        elif vtype == 9:  # ARRAY(elem_type, values)
+            elem_type, items = val
+            buf.extend(struct.pack("<IQ", int(elem_type), len(items)))
+            for item in items:
+                if elem_type == 4:
+                    buf.extend(struct.pack("<I", int(item)))
+                elif elem_type == 8:
+                    buf.extend(_pack_str(str(item)))
+                else:
+                    raise ValueError(f"Unsupported test GGUF array elem_type: {elem_type}")
         else:
             raise ValueError(f"Unsupported test GGUF vtype: {vtype}")
+
+    for tname in names:
+        buf.extend(_pack_str(tname))
+        buf.extend(struct.pack("<I", 2))  # n_dims
+        buf.extend(struct.pack("<QQ", 128, 1024))  # dims
+        buf.extend(struct.pack("<IQ", 0, 0))  # ggml_type, offset
     return bytes(buf)
 
 
@@ -532,3 +551,284 @@ def test_fit_engine_respects_available_ram_for_context_budget():
     fit_3b = classify_model_fit(med_3b, constrained_hw)
     assert fit_3b["recommended_n_ctx"] == 8192
     assert "available RAM" in fit_3b["reason"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Qwen4-35B-A3B (qwen4exp) MTP, Lazy PLE Split Shards & draft-mtp Support
+# ---------------------------------------------------------------------------
+
+
+def _write_sparse_gguf(path: Path, header: bytes, size_gb: float) -> None:
+    target_bytes = int(round(size_gb * (1024 ** 3)))
+    with open(path, "wb") as fh:
+        fh.write(header)
+        if target_bytes > len(header):
+            fh.seek(target_bytes - 1)
+            fh.write(b"\x00")
+
+
+def test_gguf_split_lazy_ple_and_mtp_extraction(tmp_path):
+    from services.gguf_inspector import inspect_gguf_file
+
+    shard1_hdr = _build_synthetic_gguf_kv(
+        [
+            ("general.architecture", 8, "qwen4exp"),
+            ("general.name", 8, "Qwen4-35B-A3B"),
+            ("general.file_type", 4, 15),
+            ("qwen4exp.context_length", 4, 1048576),
+            ("qwen4exp.block_count", 4, 41),
+            ("qwen4exp.expert_count", 4, 256),
+            ("qwen4exp.expert_used_count", 4, 8),
+            ("qwen4exp.nextn_predict_layers", 4, 1),
+            ("qwen4exp.embedding_length_per_layer_input", 4, 128),
+            ("qwen4exp.ple.layers", 9, (4, [1])),
+            ("split.no", 4, 0),
+            ("split.count", 4, 2),
+        ],
+        tensor_count=911,
+    )
+    shard2_ple_hdr = _build_synthetic_gguf_kv(
+        [
+            ("split.no", 4, 1),
+            ("split.count", 4, 2),
+        ],
+        tensor_names=["per_layer_token_embd.weight"],
+    )
+
+    s1 = tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    s2 = tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+    _write_sparse_gguf(s1, shard1_hdr, 23.021)
+    _write_sparse_gguf(s2, shard2_ple_hdr, 10.729)
+
+    info = inspect_gguf_file(s1)
+    assert info["architecture"] == "qwen4exp"
+    assert info["has_mtp"] is True
+    assert info["nextn_predict_layers"] == 1
+    assert info["shard_count"] == 2
+    assert info["has_lazy_ple"] is True
+    assert info["total_size_gb"] == pytest.approx(33.75, abs=0.05)
+    assert info["resident_size_gb"] == pytest.approx(23.021, abs=0.05)
+    assert info["lazy_ple_gb"] == pytest.approx(10.729, abs=0.05)
+
+    profile = ModelProfile.from_gguf_info(
+        model_id="qwen4-35b-a3b-ud-q4-k-xl",
+        model_path=str(s1),
+        info=info,
+    )
+    assert profile.architecture == "qwen4exp"
+    assert profile.has_mtp is True
+    assert profile.nextn_predict_layers == 1
+    assert profile.has_lazy_ple is True
+    assert profile.resident_size_gb == pytest.approx(23.021, abs=0.05)
+    assert profile.lazy_ple_gb == pytest.approx(10.729, abs=0.05)
+
+    # Regular non-PLE split GGUF sums all shards into resident_size_gb
+    reg_dir = tmp_path / "regular_split"
+    reg_dir.mkdir()
+    reg_s1_hdr = _build_synthetic_gguf_kv(
+        [
+            ("general.architecture", 8, "qwen2"),
+            ("qwen2.context_length", 4, 32768),
+            ("qwen2.block_count", 4, 64),
+            ("split.no", 4, 0),
+            ("split.count", 4, 2),
+        ],
+        tensor_count=200,
+    )
+    reg_s2_hdr = _build_synthetic_gguf_kv(
+        [("split.no", 4, 1), ("split.count", 4, 2)],
+        tensor_names=["blk.32.attn_q.weight"],
+    )
+    r1 = reg_dir / "Qwen2.5-32B-Q4_K_M-00001-of-00002.gguf"
+    r2 = reg_dir / "Qwen2.5-32B-Q4_K_M-00002-of-00002.gguf"
+    _write_sparse_gguf(r1, reg_s1_hdr, 10.0)
+    _write_sparse_gguf(r2, reg_s2_hdr, 9.5)
+
+    reg_info = inspect_gguf_file(r1)
+    assert reg_info["shard_count"] == 2
+    assert reg_info["has_lazy_ple"] is False
+    assert reg_info["lazy_ple_gb"] == 0.0
+    assert reg_info["resident_size_gb"] == pytest.approx(19.5, abs=0.05)
+
+
+def test_fit_engine_and_dynamic_n_ctx_qwen4_lazy_ple_m4_pro(tmp_path, monkeypatch):
+    import services.local_model_service as lms
+
+    m4_pro_48gb = {
+        "total_ram_gb": 48.0,
+        "available_ram_gb": 36.0,
+        "gpu_vram_gb": 36.0,
+        "has_gpu": True,
+        "unified_memory": True,
+        "apple_unified_memory": True,
+        "estimated_bandwidth_gbs": 273.0,
+    }
+
+    # Control: combined 33.75 GB without lazy PLE misclassifies as partial_offload
+    combined_no_ple = classify_model_fit(
+        {
+            "id": "qwen4-35b-a3b-ud-q4-k-xl",
+            "name": "Qwen4-35B-A3B-UD-Q4_K_XL",
+            "size_gb": 33.75,
+            "context_window": 1048576,
+            "is_moe": True,
+            "expert_count": 256,
+            "expert_used_count": 8,
+            "block_count": 41,
+        },
+        m4_pro_48gb,
+    )
+    assert combined_no_ple["verdict"] == "partial_offload"
+
+    # With lazy PLE awareness: scores fits_gpu (~54 tok/s) and 65,536 context
+    ple_fit = classify_model_fit(
+        {
+            "id": "qwen4-35b-a3b-ud-q4-k-xl",
+            "name": "Qwen4-35B-A3B-UD-Q4_K_XL",
+            "architecture": "qwen4exp",
+            "size_gb": 33.75,
+            "resident_size_gb": 23.021,
+            "lazy_ple_gb": 10.729,
+            "has_lazy_ple": True,
+            "ram_required_gb": 42.2,
+            "context_window": 1048576,
+            "is_moe": True,
+            "expert_count": 256,
+            "expert_used_count": 8,
+            "block_count": 41,
+        },
+        m4_pro_48gb,
+    )
+    assert ple_fit["verdict"] == "fits_gpu"
+    assert ple_fit["has_lazy_ple"] is True
+    assert ple_fit["resident_size_gb"] == pytest.approx(23.02, abs=0.05)
+    assert ple_fit["lazy_ple_gb"] == pytest.approx(10.73, abs=0.05)
+    assert ple_fit["recommended_n_ctx"] == 65536
+    assert ple_fit["estimated_tps"] >= 40
+    assert ple_fit["offload_plan"]["mode"] == "full_gpu"
+    assert "lazy PLE" in ple_fit["reason"]
+
+    # End-to-end _compute_dynamic_n_ctx even when given combined 33.75 GB size alongside split files
+    shard1_hdr = _build_synthetic_gguf_kv(
+        [
+            ("general.architecture", 8, "qwen4exp"),
+            ("qwen4exp.context_length", 4, 1048576),
+            ("qwen4exp.block_count", 4, 41),
+            ("qwen4exp.expert_count", 4, 256),
+            ("qwen4exp.expert_used_count", 4, 8),
+            ("qwen4exp.nextn_predict_layers", 4, 1),
+            ("qwen4exp.embedding_length_per_layer_input", 4, 128),
+            ("split.no", 4, 0),
+            ("split.count", 4, 2),
+        ],
+        tensor_count=911,
+    )
+    shard2_hdr = _build_synthetic_gguf_kv(
+        [("split.no", 4, 1), ("split.count", 4, 2)],
+        tensor_names=["per_layer_token_embd.weight"],
+    )
+    s1 = tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    s2 = tmp_path / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+    _write_sparse_gguf(s1, shard1_hdr, 23.021)
+    _write_sparse_gguf(s2, shard2_hdr, 10.729)
+
+    monkeypatch.setattr("services.hardware.get_hardware_profile", lambda: m4_pro_48gb)
+    monkeypatch.delenv("LOCAL_MODEL_MAX_CTX", raising=False)
+    assert lms.LocalModelService._compute_dynamic_n_ctx(33.75, str(s1)) == 65536
+
+
+@pytest.mark.asyncio
+async def test_llama_start_probes_and_gates_draft_mtp_flags(tmp_path, monkeypatch):
+    bin_path = tmp_path / "llama-server"
+    bin_path.write_bytes(b"fake-bin")
+    model_path = tmp_path / "qwen4-35b-a3b.gguf"
+    model_path.write_bytes(b"GGUF\x03\x00\x00\x00")
+    monkeypatch.setenv("VESPER_LLAMA_SERVER_BIN", str(bin_path))
+
+    captured_cmds: List[List[str]] = []
+
+    class _FakeProc:
+        def __init__(self):
+            self.stderr = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    class _OkHealthResp:
+        status_code = 200
+
+        def json(self):
+            return {"status": "ok"}
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            pass
+
+        async def get(self, url):
+            return _OkHealthResp()
+
+    help_b13334 = (
+        "--threads-batch --spec-type none,draft-simple,draft-eagle3,draft-mtp "
+        "--spec-draft-n-max N\n"
+    )
+    mgr_modern = LlamaRuntimeManager()
+    with patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=help_b13334, stderr=""),
+    ), patch("subprocess.Popen", side_effect=lambda cmd, **kw: captured_cmds.append(list(cmd)) or _FakeProc()), patch(
+        "httpx.AsyncClient", _FakeAsyncClient
+    ):
+        await mgr_modern.start_with_config(
+            RuntimeLaunchConfig(
+                model_path=str(model_path),
+                n_ctx=8192,
+                n_batch=512,
+                n_threads=8,
+                n_gpu_layers=-1,
+                spec_type="draft-mtp",
+                spec_draft_n_max=2,
+            )
+        )
+        await mgr_modern.stop()
+
+    assert len(captured_cmds) == 1
+    cmd_mod = captured_cmds[0]
+    assert cmd_mod[cmd_mod.index("--spec-type") + 1] == "draft-mtp"
+    assert cmd_mod[cmd_mod.index("--spec-draft-n-max") + 1] == "2"
+
+    # Older binary (e.g. b12864) lists --spec-type none,draft-simple,draft-eagle3 WITHOUT draft-mtp
+    captured_cmds.clear()
+    help_legacy = "--threads-batch --spec-type none,draft-simple,draft-eagle3 --spec-draft-n-max N\n"
+    mgr_legacy = LlamaRuntimeManager()
+    with patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=help_legacy, stderr=""),
+    ), patch("subprocess.Popen", side_effect=lambda cmd, **kw: captured_cmds.append(list(cmd)) or _FakeProc()), patch(
+        "httpx.AsyncClient", _FakeAsyncClient
+    ):
+        await mgr_legacy.start(
+            model_path=str(model_path),
+            n_ctx=8192,
+            n_batch=512,
+            n_threads=8,
+            n_gpu_layers=-1,
+            spec_type="draft-mtp",
+            spec_draft_n_max=2,
+        )
+        await mgr_legacy.stop()
+
+    assert len(captured_cmds) == 1
+    assert "--spec-type" not in captured_cmds[0]
+    assert "--spec-draft-n-max" not in captured_cmds[0]

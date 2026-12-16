@@ -293,7 +293,7 @@ jobs:
       - name: Fetch baseline llama-server binary
         shell: bash
         run: |
-          LLAMA_TAG="b12864"
+          LLAMA_TAG="b13334"
           BASE_URL="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}"
           RUNTIMES_ROOT="frontend/src-tauri/sidecar/runtimes"
           rm -rf "$RUNTIMES_ROOT"

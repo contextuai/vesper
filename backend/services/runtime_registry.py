@@ -303,11 +303,15 @@ class RuntimeRegistry:
         if explicit:
             return explicit
         family = str(catalog_entry.get("family") or "").strip().lower()
+        ident = " ".join(
+            str(catalog_entry.get(k) or "").lower()
+            for k in ("id", "name", "hf_filename", "hf_repo")
+        )
         if is_moe:
+            if family in ("qwen4", "qwen4_moe", "qwen4moe", "qwen4exp") or "qwen4" in ident:
+                return "qwen4exp"
             if family in ("qwen3", "qwen3_moe", "qwen3moe"):
                 return "qwen3moe"
-            if family in ("qwen4", "qwen4_moe", "qwen4moe"):
-                return "qwen4moe"
             if family in ("deepseek", "deepseek2"):
                 return "deepseek2"
             if family in ("hunyuan", "hunyuan_moe"):
@@ -550,7 +554,8 @@ class RuntimeRegistry:
                     except Exception:
                         hw = {}
                 gpu_vram_gb = float((hw or {}).get("gpu_vram_gb") or 0.0)
-                if profile.is_moe and profile.size_gb > gpu_vram_gb:
+                effective_size_gb = float(profile.resident_size_gb or profile.size_gb)
+                if profile.is_moe and effective_size_gb > gpu_vram_gb:
                     return strata_id, strata_rt, strata_compat
 
         if llama_rt is not None:

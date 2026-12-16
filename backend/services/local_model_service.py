@@ -241,23 +241,66 @@ class LocalModelService:
             from services.gguf_inspector import inspect_gguf_file
             from services.model_fit_engine import classify_model_fit
 
-            max_ctx = 32768
+            fit_entry: Dict[str, Any] = {
+                "size_gb": max(0.5, file_size_gb),
+                "ram_required_gb": max(1.0, round(file_size_gb * 1.25, 1)),
+                "context_window": 32768,
+            }
             if model_path and os.path.isfile(model_path):
                 try:
                     info = inspect_gguf_file(model_path)
                     if info.get("context_length"):
-                        max_ctx = int(info["context_length"])
+                        fit_entry["context_window"] = int(info["context_length"])
+                    if float(info.get("total_size_gb") or 0.0) > 0.01:
+                        fit_entry["size_gb"] = max(0.5, float(info["total_size_gb"]))
+                    if float(info.get("resident_size_gb") or 0.0) > 0.01:
+                        res_gb = max(0.5, float(info["resident_size_gb"]))
+                        fit_entry["resident_size_gb"] = res_gb
+                        fit_entry["ram_required_gb"] = max(1.0, round(res_gb * 1.25, 1))
+                    if info.get("has_lazy_ple"):
+                        fit_entry["has_lazy_ple"] = True
+                        fit_entry["lazy_ple_gb"] = float(info.get("lazy_ple_gb") or 0.0)
+                    if info.get("architecture"):
+                        fit_entry["architecture"] = info["architecture"]
                 except Exception:
                     pass
 
-            fit = classify_model_fit({
-                "size_gb": max(0.5, file_size_gb),
-                "ram_required_gb": max(1.0, round(file_size_gb * 1.25, 1)),
-                "context_window": max_ctx,
-            })
+            fit = classify_model_fit(fit_entry)
             return int(fit.get("recommended_n_ctx") or 4096)
         except Exception:
             return 2048 if file_size_gb > 15 else 4096
+
+    @staticmethod
+    def _resolve_draft_mtp_options(
+        profile: ModelProfile,
+        gpu_layers: int,
+    ) -> Tuple[Optional[str], Optional[int]]:
+        """Decide whether to request ``--spec-type draft-mtp`` and ``--spec-draft-n-max``."""
+        if int(gpu_layers) == 0:
+            return None, None
+        raw_parallel = (os.getenv("VESPER_LLAMA_PARALLEL") or "").strip()
+        if raw_parallel:
+            try:
+                if max(1, int(raw_parallel)) != 1:
+                    return None, None
+            except ValueError:
+                pass
+
+        mode = (os.getenv("VESPER_LLAMA_DRAFT_MTP") or "auto").strip().lower()
+        if mode in ("0", "false", "off", "no", "none", "disabled"):
+            return None, None
+        enabled = True if mode in ("1", "true", "on", "yes", "enabled") else bool(profile.has_mtp)
+        if not enabled:
+            return None, None
+
+        raw_n_max = (os.getenv("VESPER_LLAMA_SPEC_DRAFT_N_MAX") or "").strip()
+        n_max = 2
+        if raw_n_max:
+            try:
+                n_max = max(1, min(8, int(raw_n_max)))
+            except ValueError:
+                n_max = 2
+        return "draft-mtp", n_max
 
     @staticmethod
     def _find_matching_catalog_entry(model_path: str) -> Optional[Dict[str, Any]]:
@@ -462,11 +505,27 @@ class LocalModelService:
                 if os.path.isfile(model_path)
                 else 0.0
             )
-            profile = ModelProfile(
-                model_id=model_id or os.path.splitext(os.path.basename(model_path))[0],
-                model_path=model_path,
-                size_gb=round(file_size_gb_tmp, 3),
-            )
+            fallback_id = model_id or os.path.splitext(os.path.basename(model_path))[0]
+            profile = None
+            if os.path.isfile(model_path) and model_path.lower().endswith(".gguf"):
+                try:
+                    from services.gguf_inspector import inspect_gguf_file
+
+                    gguf_info = inspect_gguf_file(model_path)
+                    profile = ModelProfile.from_gguf_info(
+                        model_id=fallback_id,
+                        model_path=model_path,
+                        info=gguf_info,
+                        size_gb=file_size_gb_tmp,
+                    )
+                except Exception:
+                    profile = None
+            if profile is None:
+                profile = ModelProfile(
+                    model_id=fallback_id,
+                    model_path=model_path,
+                    size_gb=round(file_size_gb_tmp, 3),
+                )
 
         target_runtime_id, target_runtime = self._resolve_target_runtime(
             model_id=model_id,
@@ -511,12 +570,17 @@ class LocalModelService:
 
         logger.info("Loading model via %s from %s …", target_runtime_id, model_path)
 
-        file_size_gb = (
+        raw_file_gb = (
             os.path.getsize(model_path) / (1024 ** 3)
             if os.path.isfile(model_path)
             else float(profile.size_gb or 0.0)
         )
-        n_ctx = self._compute_dynamic_n_ctx(file_size_gb, model_path)
+        total_size_gb = float(profile.size_gb or 0.0) or raw_file_gb
+        resident_size_gb = float(profile.resident_size_gb or 0.0) or raw_file_gb
+        if resident_size_gb <= 0:
+            resident_size_gb = total_size_gb
+        file_size_gb = total_size_gb
+        n_ctx = self._compute_dynamic_n_ctx(resident_size_gb, model_path)
 
         cpu_info = hw_profile.get("cpu") or {}
         physical_cores = int(cpu_info.get("physical_cores") or os.cpu_count() or 4)
@@ -524,8 +588,9 @@ class LocalModelService:
         n_threads = max(1, physical_cores)
         n_threads_batch = max(n_threads, logical_cores)
 
-        n_batch = 1024 if file_size_gb < 10 else 512
+        n_batch = 1024 if resident_size_gb < 10 else 512
         gpu_layers = _resolve_gpu_layers()
+        spec_type, spec_draft_n_max = self._resolve_draft_mtp_options(profile, gpu_layers)
 
         meta = (model_config or {}).get("model_metadata") or {}
         cfg_mmproj = meta.get("mmproj_path") or profile.mmproj_path
@@ -542,6 +607,10 @@ class LocalModelService:
 
             fit_entry: Dict[str, Any] = {
                 "size_gb": max(0.01, file_size_gb),
+                "resident_size_gb": max(0.01, resident_size_gb),
+                "lazy_ple_gb": float(profile.lazy_ple_gb or 0.0),
+                "has_lazy_ple": bool(profile.has_lazy_ple),
+                "architecture": profile.architecture,
                 "context_window": n_ctx,
                 "is_moe": bool(profile.is_moe),
                 "expert_count": int(profile.expert_count or 0),
@@ -591,8 +660,18 @@ class LocalModelService:
             raw_gpu_env = os.getenv("LOCAL_MODEL_GPU_LAYERS", "auto").strip().lower()
             explicit_gpu_pin = raw_gpu_env not in ("", "auto")
 
-            # Tuple: (ctx, batch, layers, fa, cpu_moe, moe_cache_mib, moe_cache_cpu_share, offload_mode)
-            AttemptSpec = Tuple[int, int, int, bool, bool, Optional[int], Optional[float], str]
+            # Tuple: (ctx, batch, layers, fa, cpu_moe, moe_cache_mib, moe_cache_cpu_share, offload_mode, spec_type)
+            AttemptSpec = Tuple[
+                int,
+                int,
+                int,
+                bool,
+                bool,
+                Optional[int],
+                Optional[float],
+                str,
+                Optional[str],
+            ]
             raw_attempts: List[AttemptSpec] = []
 
             if gpu_layers != 0 and block_count > 0 and plan_mode == "moe_hybrid_cache":
@@ -605,22 +684,41 @@ class LocalModelService:
                     offload_plan.get("recommended_moe_cache_mib"),
                     offload_plan.get("recommended_moe_cache_cpu_share"),
                     "moe_hybrid_cache",
+                    spec_type,
                 ))
+                if spec_type:
+                    raw_attempts.append((
+                        n_ctx,
+                        n_batch,
+                        gpu_layers,
+                        True,
+                        bool(offload_plan.get("recommended_cpu_moe", True)),
+                        offload_plan.get("recommended_moe_cache_mib"),
+                        offload_plan.get("recommended_moe_cache_cpu_share"),
+                        "moe_hybrid_cache",
+                        None,
+                    ))
                 rec_layers = int(offload_plan.get("recommended_gpu_layers") or 0)
                 fallback_layers = rec_layers if rec_layers > 0 else max(1, block_count // 2)
-                raw_attempts.append((n_ctx, n_batch, fallback_layers, True, False, None, None, "partial_gpu"))
+                raw_attempts.append((n_ctx, n_batch, fallback_layers, True, False, None, None, "partial_gpu", None))
             elif gpu_layers != 0 and block_count > 0 and plan_mode == "partial_gpu":
                 rec_layers = int(offload_plan.get("recommended_gpu_layers") or 0)
                 if explicit_gpu_pin:
-                    raw_attempts.append((n_ctx, n_batch, gpu_layers, True, False, None, None, "partial_gpu"))
+                    raw_attempts.append((n_ctx, n_batch, gpu_layers, True, False, None, None, "partial_gpu", spec_type))
+                    if spec_type:
+                        raw_attempts.append((n_ctx, n_batch, gpu_layers, True, False, None, None, "partial_gpu", None))
                     if 0 < rec_layers and rec_layers != gpu_layers:
-                        raw_attempts.append((n_ctx, n_batch, rec_layers, True, False, None, None, "partial_gpu"))
+                        raw_attempts.append((n_ctx, n_batch, rec_layers, True, False, None, None, "partial_gpu", None))
                 elif rec_layers > 0:
-                    raw_attempts.append((n_ctx, n_batch, rec_layers, True, False, None, None, "partial_gpu"))
+                    raw_attempts.append((n_ctx, n_batch, rec_layers, True, False, None, None, "partial_gpu", spec_type))
+                    if spec_type:
+                        raw_attempts.append((n_ctx, n_batch, rec_layers, True, False, None, None, "partial_gpu", None))
                     if rec_layers > 2:
-                        raw_attempts.append((n_ctx, n_batch, max(1, rec_layers // 2), True, False, None, None, "partial_gpu"))
+                        raw_attempts.append((n_ctx, n_batch, max(1, rec_layers // 2), True, False, None, None, "partial_gpu", None))
                 else:
-                    raw_attempts.append((n_ctx, n_batch, gpu_layers, True, False, None, None, "full_gpu"))
+                    raw_attempts.append((n_ctx, n_batch, gpu_layers, True, False, None, None, "full_gpu", spec_type))
+                    if spec_type:
+                        raw_attempts.append((n_ctx, n_batch, gpu_layers, True, False, None, None, "full_gpu", None))
             else:
                 # Preserve exact cascade (-1, True) -> (0, n_ctx, False) -> (0, 4096, False) -> (0, 512, False)
                 raw_attempts.append((
@@ -632,21 +730,34 @@ class LocalModelService:
                     None,
                     None,
                     "full_gpu" if gpu_layers != 0 else "cpu",
+                    spec_type,
                 ))
+                if spec_type and gpu_layers != 0:
+                    raw_attempts.append((
+                        n_ctx,
+                        n_batch,
+                        gpu_layers,
+                        True,
+                        False,
+                        None,
+                        None,
+                        "full_gpu",
+                        None,
+                    ))
 
             if gpu_layers != 0:
-                raw_attempts.append((n_ctx, n_batch, 0, False, False, None, None, "cpu"))
+                raw_attempts.append((n_ctx, n_batch, 0, False, False, None, None, "cpu", None))
             if n_ctx > 4096:
-                raw_attempts.append((4096, 512, 0, False, False, None, None, "cpu"))
+                raw_attempts.append((4096, 512, 0, False, False, None, None, "cpu", None))
             if n_ctx > 512:
-                raw_attempts.append((512, 512, 0, False, False, None, None, "cpu"))
+                raw_attempts.append((512, 512, 0, False, False, None, None, "cpu", None))
 
             attempts: List[AttemptSpec] = []
             for item in raw_attempts:
                 if item not in attempts:
                     attempts.append(item)
 
-            for ctx, batch, layers, fa, use_cpu_moe, cache_mib, cpu_share, attempt_mode in attempts:
+            for ctx, batch, layers, fa, use_cpu_moe, cache_mib, cpu_share, attempt_mode, use_spec in attempts:
                 try:
                     optional_kwargs: Dict[str, Any] = {"n_threads_batch": n_threads_batch}
                     if use_cpu_moe:
@@ -655,6 +766,10 @@ class LocalModelService:
                         optional_kwargs["moe_cache_mib"] = int(cache_mib)
                     if cpu_share is not None:
                         optional_kwargs["moe_cache_cpu_share"] = float(cpu_share)
+                    if use_spec:
+                        optional_kwargs["spec_type"] = use_spec
+                        if spec_draft_n_max is not None:
+                            optional_kwargs["spec_draft_n_max"] = int(spec_draft_n_max)
 
                     filtered_extra = self._filter_start_kwargs(target_runtime.start, optional_kwargs)
                     base_url = await target_runtime.start(

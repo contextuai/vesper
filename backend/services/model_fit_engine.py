@@ -118,6 +118,55 @@ def _detect_moe_profile(model_entry: Dict[str, Any]) -> Dict[str, Any]:
     return {"is_moe": True, "active_ratio": active_ratio}
 
 
+def _resolve_weight_footprint(model_entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute total disk size vs GPU/RAM-resident weight footprint (PLE-aware)."""
+    total_size_gb = float(model_entry.get("size_gb") or 0.0)
+    raw_ram_req = model_entry.get("ram_required_gb")
+    if total_size_gb <= 0:
+        ram_req = float(raw_ram_req or 4.0)
+        total_size_gb = round(ram_req * 0.75, 2)
+
+    raw_lazy_ple = float(model_entry.get("lazy_ple_gb") or 0.0)
+    raw_resident = model_entry.get("resident_size_gb")
+    resident_arg = float(raw_resident) if raw_resident is not None else 0.0
+
+    lazy_ple_gb = 0.0
+    has_lazy_ple = False
+    resident_gb = total_size_gb
+
+    if 0 < resident_arg < total_size_gb:
+        resident_gb = resident_arg
+        lazy_ple_gb = round(
+            raw_lazy_ple if raw_lazy_ple > 0 else (total_size_gb - resident_gb), 2
+        )
+        has_lazy_ple = True
+    elif 0 < raw_lazy_ple < total_size_gb:
+        lazy_ple_gb = round(raw_lazy_ple, 2)
+        resident_gb = round(max(0.5, total_size_gb - lazy_ple_gb), 2)
+        has_lazy_ple = True
+    elif resident_arg > 0:
+        resident_gb = resident_arg
+        lazy_ple_gb = round(max(0.0, raw_lazy_ple), 2)
+        has_lazy_ple = bool(model_entry.get("has_lazy_ple") or lazy_ple_gb > 0)
+
+    resident_ram_floor = max(1.0, round(resident_gb * 1.25, 1))
+    if raw_ram_req is None:
+        ram_required_gb = resident_ram_floor
+    elif has_lazy_ple and float(raw_ram_req) > resident_ram_floor:
+        # Lazy mmap PLE lives on SSD; exclude it when ram_required_gb reflects combined shard size
+        ram_required_gb = resident_ram_floor
+    else:
+        ram_required_gb = float(raw_ram_req)
+
+    return {
+        "total_size_gb": total_size_gb,
+        "resident_gb": resident_gb,
+        "lazy_ple_gb": lazy_ple_gb,
+        "has_lazy_ple": has_lazy_ple,
+        "ram_required_gb": ram_required_gb,
+    }
+
+
 def classify_model_fit(
     model_entry: Dict[str, Any],
     hardware_profile: Optional[Dict[str, Any]] = None,
@@ -131,6 +180,7 @@ def classify_model_fit(
     - ``recommended_n_ctx``: 4096..65536
     - ``reason``: plain-English explanation
     - ``offload_plan``: MoE & partial-GPU layer/cache offload plan
+    - ``resident_size_gb`` / ``lazy_ple_gb`` / ``has_lazy_ple``: PLE-aware memory footprint
     """
     hw = hardware_profile or get_hardware_profile()
     total_ram_gb = float(hw.get("total_ram_gb") or 8.0)
@@ -139,29 +189,28 @@ def classify_model_fit(
     unified_memory = bool(hw.get("unified_memory") or hw.get("apple_unified_memory"))
     est_bw_gbs = float(hw.get("estimated_bandwidth_gbs") or (250.0 if has_gpu else 45.0))
 
-    size_gb = float(model_entry.get("size_gb") or 0.0)
-    if size_gb <= 0:
-        ram_req = float(model_entry.get("ram_required_gb") or 4.0)
-        size_gb = round(ram_req * 0.75, 2)
+    footprint = _resolve_weight_footprint(model_entry)
+    resident_gb = float(footprint["resident_gb"])
+    lazy_ple_gb = float(footprint["lazy_ple_gb"])
+    has_lazy_ple = bool(footprint["has_lazy_ple"])
+    ram_required_gb = float(footprint["ram_required_gb"])
 
-    ram_required_gb = float(
-        model_entry.get("ram_required_gb") or max(1.0, round(size_gb * 1.25, 1))
-    )
     model_max_ctx = int(model_entry.get("context_window") or 32768)
     block_count = int(model_entry.get("block_count") or 0)
 
     moe_info = _detect_moe_profile(model_entry)
     is_moe = bool(moe_info["is_moe"])
     active_ratio = float(moe_info["active_ratio"])
-    effective_active_gb = round(size_gb * active_ratio, 2)
+    effective_active_gb = round(resident_gb * active_ratio, 2)
 
-    # Overhead for KV cache + runtime buffers (~0.8 GB minimum or 18% of weights)
-    kv_overhead_gb = max(0.8, round(size_gb * 0.18, 2))
-    needed_vram_gb = round(size_gb + kv_overhead_gb, 2)
+    # Overhead for KV cache + runtime buffers (~0.8 GB minimum or 18% of resident weights)
+    kv_overhead_gb = max(0.8, round(resident_gb * 0.18, 2))
+    needed_vram_gb = round(resident_gb + kv_overhead_gb, 2)
+    ple_note = f"; +{lazy_ple_gb:.1f} GB lazy PLE via mmap" if has_lazy_ple and lazy_ple_gb > 0 else ""
 
     # Case 1: Fits completely inside GPU VRAM (or Apple Silicon unified memory budget)
     if has_gpu and gpu_vram_gb >= needed_vram_gb:
-        free_vram = max(0.0, gpu_vram_gb - size_gb)
+        free_vram = max(0.0, gpu_vram_gb - resident_gb)
         rec_ctx = _compute_recommended_n_ctx(free_vram, model_max_ctx)
         raw_tps = (est_bw_gbs / max(effective_active_gb, 0.4)) * 0.55
         est_tps = int(max(12, min(180, round(raw_tps))))
@@ -171,8 +220,11 @@ def classify_model_fit(
             "badge_label": f"Runs Fast in GPU (~{est_tps} tok/s)",
             "estimated_tps": est_tps,
             "recommended_n_ctx": rec_ctx,
+            "resident_size_gb": round(resident_gb, 2),
+            "lazy_ple_gb": round(lazy_ple_gb, 2),
+            "has_lazy_ple": has_lazy_ple,
             "reason": (
-                f"Model weights ({size_gb:.1f} GB) fit completely in {gpu_label} "
+                f"Model weights ({resident_gb:.1f} GB{ple_note}) fit completely in {gpu_label} "
                 f"with {free_vram:.1f} GB headroom for a {rec_ctx:,}-token context window."
             ),
             "offload_plan": {
@@ -189,14 +241,17 @@ def classify_model_fit(
     # Case 2: Doesn't fit in total system RAM at all
     # Allow slight tolerance: usable system RAM is ~total_ram_gb - 1.5 GB OS reserve
     usable_system_ram_gb = max(1.0, total_ram_gb - 1.5)
-    if size_gb > usable_system_ram_gb and ram_required_gb > total_ram_gb:
+    if resident_gb > usable_system_ram_gb and ram_required_gb > total_ram_gb:
         return {
             "verdict": "wont_fit",
             "badge_label": f"Won't Fit (Needs ~{ram_required_gb:.0f} GB RAM)",
             "estimated_tps": 0,
             "recommended_n_ctx": 4096,
+            "resident_size_gb": round(resident_gb, 2),
+            "lazy_ple_gb": round(lazy_ple_gb, 2),
+            "has_lazy_ple": has_lazy_ple,
             "reason": (
-                f"Needs ~{ram_required_gb:.0f} GB memory ({size_gb:.1f} GB weights), "
+                f"Needs ~{ram_required_gb:.0f} GB memory ({resident_gb:.1f} GB weights{ple_note}), "
                 f"but your system has {total_ram_gb:.0f} GB total RAM."
             ),
             "offload_plan": {
@@ -225,10 +280,10 @@ def classify_model_fit(
         except (TypeError, ValueError):
             pass
 
-    free_ram = max(0.0, effective_ram_for_ctx - size_gb)
+    free_ram = max(0.0, effective_ram_for_ctx - resident_gb)
     rec_ctx = _compute_recommended_n_ctx(free_ram, min(model_max_ctx, 32768))
     uncapped_ctx = _compute_recommended_n_ctx(
-        max(0.0, usable_system_ram_gb - size_gb), min(model_max_ctx, 32768)
+        max(0.0, usable_system_ram_gb - resident_gb), min(model_max_ctx, 32768)
     )
     ctx_capped_by_avail = avail_ram_capped and rec_ctx < uncapped_ctx
     ctx_note = (
@@ -236,7 +291,7 @@ def classify_model_fit(
         if ctx_capped_by_avail
         else ""
     )
-    recommended_cpu_moe = bool(is_moe and has_gpu and size_gb > gpu_vram_gb)
+    recommended_cpu_moe = bool(is_moe and has_gpu and resident_gb > gpu_vram_gb)
 
     if recommended_cpu_moe:
         recommended_moe_cache_mib: Optional[int] = (
@@ -255,8 +310,12 @@ def classify_model_fit(
             "badge_label": f"MoE Hybrid Cache (~{est_tps} tok/s)",
             "estimated_tps": est_tps,
             "recommended_n_ctx": rec_ctx,
+            "resident_size_gb": round(resident_gb, 2),
+            "lazy_ple_gb": round(lazy_ple_gb, 2),
+            "has_lazy_ple": has_lazy_ple,
             "reason": (
-                f"Fits in {total_ram_gb:.0f} GB system RAM with MoE expert hybrid caching. "
+                f"Fits in {total_ram_gb:.0f} GB system RAM with MoE expert hybrid caching"
+                f"{ple_note}. "
                 f"Recommended context window: {rec_ctx:,} tokens{ctx_note}."
             ),
             "offload_plan": {
@@ -278,7 +337,7 @@ def classify_model_fit(
         mode = "partial_gpu"
         usable_vram = max(0.0, gpu_vram_gb - min(1.5, gpu_vram_gb * 0.25))
         recommended_gpu_layers = (
-            max(1, min(block_count, int(block_count * (usable_vram / max(size_gb, 0.1)))))
+            max(1, min(block_count, int(block_count * (usable_vram / max(resident_gb, 0.1)))))
             if block_count > 0
             else 0
         )
@@ -293,8 +352,11 @@ def classify_model_fit(
         "badge_label": f"{mode_desc} (~{est_tps} tok/s)",
         "estimated_tps": est_tps,
         "recommended_n_ctx": rec_ctx,
+        "resident_size_gb": round(resident_gb, 2),
+        "lazy_ple_gb": round(lazy_ple_gb, 2),
+        "has_lazy_ple": has_lazy_ple,
         "reason": (
-            f"Fits in {total_ram_gb:.0f} GB system RAM ({mode_desc.lower()}). "
+            f"Fits in {total_ram_gb:.0f} GB system RAM ({mode_desc.lower()}{ple_note}). "
             f"Recommended context window: {rec_ctx:,} tokens{ctx_note}."
         ),
         "offload_plan": {

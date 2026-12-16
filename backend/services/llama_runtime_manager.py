@@ -72,6 +72,7 @@ class LlamaRuntimeManager(InferenceRuntime):
         self._active_binary: Optional[Path] = None
         self._active_backend: Optional[str] = None
         self._flag_cache: Dict[str, set[str]] = {}
+        self._help_cache: Dict[str, str] = {}
         atexit.register(self.stop_sync)
 
     # ------------------------------------------------------------------
@@ -518,6 +519,7 @@ class LlamaRuntimeManager(InferenceRuntime):
             return cached
 
         flags: set[str] = set()
+        help_text = ""
         try:
             res = subprocess.run(
                 [key, "--help"],
@@ -526,14 +528,30 @@ class LlamaRuntimeManager(InferenceRuntime):
                 timeout=5.0,
             )
             if res.returncode == 0:
-                output = f"{res.stdout or ''}\n{res.stderr or ''}"
-                flags = set(re.findall(r"--[a-z0-9][a-z0-9-]*", output))
+                help_text = f"{res.stdout or ''}\n{res.stderr or ''}"
+                flags = set(re.findall(r"--[a-z0-9][a-z0-9-]*", help_text))
         except Exception as exc:
             logger.debug("Failed to probe CLI flags for %s: %s", key, exc)
             flags = set()
 
         self._flag_cache[key] = flags
+        self._help_cache[key] = help_text
         return flags
+
+    def _supports_spec_type(self, binary: Path, spec_type: str, supported_flags: set[str]) -> bool:
+        """Check whether ``binary`` supports ``--spec-type <spec_type>``."""
+        if "--spec-type" not in supported_flags:
+            return False
+        help_text = self._help_cache.get(str(binary))
+        if not help_text:
+            return True
+        low = help_text.lower()
+        enumerates_choices = any(
+            marker in low for marker in ("draft-simple", "draft-eagle", "none,")
+        )
+        if enumerates_choices:
+            return spec_type.strip().lower() in low
+        return True
 
     def _drain_stderr(self, pipe) -> None:
         try:
@@ -569,6 +587,8 @@ class LlamaRuntimeManager(InferenceRuntime):
         moe_cache_cpu_share: Optional[float] = None,
         use_fit: bool = False,
         slot_save_path: Optional[str] = None,
+        spec_type: Optional[str] = None,
+        spec_draft_n_max: Optional[int] = None,
         extra_args: Optional[List[str]] = None,
     ) -> str:
         """Spawn ``llama-server`` on an ephemeral loopback port and wait until healthy."""
@@ -651,6 +671,16 @@ class LlamaRuntimeManager(InferenceRuntime):
 
         if slot_save_path and str(slot_save_path).strip() and "--slot-save-path" in supported_flags:
             cmd.extend(["--slot-save-path", str(slot_save_path).strip()])
+
+        clean_spec = str(spec_type or "").strip()
+        if clean_spec and self._supports_spec_type(binary, clean_spec, supported_flags):
+            cmd.extend(["--spec-type", clean_spec])
+            if (
+                spec_draft_n_max is not None
+                and int(spec_draft_n_max) > 0
+                and "--spec-draft-n-max" in supported_flags
+            ):
+                cmd.extend(["--spec-draft-n-max", str(int(spec_draft_n_max))])
 
         if mmproj_path:
             cmd.extend(["--mmproj", str(mmproj_path)])
@@ -786,6 +816,8 @@ class LlamaRuntimeManager(InferenceRuntime):
             moe_cache_cpu_share=config.moe_cache_cpu_share,
             use_fit=config.use_fit,
             slot_save_path=config.slot_save_path,
+            spec_type=config.spec_type,
+            spec_draft_n_max=config.spec_draft_n_max,
             extra_args=config.extra_args,
         )
 

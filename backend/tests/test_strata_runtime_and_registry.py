@@ -400,6 +400,19 @@ def test_strata_compatibility_checks():
     assert res_good.compatible is True
     assert res_good.recommended is True
 
+    qwen4_exp = ModelProfile(
+        model_id="qwen4-35b-a3b",
+        model_path="/tmp/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        architecture="qwen4exp",
+        quantization="UD-Q4_K_XL",
+        is_moe=True,
+        expert_count=256,
+        expert_used_count=8,
+    )
+    res_qwen4 = mgr.check_model_compatibility(qwen4_exp)
+    assert res_qwen4.compatible is True
+    assert res_qwen4.recommended is True
+
     pack = ModelProfile(
         model_id="strata-pack",
         model_path="/tmp/pack/strata-qwen.json",
@@ -469,6 +482,7 @@ srv.serve_forever()
     monkeypatch.setenv("VESPER_STRATA_START_TIMEOUT", "10")
 
     mgr = StrataRuntimeManager()
+    # 1. Raw GGUF launch uses `strata launch --model-path ... --access local --listen 127.0.0.1 --port ... --context ...`
     base_url = await mgr.start_with_config(
         RuntimeLaunchConfig(model_path="/tmp/qwen3-moe.gguf", model_id="qwen3-30b-a3b")
     )
@@ -477,16 +491,164 @@ srv.serve_forever()
         assert mgr.base_url == base_url
         argv = json.loads(args_log.read_text(encoding="utf-8"))
         assert argv[0] == "launch"
-        assert "--model" in argv
-        assert "--host" in argv and "127.0.0.1" in argv
+        assert argv[argv.index("--model-path") + 1] == "/tmp/qwen3-moe.gguf"
+        assert "--config" not in argv
+        assert "--host" not in argv
+        assert argv[argv.index("--access") + 1] == "local"
+        assert argv[argv.index("--listen") + 1] == "127.0.0.1"
         assert "--yes" in argv
         assert "--no-tui" in argv
         assert "--no-api-key" in argv
+        assert argv[argv.index("--context") + 1] == "8192"
     finally:
         await mgr.stop()
 
     assert mgr.is_running is False
     assert mgr.base_url is None
+
+    # 2. Config-backed run uses `strata serve --config <json> --host 127.0.0.1 --port <port> --quiet`
+    cfg_file = tmp_path / "strata-qwen4.json"
+    cfg_file.write_text("{}", encoding="utf-8")
+    base_url_cfg = await mgr.start_with_config(
+        RuntimeLaunchConfig(
+            model_path="/tmp/qwen4.gguf",
+            model_id="qwen4-35b-a3b",
+            strata_config_path=str(cfg_file),
+        )
+    )
+    try:
+        assert mgr.is_running is True
+        assert mgr.base_url == base_url_cfg
+        argv_cfg = json.loads(args_log.read_text(encoding="utf-8"))
+        assert argv_cfg[0] == "serve"
+        assert argv_cfg[argv_cfg.index("--config") + 1] == str(cfg_file)
+        assert argv_cfg[argv_cfg.index("--host") + 1] == "127.0.0.1"
+        assert "--quiet" in argv_cfg
+        assert "--no-tui" not in argv_cfg
+    finally:
+        await mgr.stop()
+
+    assert mgr.is_running is False
+    assert mgr.base_url is None
+
+
+@pytest.mark.asyncio
+async def test_strata_detached_launch_lifecycle_and_stop(tmp_path, monkeypatch):
+    calls_log = tmp_path / "detached_calls.json"
+    mock_bin = tmp_path / "mock_strata_detached.py"
+    mock_bin.write_text(
+        f"""#!/usr/bin/env python3
+import http.server
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+log_file = Path({str(calls_log)!r})
+args = sys.argv[1:]
+pid_file = Path({str(tmp_path / "daemon.pid")!r})
+if "--serve-daemon" in args:
+    port = int(args[args.index("--port") + 1])
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_GET(self):
+            if self.path == "/health":
+                body = json.dumps({{"status": "ok"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+    http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    sys.exit(0)
+
+prev = json.loads(log_file.read_text(encoding="utf-8")) if log_file.exists() else []
+prev.append(args)
+log_file.write_text(json.dumps(prev), encoding="utf-8")
+
+if args[:1] == ["launch"] and "--stop" in args:
+    if pid_file.exists():
+        os.kill(int(pid_file.read_text()), signal.SIGTERM)
+        pid_file.unlink(missing_ok=True)
+    sys.exit(0)
+
+port = int(args[args.index("--port") + 1])
+
+# Real `strata launch --no-tui` starts background daemon and exits 0
+import subprocess
+daemon = subprocess.Popen(
+    [sys.executable, __file__, "--serve-daemon", "--port", str(port)],
+    start_new_session=True,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+pid_file.write_text(str(daemon.pid), encoding="utf-8")
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    if sys.platform != "win32":
+        mock_bin.chmod(0o755)
+        bin_path = mock_bin
+    else:
+        wrapper = tmp_path / "strata_detached.bat"
+        wrapper.write_text(f'@"{sys.executable}" "{mock_bin}" %*\n', encoding="utf-8")
+        bin_path = wrapper
+
+    monkeypatch.setenv("VESPER_STRATA_BIN", str(bin_path))
+    monkeypatch.setenv("VESPER_STRATA_START_TIMEOUT", "10")
+
+    mgr = StrataRuntimeManager()
+    base_url = await mgr.start_with_config(
+        RuntimeLaunchConfig(model_path="/tmp/qwen4-35b-a3b.gguf", model_id="qwen4-35b-a3b")
+    )
+    assert base_url.startswith("http://127.0.0.1:")
+    assert mgr.is_running is True
+
+    await mgr.stop()
+    assert mgr.is_running is False
+    recorded = json.loads(calls_log.read_text(encoding="utf-8"))
+    assert recorded[-1] == ["launch", "--stop"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX execute permission test")
+def test_strata_extract_and_python312_executable_permissions(tmp_path):
+    archive = tmp_path / "strata-control-v0.2.31-macos-arm64.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        for rel_path, content in [
+            ("strata/bin/strata", b"#!/bin/sh\necho ok\n"),
+            ("strata/python/bin/python3.12", b"#!/bin/sh\necho py\n"),
+            ("strata/lib/libggml.dylib", b"dylib"),
+        ]:
+            info = tarfile.TarInfo(name=rel_path)
+            info.size = len(content)
+            # Explicitly clear +x in archive metadata to ensure installer/repair sets it
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(content))
+
+    dest = tmp_path / "extracted"
+    dest.mkdir()
+    safe_extract_archive(archive, dest)
+    StrataRuntimeManager._ensure_posix_executable(dest)
+
+    strata_bin = dest / "strata" / "bin" / "strata"
+    py_bin = dest / "strata" / "python" / "bin" / "python3.12"
+    dylib = dest / "strata" / "lib" / "libggml.dylib"
+    assert strata_bin.stat().st_mode & stat.S_IXUSR
+    assert py_bin.stat().st_mode & stat.S_IXUSR
+    assert dylib.stat().st_mode & stat.S_IXUSR
+
+    # Also verify pre-launch repair for pre-existing cached extractions
+    py_bin.chmod(0o644)
+    assert not (py_bin.stat().st_mode & stat.S_IXUSR)
+    StrataRuntimeManager._ensure_bundled_python_executable(strata_bin)
+    assert py_bin.stat().st_mode & stat.S_IXUSR
 
 
 # ---------------------------------------------------------------------------
@@ -571,6 +733,45 @@ def test_runtime_registry_persistence_and_routing(tmp_path):
         hardware_profile={"gpu_vram_gb": 24.0},
     )
     assert rt_id_fits == "llama-server"
+
+    # Catalog architecture inference maps qwen4* MoE -> qwen4exp (supported by Strata)
+    assert (
+        RuntimeRegistry._infer_arch_from_catalog(
+            {"id": "qwen4-35b-a3b-ud-q4-k-xl", "family": "qwen", "parameter_size": "35B-A3B"},
+            is_moe=True,
+        )
+        == "qwen4exp"
+    )
+    # Lazy-PLE split qwen4exp (total 33.75 GB, resident 23.02 GB <= 36 GB VRAM) runs on llama-server in auto
+    qwen4_ple_prof = ModelProfile(
+        model_id="qwen4-35b-a3b-ud-q4-k-xl",
+        model_path="/tmp/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        architecture="qwen4exp",
+        quantization="UD-Q4_K_XL",
+        size_gb=33.75,
+        resident_size_gb=23.021,
+        lazy_ple_gb=10.729,
+        has_lazy_ple=True,
+        is_moe=True,
+        expert_count=256,
+        expert_used_count=8,
+    )
+    assert (
+        reg.resolve_runtime_for_model(
+            "qwen4-35b-a3b-ud-q4-k-xl",
+            qwen4_ple_prof,
+            hardware_profile={"gpu_vram_gb": 36.0},
+        )[0]
+        == "llama-server"
+    )
+    assert (
+        reg.resolve_runtime_for_model(
+            "qwen4-35b-a3b-ud-q4-k-xl",
+            qwen4_ple_prof,
+            hardware_profile={"gpu_vram_gb": 16.0},
+        )[0]
+        == "strata"
+    )
 
     # Explicitly requesting Strata when not installed raises RuntimeError
     strata_rt._avail = False

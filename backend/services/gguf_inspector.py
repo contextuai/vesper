@@ -160,6 +160,31 @@ def _extract_arch_int(
     return int(val) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else default
 
 
+def _read_tensor_names(
+    stream: BinaryIO,
+    tensor_count: int,
+    version: int,
+    max_tensors: int = 64,
+) -> List[str]:
+    """Read tensor names from the GGUF tensor info table (must be positioned right after KVs)."""
+    names: List[str] = []
+    limit = min(int(tensor_count), max_tensors)
+    dim_size = 4 if version == 1 else 8
+    for _ in range(limit):
+        try:
+            tname = _read_string(stream, max_len=4096)
+            (n_dims,) = struct.unpack("<I", _read_exact(stream, 4))
+            if n_dims > 16:
+                break
+            # Skip n_dims * uint64/uint32 shape + uint32 ggml_type + uint64 data offset
+            stream.seek(int(n_dims) * dim_size + 4 + 8, io.SEEK_CUR)
+            if tname:
+                names.append(tname)
+        except (EOFError, ValueError, struct.error):
+            break
+    return names
+
+
 def inspect_gguf_stream(
     stream: BinaryIO,
     filename: Optional[str] = None,
@@ -181,6 +206,7 @@ def inspect_gguf_stream(
 
     kv: Dict[str, Any] = {}
     limit = min(int(kv_count), max_kv_pairs)
+    kv_fully_read = int(kv_count) <= max_kv_pairs
     for _ in range(limit):
         try:
             key = _read_string(stream, max_len=4096)
@@ -189,18 +215,45 @@ def inspect_gguf_stream(
             if key:
                 kv[key] = val
         except (EOFError, ValueError, struct.error):
+            kv_fully_read = False
             break
+
+    tensor_names: List[str] = []
+    if kv_fully_read and 0 < int(tensor_count) <= 64:
+        tensor_names = _read_tensor_names(stream, int(tensor_count), version)
 
     arch = str(kv.get("general.architecture") or "unknown").strip()
     name = str(kv.get("general.name") or "").strip()
     file_type = kv.get("general.file_type")
 
-    # Find context length and structural MoE metadata: check <arch>.* or any *.* key
+    # Find context length and structural MoE / MTP / PLE metadata: check <arch>.* or any *.* key
     context_length = _extract_arch_int(kv, arch, "context_length", default=4096)
     block_count = _extract_arch_int(kv, arch, "block_count", default=0)
     expert_count = _extract_arch_int(kv, arch, "expert_count", default=0)
     expert_used_count = _extract_arch_int(kv, arch, "expert_used_count", default=0)
+    nextn_predict_layers = _extract_arch_int(kv, arch, "nextn_predict_layers", default=0)
+    embedding_length_per_layer_input = _extract_arch_int(
+        kv, arch, "embedding_length_per_layer_input", default=0
+    )
+    ple_layers = kv.get(f"{arch}.ple.layers")
+    has_ple_config = bool(
+        embedding_length_per_layer_input > 0
+        or (isinstance(ple_layers, list) and len(ple_layers) > 0)
+    )
+    raw_split_no = kv.get("split.no")
+    split_no = (
+        int(raw_split_no)
+        if isinstance(raw_split_no, int) and not isinstance(raw_split_no, bool)
+        else None
+    )
+    raw_split_count = kv.get("split.count")
+    split_count = (
+        int(raw_split_count)
+        if isinstance(raw_split_count, int) and not isinstance(raw_split_count, bool) and raw_split_count > 0
+        else 1
+    )
     is_moe = bool(expert_count > 1)
+    has_mtp = bool(nextn_predict_layers > 0)
     active_param_ratio = (
         round(min(1.0, (expert_used_count / expert_count) + 0.08), 3)
         if is_moe and expert_used_count > 0
@@ -241,6 +294,13 @@ def inspect_gguf_stream(
         "expert_count": expert_count,
         "expert_used_count": expert_used_count,
         "is_moe": is_moe,
+        "has_mtp": has_mtp,
+        "nextn_predict_layers": nextn_predict_layers,
+        "embedding_length_per_layer_input": embedding_length_per_layer_input,
+        "has_ple_config": has_ple_config,
+        "split_no": split_no,
+        "split_count": split_count,
+        "tensor_names": tensor_names,
         "active_param_ratio": active_param_ratio,
         "chat_template": chat_template,
         "supports_tools": supports_tools,
@@ -330,16 +390,103 @@ def find_matching_mmproj(
     return None
 
 
+_SPLIT_FILE_RE = re.compile(r"^(.+?)-(\d{5})-of-(\d{5})$", re.IGNORECASE)
+
+
+def _discover_split_shards(file_path: Path) -> Tuple[Optional[str], int, int, List[Tuple[int, Path]]]:
+    """Return ``(prefix, this_idx, expected_count, sorted_shards)`` for split GGUFs."""
+    m = _SPLIT_FILE_RE.match(file_path.stem)
+    if not m:
+        return None, 1, 1, [(1, file_path)]
+    prefix, idx_str, total_str = m.group(1), m.group(2), m.group(3)
+    this_idx = int(idx_str)
+    expected_count = int(total_str)
+    if expected_count < 2 or not file_path.parent.is_dir():
+        return prefix, this_idx, 1, [(this_idx, file_path)]
+
+    shards: List[Tuple[int, Path]] = []
+    prefix_low = prefix.lower()
+    for entry in file_path.parent.iterdir():
+        if not entry.is_file() or not entry.name.lower().endswith(".gguf"):
+            continue
+        sm = _SPLIT_FILE_RE.match(entry.stem)
+        if not sm:
+            continue
+        if sm.group(1).lower() == prefix_low and int(sm.group(3)) == expected_count:
+            shards.append((int(sm.group(2)), entry))
+    shards.sort(key=lambda item: item[0])
+    if not shards:
+        shards = [(this_idx, file_path)]
+    return prefix, this_idx, expected_count, shards
+
+
+def _is_lazy_ple_shard_info(
+    primary_info: Dict[str, Any],
+    shard_info: Dict[str, Any],
+    shard_idx: int,
+) -> bool:
+    """Detect secondary PLE shards (e.g. Qwen4-35B-A3B Shard 2 ``per_layer_token_embd.weight``)
+    kept lazy on SSD via mmap/direct I/O rather than GPU/RAM-resident trunk weights."""
+    if shard_idx < 2 and (shard_info.get("split_no") or 0) < 1:
+        return False
+    arch = str(primary_info.get("architecture") or "").strip().lower()
+    has_ple_meta = arch.startswith("qwen4") or bool(primary_info.get("has_ple_config"))
+    if not has_ple_meta:
+        return False
+    tensors = shard_info.get("tensor_names") or []
+    return bool(tensors) and all("per_layer_token_embd" in t for t in tensors)
+
+
 def inspect_gguf_file(
     file_path: Union[str, Path],
     mmproj_filename: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Inspect a local ``.gguf`` file on disk and return its extracted metadata."""
+    """Inspect a local ``.gguf`` file (and sibling split shards, if present) on disk."""
     p = Path(file_path)
     if not p.is_file():
         raise FileNotFoundError(f"GGUF file not found: {file_path}")
     with open(p, "rb") as fh:
         info = inspect_gguf_stream(fh, filename=p.name)
+
+    _, this_idx, _, shards = _discover_split_shards(p)
+    # If caller pointed at Shard 2+, prefer Shard 1's canonical trunk metadata when present
+    if this_idx > 1 and shards and shards[0][0] == 1 and shards[0][1] != p:
+        try:
+            with open(shards[0][1], "rb") as fh1:
+                info = inspect_gguf_stream(fh1, filename=shards[0][1].name)
+        except Exception:
+            pass
+
+    total_bytes = 0
+    lazy_ple_bytes = 0
+    for shard_idx, shard_path in shards:
+        try:
+            sz = shard_path.stat().st_size
+        except OSError:
+            continue
+        total_bytes += sz
+        if shard_idx >= 2:
+            try:
+                with open(shard_path, "rb") as sfh:
+                    shard_info = inspect_gguf_stream(sfh, filename=shard_path.name)
+                if _is_lazy_ple_shard_info(info, shard_info, shard_idx):
+                    lazy_ple_bytes += sz
+            except Exception:
+                pass
+
+    if total_bytes <= 0:
+        try:
+            total_bytes = p.stat().st_size
+        except OSError:
+            total_bytes = 0
+
+    resident_bytes = max(0, total_bytes - lazy_ple_bytes)
+    info["shard_count"] = max(1, len(shards))
+    info["total_size_gb"] = round(total_bytes / (1024 ** 3), 3)
+    info["lazy_ple_gb"] = round(lazy_ple_bytes / (1024 ** 3), 3)
+    info["resident_size_gb"] = round(resident_bytes / (1024 ** 3), 3)
+    info["has_lazy_ple"] = bool(lazy_ple_bytes > 0)
+
     mmproj_path = find_matching_mmproj(p, mmproj_filename=mmproj_filename)
     info["has_mmproj"] = bool(mmproj_path)
     info["mmproj_path"] = mmproj_path
