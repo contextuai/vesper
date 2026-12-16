@@ -732,9 +732,20 @@ def test_fit_engine_and_dynamic_n_ctx_qwen4_lazy_ple_m4_pro(tmp_path, monkeypatc
     _write_sparse_gguf(s1, shard1_hdr, 23.021)
     _write_sparse_gguf(s2, shard2_hdr, 10.729)
 
-    monkeypatch.setattr("services.hardware.get_hardware_profile", lambda: m4_pro_48gb)
+    monkeypatch.setattr("services.hardware.get_hardware_profile", lambda *a, **kw: m4_pro_48gb)
+    monkeypatch.setattr("services.model_fit_engine.get_hardware_profile", lambda *a, **kw: m4_pro_48gb)
     monkeypatch.delenv("LOCAL_MODEL_MAX_CTX", raising=False)
     assert lms.LocalModelService._compute_dynamic_n_ctx(33.75, str(s1)) == 65536
+
+    cpu_16gb = {
+        "total_ram_gb": 16.0,
+        "available_ram_gb": 12.0,
+        "gpu_vram_gb": 0.0,
+        "has_gpu": False,
+    }
+    monkeypatch.setattr("services.hardware.get_hardware_profile", lambda *a, **kw: cpu_16gb)
+    monkeypatch.setattr("services.model_fit_engine.get_hardware_profile", lambda *a, **kw: cpu_16gb)
+    assert lms.LocalModelService._compute_dynamic_n_ctx(33.75, str(s1)) == 4096
 
 
 @pytest.mark.asyncio
