@@ -46,7 +46,7 @@ jobs:
       release_tag: ${{ steps.tag.outputs.release_tag }}
       should_release: ${{ steps.tag.outputs.should_release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve tag and verify (when applicable)
         id: tag
@@ -205,7 +205,7 @@ jobs:
       WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # ── Toolchains ──────────────────────────────────────────────────────
       - uses: actions/setup-node@v4
@@ -582,7 +582,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.compute.outputs.release_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
