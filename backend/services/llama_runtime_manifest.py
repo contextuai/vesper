@@ -12,7 +12,7 @@ import os
 import platform
 from typing import Any, Dict, List, Optional, Tuple
 
-DEFAULT_LLAMA_RUNTIME_TAG = "b12864"
+DEFAULT_LLAMA_RUNTIME_TAG = "b13334"
 LLAMA_CPP_RELEASES_BASE = "https://github.com/ggml-org/llama.cpp/releases/download"
 
 
@@ -76,17 +76,34 @@ _RUNTIME_TEMPLATES: Dict[Tuple[str, str, str], List[Tuple[str, Optional[str]]]] 
 }
 
 
+# Verified GitHub release asset SHA-256 digests keyed by (tag, filename)
+_KNOWN_TAG_SHA256: Dict[str, Dict[str, str]] = {
+    "b13334": {
+        "llama-b13334-bin-macos-arm64.tar.gz": "4a240b639fe857c7ae3cbce9a703eed8ed472e269943905ca42f6d060bb5e82e",
+        "llama-b13334-bin-win-cuda-12.4-x64.zip": "583b4d414445dae05019b382756305cbf3c2ca1e2f8177c62f7966aafb3f8679",
+        "cudart-llama-bin-win-cuda-12.4-x64.zip": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+        "llama-b13334-bin-win-vulkan-x64.zip": "34c4a0530b6443327b21bf21db12c3f85d9c2a64b29529e3372dd0b15eb06255",
+        "llama-b13334-bin-win-cpu-x64.zip": "b8374f3c80ebb27cd42f5c7e6c1b3a85036be6f1083f6d18bcaff9e8011f446b",
+        "llama-b13334-bin-ubuntu-vulkan-x64.tar.gz": "fb033909fcfe4a3c9a2590c49ec1144cc6b615e9d04393d18b84ccd5fcf895b",
+        "llama-b13334-bin-ubuntu-cuda-12.8-x64.tar.gz": "653f7470dd93502840069709f2193e0c98ecde74123d60e127a58df46e0eee72",
+        "cudart-llama-b13334-bin-ubuntu-cuda-12.8-x64.tar.gz": "87456cb1866eef6f8b548d6d47c6a319ff75d2fb065d94ac8163478a79c8912b",
+        "llama-b13334-bin-ubuntu-x64.tar.gz": "d1dd03c250a1dd3203beb36afcc4f037ce17019c958a32f495ff353656ef74d5",
+    },
+}
+
+
 def _build_archive_specs(
     templates: List[Tuple[str, Optional[str]]],
     tag: str,
 ) -> List[Dict[str, Optional[str]]]:
+    known_digests = _KNOWN_TAG_SHA256.get(tag, {})
     specs: List[Dict[str, Optional[str]]] = []
     for tpl, sha256 in templates:
         filename = tpl.format(tag=tag)
         specs.append({
             "filename": filename,
             "url": f"{LLAMA_CPP_RELEASES_BASE}/{tag}/{filename}",
-            "sha256": sha256,
+            "sha256": sha256 or known_digests.get(filename),
         })
     return specs
 

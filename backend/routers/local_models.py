@@ -572,6 +572,10 @@ async def get_model_runtime_compatibility(model_id: str):
     fit_input: Dict = dict(catalog_entry or {})
     fit_input.update({
         "size_gb": profile.size_gb or fit_input.get("size_gb") or 0.0,
+        "resident_size_gb": profile.resident_size_gb or profile.size_gb or fit_input.get("resident_size_gb") or fit_input.get("size_gb") or 0.0,
+        "lazy_ple_gb": float(profile.lazy_ple_gb or fit_input.get("lazy_ple_gb") or 0.0),
+        "has_lazy_ple": bool(profile.has_lazy_ple or fit_input.get("has_lazy_ple")),
+        "architecture": profile.architecture,
         "context_window": profile.context_length or fit_input.get("context_window") or 32768,
         "is_moe": profile.is_moe,
         "expert_count": profile.expert_count,

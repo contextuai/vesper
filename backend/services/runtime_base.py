@@ -81,6 +81,11 @@ class ModelProfile:
     mmproj_path: Optional[str] = None
     strata_pack_dir: Optional[str] = None
     strata_config_path: Optional[str] = None
+    has_mtp: bool = False
+    nextn_predict_layers: int = 0
+    resident_size_gb: Optional[float] = None
+    lazy_ple_gb: float = 0.0
+    has_lazy_ple: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -98,12 +103,23 @@ class ModelProfile:
         expert_used_count = int(info.get("expert_used_count") or 0)
         is_moe = bool(info.get("is_moe") or expert_count > 1)
         pack_dir = str(Path(strata_config_path).parent) if strata_config_path else None
+        total_gb = float(info.get("total_size_gb") or 0.0) or float(size_gb or 0.0)
+        raw_resident = info.get("resident_size_gb")
+        resident_gb = (
+            round(float(raw_resident), 3)
+            if isinstance(raw_resident, (int, float)) and float(raw_resident) > 0
+            else None
+        )
+        lazy_ple_gb = round(float(info.get("lazy_ple_gb") or 0.0), 3)
+        has_lazy_ple = bool(info.get("has_lazy_ple") or lazy_ple_gb > 0)
+        nextn_layers = int(info.get("nextn_predict_layers") or 0)
+        has_mtp = bool(info.get("has_mtp") or nextn_layers > 0)
         return cls(
             model_id=model_id,
             model_path=model_path,
             architecture=str(info.get("architecture") or "unknown"),
             quantization=str(info.get("quantization") or "Unknown"),
-            size_gb=round(float(size_gb or 0.0), 3),
+            size_gb=round(total_gb, 3),
             context_length=int(info.get("context_length") or 4096),
             block_count=int(info.get("block_count") or 0),
             expert_count=expert_count,
@@ -113,6 +129,11 @@ class ModelProfile:
             mmproj_path=info.get("mmproj_path"),
             strata_pack_dir=pack_dir,
             strata_config_path=strata_config_path,
+            has_mtp=has_mtp,
+            nextn_predict_layers=nextn_layers,
+            resident_size_gb=resident_gb,
+            lazy_ple_gb=lazy_ple_gb,
+            has_lazy_ple=has_lazy_ple,
         )
 
 
@@ -138,6 +159,8 @@ class RuntimeLaunchConfig:
     use_fit: bool = False
     slot_save_path: Optional[str] = None
     strata_config_path: Optional[str] = None
+    spec_type: Optional[str] = None
+    spec_draft_n_max: Optional[int] = None
     extra_args: List[str] = field(default_factory=list)
 
 
@@ -313,6 +336,8 @@ def safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
                 if src is not None:
                     with src, open(target, "wb") as dst:
                         shutil.copyfileobj(src, dst)
+                    if os.name != "nt" and (member.mode & 0o111):
+                        os.chmod(target, (member.mode & 0o755) | 0o100)
             elif member.issym():
                 linkname = member.linkname
                 if not linkname or linkname.startswith(("/", "\\")):

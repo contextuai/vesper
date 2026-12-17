@@ -48,6 +48,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SUPPORTED_STRATA_ARCHS = frozenset({
     "qwen3moe",
     "qwen3_moe",
+    "qwen4exp",
     "qwen4moe",
     "qwen4_moe",
     "deepseek2",
@@ -98,6 +99,9 @@ class StrataRuntimeManager(InferenceRuntime):
         self._last_error: Optional[str] = None
         self._active_binary: Optional[Path] = None
         self._active_backend: Optional[str] = None
+        self._detached_daemon: bool = False
+        self._launch_mode: Optional[str] = None
+        self._healthy_started: bool = False
         atexit.register(self.stop_sync)
 
     # ------------------------------------------------------------------
@@ -122,7 +126,16 @@ class StrataRuntimeManager(InferenceRuntime):
 
     @property
     def is_running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None and self._port is not None
+        if self._port is None:
+            return False
+        if self._detached_daemon:
+            return True
+        if self._proc is None:
+            return False
+        rc = self._proc.poll()
+        if rc is None:
+            return True
+        return self._launch_mode == "launch" and rc == 0 and self._healthy_started
 
     @property
     def base_url(self) -> Optional[str]:
@@ -378,18 +391,36 @@ class StrataRuntimeManager(InferenceRuntime):
 
     @staticmethod
     def _ensure_posix_executable(root: Path) -> None:
-        if os.name == "nt":
+        if os.name == "nt" or not root.exists():
             return
         for item in root.rglob("*"):
             if item.is_symlink() or not item.is_file():
                 continue
             name = item.name
-            if name == "strata" or name.endswith(".dylib") or ".so" in name:
+            in_bin_dir = item.parent.name == "bin"
+            is_python_bin = in_bin_dir and (name.startswith("python3") or name == "python")
+            if (
+                name == "strata"
+                or name.startswith("strata-")
+                or is_python_bin
+                or (in_bin_dir and name.startswith("pip"))
+                or name.endswith(".dylib")
+                or ".so" in name
+            ):
                 try:
                     mode = item.stat().st_mode
                     os.chmod(item, mode | 0o755)
                 except OSError:
                     pass
+
+    @classmethod
+    def _ensure_bundled_python_executable(cls, binary: Path) -> None:
+        """Ensure ``python/bin/python3*`` beside a managed ``strata`` install is executable."""
+        if os.name == "nt":
+            return
+        py_bin_dir = binary.parent.parent / "python" / "bin"
+        if py_bin_dir.is_dir():
+            cls._ensure_posix_executable(py_bin_dir)
 
     @staticmethod
     def _extract_expected_sha256(asset: Dict[str, Any]) -> Optional[str]:
@@ -617,7 +648,7 @@ class StrataRuntimeManager(InferenceRuntime):
                 pass
 
     async def start_with_config(self, config: RuntimeLaunchConfig) -> str:
-        """Spawn ``strata launch`` on an ephemeral loopback port and wait until healthy."""
+        """Spawn ``strata serve`` (config-backed) or ``strata launch`` on loopback and wait until healthy."""
         binary = self.find_binary()
         if binary is None:
             raise RuntimeError(
@@ -626,25 +657,44 @@ class StrataRuntimeManager(InferenceRuntime):
                 "or set VESPER_STRATA_BIN."
             )
 
+        self._ensure_bundled_python_executable(binary)
+
         if self.is_running:
             await self.stop()
 
         port = pick_free_port()
-        cmd: List[str] = [str(binary), "launch"]
         if config.strata_config_path:
-            cmd.extend(["--config", str(config.strata_config_path)])
+            launch_mode = "serve"
+            cmd: List[str] = [
+                str(binary),
+                "serve",
+                "--config",
+                str(config.strata_config_path),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--quiet",
+            ]
         else:
-            cmd.extend(["--model", str(config.model_path)])
-
-        cmd.extend([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--yes",
-            "--no-tui",
-            "--no-api-key",
-        ])
+            launch_mode = "launch"
+            cmd = [
+                str(binary),
+                "launch",
+                "--model-path",
+                str(config.model_path),
+                "--access",
+                "local",
+                "--listen",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--yes",
+                "--no-tui",
+                "--no-api-key",
+            ]
+            if config.n_ctx and int(config.n_ctx) > 0:
+                cmd.extend(["--context", str(int(config.n_ctx))])
 
         if config.extra_args:
             cmd.extend(str(a) for a in config.extra_args)
@@ -691,6 +741,9 @@ class StrataRuntimeManager(InferenceRuntime):
         self._port = port
         self._active_binary = binary
         self._active_backend = self.get_preferred_backend()
+        self._detached_daemon = False
+        self._launch_mode = launch_mode
+        self._healthy_started = False
 
         logger.info("Starting strata on 127.0.0.1:%d: %s", port, " ".join(cmd))
         proc = subprocess.Popen(cmd, **popen_kwargs)
@@ -710,30 +763,52 @@ class StrataRuntimeManager(InferenceRuntime):
         deadline = time.monotonic() + max(1.0, timeout_s)
         health_url = f"http://127.0.0.1:{port}/health"
         models_url = f"http://127.0.0.1:{port}/v1/models"
+        launcher_exited_ok = False
+        detached_grace_deadline: Optional[float] = None
 
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(2.0)) as client:
                 while time.monotonic() < deadline:
                     rc = proc.poll()
                     if rc is not None:
-                        if self._stderr_thread is not None:
-                            self._stderr_thread.join(timeout=0.5)
-                        stderr_tail = "\n".join(self._stderr_lines)
-                        msg = (
-                            f"strata exited early with code {rc}"
-                            + (f": {stderr_tail}" if stderr_tail else "")
-                        )
-                        self._last_error = msg
-                        self.stop_sync()
-                        raise RuntimeError(msg)
+                        if rc != 0 or launch_mode == "serve":
+                            if self._stderr_thread is not None:
+                                self._stderr_thread.join(timeout=0.5)
+                            stderr_tail = "\n".join(self._stderr_lines)
+                            msg = (
+                                f"strata exited early with code {rc}"
+                                + (f": {stderr_tail}" if stderr_tail else "")
+                            )
+                            self._last_error = msg
+                            self.stop_sync()
+                            raise RuntimeError(msg)
+                        if not launcher_exited_ok:
+                            launcher_exited_ok = True
+                            detached_grace_deadline = min(deadline, time.monotonic() + 3.0)
 
                     for probe_url in (health_url, models_url):
                         try:
                             resp = await client.get(probe_url)
                             if resp.status_code == 200:
+                                self._healthy_started = True
+                                if launcher_exited_ok or (launch_mode == "launch" and proc.poll() == 0):
+                                    self._detached_daemon = True
                                 return f"http://127.0.0.1:{port}"
                         except (httpx.ConnectError, httpx.ReadTimeout, httpx.ConnectTimeout, OSError):
                             pass
+
+                    if detached_grace_deadline is not None and time.monotonic() >= detached_grace_deadline:
+                        if self._stderr_thread is not None:
+                            self._stderr_thread.join(timeout=0.5)
+                        stderr_tail = "\n".join(self._stderr_lines)
+                        msg = (
+                            "strata launch exited with code 0 without an active server on "
+                            f"127.0.0.1:{port}"
+                            + (f": {stderr_tail}" if stderr_tail else "")
+                        )
+                        self._last_error = msg
+                        self.stop_sync()
+                        raise RuntimeError(msg)
 
                     await asyncio.sleep(0.15)
         except Exception:
@@ -753,10 +828,32 @@ class StrataRuntimeManager(InferenceRuntime):
     def stop_sync(self) -> None:
         """Synchronously terminate and reap the managed ``strata`` subprocess."""
         proc = self._proc
+        prev_binary = self._active_binary
+        was_detached = self._detached_daemon
+        prev_mode = self._launch_mode
+        was_healthy = self._healthy_started
         self._proc = None
         self._port = None
         self._active_binary = None
         self._active_backend = None
+        self._detached_daemon = False
+        self._launch_mode = None
+        self._healthy_started = False
+
+        proc_rc = proc.poll() if proc is not None else None
+        should_stop_daemon = was_detached or (
+            prev_mode == "launch" and proc_rc == 0 and was_healthy
+        )
+        if should_stop_daemon and prev_binary is not None and prev_binary.exists():
+            try:
+                subprocess.run(
+                    [str(prev_binary), "launch", "--stop"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15.0,
+                )
+            except Exception as exc:
+                logger.debug("Error stopping detached strata daemon: %s", exc)
 
         if proc is None:
             return
