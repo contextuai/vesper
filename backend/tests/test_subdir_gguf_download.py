@@ -136,7 +136,7 @@ async def test_download_sharded_subdir_gguf_preserves_slashes_and_registers_clea
 
         shard1_dest = models_dir / "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
         shard2_dest = models_dir / "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"
-        mmproj_dest = models_dir / "mmproj-F16.gguf"
+        mmproj_dest = models_dir / "qwen4-35b-a3b-mmproj-F16.gguf"
         assert shard1_dest.read_bytes() == shard1_bytes
         assert shard2_dest.read_bytes() == shard2_bytes
         assert mmproj_dest.read_bytes() == mmproj_bytes

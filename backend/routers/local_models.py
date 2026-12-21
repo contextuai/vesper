@@ -488,7 +488,7 @@ async def download_model(request: DownloadRequest):
     async def event_stream():
         async for progress in model_manager.download_model(request.model_id, hf_token=hf_token):
             yield f"data: {json.dumps(progress)}\n\n"
-            if progress.get("status") == "done":
+            if progress.get("status") in ("done", "error"):
                 try:
                     db = await get_database()
                     await sync_local_models_to_db(db)
@@ -519,7 +519,7 @@ async def download_custom_model(request: CustomDownloadRequest):
             mmproj_filename=request.mmproj_filename,
         ):
             yield f"data: {json.dumps(progress)}\n\n"
-            if progress.get("status") == "done":
+            if progress.get("status") in ("done", "error"):
                 try:
                     db = await get_database()
                     await sync_local_models_to_db(db)

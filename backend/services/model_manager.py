@@ -194,7 +194,7 @@ class ModelManager:
                 })
             else:
                 info.update({
-                    "id": f.stem.lower(),
+                    "id": f"custom-{f.stem.lower().replace(' ', '-')}",
                     "name": f.stem,
                     "provider": "Custom",
                     "parameter_size": "Unknown",
@@ -314,8 +314,11 @@ class ModelManager:
         except ValueError as exc:
             yield {"status": "error", "detail": str(exc)}
             return
+        from .gguf_inspector import resolve_local_mmproj_filename
+
         download_url = (entry.get("download_url") or "").strip() or None
-        dest_path = os.path.join(self.models_dir, self._local_filename(filename))
+        local_main_fn = self._local_filename(filename)
+        dest_path = os.path.join(self.models_dir, local_main_fn)
         mmproj_fn, mmproj_sha = await self._resolve_mmproj_for_entry(
             entry, repo_id, download_url, hf_token
         )
@@ -326,7 +329,10 @@ class ModelManager:
                 yield {"status": "error", "detail": str(exc)}
                 return
         mmproj_dest = (
-            os.path.join(self.models_dir, self._local_filename(mmproj_fn))
+            os.path.join(
+                self.models_dir,
+                resolve_local_mmproj_filename(local_main_fn, mmproj_fn),
+            )
             if mmproj_fn
             else None
         )
@@ -693,7 +699,10 @@ class ModelManager:
                 except Exception as exc:
                     return {"error": str(exc)}
 
+            from .gguf_inspector import resolve_local_mmproj_filename
+
             filename = self._sanitize_hf_path(filename)
+            local_main_fn = self._local_filename(filename)
             if self._is_sharded_filename(filename):
                 m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", filename, re.IGNORECASE)
                 total_shards = int(m.group(2))
@@ -705,6 +714,11 @@ class ModelManager:
             else:
                 filenames = [filename]
 
+            file_specs: List[tuple[str, str]] = [
+                (name, os.path.join(self.models_dir, self._local_filename(name)))
+                for name in filenames
+            ]
+
             # Check if catalog entry or caller specifies a paired multimodal projector (mmproj)
             mmproj_raw = (
                 (mmproj_filename or (entry.get("mmproj_filename") if entry else None) or "")
@@ -712,15 +726,19 @@ class ModelManager:
                 or None
             )
             mmproj_fn = self._sanitize_hf_path(mmproj_raw) if mmproj_raw else None
-            if mmproj_fn and mmproj_fn not in filenames:
-                filenames.append(mmproj_fn)
-
             mmproj_dest: Optional[str] = (
-                os.path.join(self.models_dir, self._local_filename(mmproj_fn))
+                os.path.join(
+                    self.models_dir,
+                    resolve_local_mmproj_filename(local_main_fn, mmproj_fn),
+                )
                 if mmproj_fn
                 else None
             )
-            newly_downloaded_paths: List[str] = []
+            if mmproj_fn and mmproj_dest and mmproj_fn not in filenames:
+                filenames.append(mmproj_fn)
+                file_specs.append((mmproj_fn, mmproj_dest))
+
+            newly_downloaded_main_paths: List[str] = []
 
             # Support local file:// URI or filesystem path for air-gapped enterprise mirrors
             if download_url and not is_http_source:
@@ -732,12 +750,12 @@ class ModelManager:
                 if not src_path.is_file():
                     return {"error": f"Model source file not found: {src_path}"}
                 Path(self.models_dir).mkdir(parents=True, exist_ok=True)
-                dest = os.path.join(self.models_dir, self._local_filename(filename))
+                dest = os.path.join(self.models_dir, local_main_fn)
                 Path(dest).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_path, dest)
                 total_size = os.path.getsize(dest)
                 downloaded_paths = [dest]
-                newly_downloaded_paths = [dest]
+                newly_downloaded_main_paths = [dest]
             else:
                 session = requests.Session()
                 parsed_target = urlparse(egress_target)
@@ -753,8 +771,7 @@ class ModelManager:
                 # Resolve sizes up front for overall progress + disk-space check
                 jobs = []  # (url, dest_path, size_or_None)
                 all_dests = []
-                for name in filenames:
-                    dest_item = os.path.join(self.models_dir, self._local_filename(name))
+                for name, dest_item in file_specs:
                     all_dests.append(dest_item)
                     # Skip files already fully present on disk (e.g. main GGUF exists, only mmproj missing)
                     if os.path.isfile(dest_item) and not os.path.isfile(dest_item + ".part"):
@@ -800,7 +817,8 @@ class ModelManager:
                     if result.get("cancelled") or result.get("error"):
                         return result
                     completed_offset += result["size"]
-                    newly_downloaded_paths.append(dest_item)
+                    if dest_item != mmproj_dest:
+                        newly_downloaded_main_paths.append(dest_item)
 
                 dest = all_dests[0]
                 downloaded_paths = all_dests
@@ -819,17 +837,8 @@ class ModelManager:
             )
             try:
                 verification = verify_gguf_sha256(dest, expected_sha256)
-                expected_mmproj_sha = (
-                    (mmproj_sha256 or (entry.get("mmproj_sha256") if entry else None) or "")
-                    .strip()
-                    .lower()
-                )
-                if expected_mmproj_sha.startswith("sha256:"):
-                    expected_mmproj_sha = expected_mmproj_sha[7:].strip()
-                if expected_mmproj_sha and mmproj_dest and os.path.isfile(mmproj_dest):
-                    verify_gguf_sha256(mmproj_dest, expected_mmproj_sha, require_checksum=False)
             except ModelIntegrityError as exc:
-                for p in newly_downloaded_paths:
+                for p in newly_downloaded_main_paths:
                     try:
                         if os.path.isfile(p):
                             os.unlink(p)
@@ -837,6 +846,26 @@ class ModelManager:
                         pass
                 self._audit_integrity_failed(model_id, dest, str(exc), expected_sha256)
                 return {"error": str(exc)}
+
+            expected_mmproj_sha = (
+                (mmproj_sha256 or (entry.get("mmproj_sha256") if entry else None) or "")
+                .strip()
+                .lower()
+            )
+            if expected_mmproj_sha.startswith("sha256:"):
+                expected_mmproj_sha = expected_mmproj_sha[7:].strip()
+            if expected_mmproj_sha and mmproj_dest and os.path.isfile(mmproj_dest):
+                try:
+                    verify_gguf_sha256(mmproj_dest, expected_mmproj_sha, require_checksum=False)
+                except ModelIntegrityError as exc:
+                    # Only unlink the mismatched projector — preserve already-verified main GGUF shards.
+                    try:
+                        if os.path.isfile(mmproj_dest):
+                            os.unlink(mmproj_dest)
+                    except OSError:
+                        pass
+                    self._audit_integrity_failed(model_id, mmproj_dest, str(exc), expected_mmproj_sha)
+                    return {"error": str(exc)}
 
             if record_egress and is_http_source:
                 record_egress(egress_target, "model_download", total_size)
@@ -999,7 +1028,7 @@ class ModelManager:
     def _is_mmproj_shared(self, mmproj_name: str, deleting_paths: set) -> bool:
         """Return True if another installed model (outside ``deleting_paths``) still uses ``mmproj_name``."""
         from .model_catalog import LOCAL_MODEL_CATALOG
-        from .gguf_inspector import find_matching_mmproj
+        from .gguf_inspector import find_matching_mmproj, resolve_local_mmproj_filename
         from .local_model_seeder import _strip_vendor_prefix
 
         filename_to_catalog = {}
@@ -1012,16 +1041,20 @@ class ModelManager:
             if stripped != base_fn:
                 filename_to_catalog.setdefault(stripped, cat)
 
+        mmproj_low = mmproj_name.lower()
         for item in self.list_installed():
             item_path = Path(item["path"]).resolve()
             if item_path in deleting_paths:
                 continue
             cat = filename_to_catalog.get(Path(item["filename"]).name.lower())
             cat_mmproj = (cat.get("mmproj_filename") or "").strip() if cat else ""
-            if cat_mmproj and Path(cat_mmproj.replace("\\", "/")).name.lower() == mmproj_name.lower():
-                return True
-            matched = find_matching_mmproj(item_path)
-            if matched and Path(matched).name.lower() == mmproj_name.lower():
+            if cat_mmproj:
+                cat_raw = Path(cat_mmproj.replace("\\", "/")).name.lower()
+                cat_scoped = resolve_local_mmproj_filename(item["filename"], cat_mmproj).lower()
+                if mmproj_low in (cat_raw, cat_scoped):
+                    return True
+            matched = find_matching_mmproj(item_path, mmproj_filename=cat_mmproj or None)
+            if matched and Path(matched).name.lower() == mmproj_low:
                 return True
         return False
 
@@ -1032,9 +1065,15 @@ class ModelManager:
 
         entry = get_model(model_id)
         if not entry:
+            clean_id = str(model_id or "").strip()
+            if clean_id.lower().startswith("local:"):
+                clean_id = clean_id[len("local:"):]
+            clean_low = clean_id.lower()
             model_path = None
             for m in self.list_installed():
-                if m["id"] == model_id:
+                inst_id = str(m.get("id") or "").lower()
+                inst_stem = Path(str(m.get("filename") or "")).stem.lower()
+                if clean_low in (inst_id, inst_stem):
                     model_path = m["path"]
                     break
             if not model_path:
@@ -1132,9 +1171,15 @@ class ModelManager:
             yield {"status": "error", "detail": str(exc)}
             return
 
-        dest_path = os.path.join(self.models_dir, self._local_filename(hf_filename))
+        from .gguf_inspector import resolve_local_mmproj_filename
+
+        local_main_fn = self._local_filename(hf_filename)
+        dest_path = os.path.join(self.models_dir, local_main_fn)
         mmproj_dest = (
-            os.path.join(self.models_dir, self._local_filename(mmproj_fn))
+            os.path.join(
+                self.models_dir,
+                resolve_local_mmproj_filename(local_main_fn, mmproj_fn),
+            )
             if mmproj_fn
             else None
         )

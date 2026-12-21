@@ -39,7 +39,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { AlertTriangle, X } from "lucide-react";
 
 export default function ChatPage() {
-  const { aiMode } = useAiMode();
+  const { aiMode, setAiMode } = useAiMode();
   const aiModeRef = useRef(aiMode);
   aiModeRef.current = aiMode;
   const modelsFetchSeqRef = useRef(0);
@@ -161,7 +161,11 @@ export default function ChatPage() {
         changed = true;
       }
       if (modelParam) {
-        setSelectedModelId(modelParam.startsWith("local:") ? modelParam : `local:${modelParam}`);
+        const normalized = modelParam.startsWith("local:") ? modelParam : `local:${modelParam}`;
+        setSelectedModelId(normalized);
+        if (aiModeRef.current !== "local" && normalized.startsWith("local:")) {
+          setAiMode("local");
+        }
         params.delete("model");
         changed = true;
       }
@@ -190,6 +194,11 @@ export default function ChatPage() {
       setSelectedModelId((prevSelected) => {
         const currentValid = data.some((m) => m.id === prevSelected && m.enabled);
         if (currentValid) return prevSelected;
+        if (prevSelected && prevSelected.startsWith("local:") && !prevSelected.startsWith("local:custom-")) {
+          const customAlias = `local:custom-${prevSelected.slice("local:".length)}`;
+          const aliasMatch = data.find((m) => m.id === customAlias && m.enabled);
+          if (aliasMatch) return aliasMatch.id;
+        }
         const first = data.find((m) => m.enabled);
         return first ? first.id : null;
       });
