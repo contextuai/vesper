@@ -491,3 +491,248 @@ def test_ai_chat_local_vision_image_only_and_unsupported_warning(
     assert any(p.get("is_final") is True for p in meta_events)
     for evt in meta_events:
         assert "vision projector" in evt["metadata"]["runtime_warning"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests: generic mmproj collision, shard preservation, custom ID
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_two_vision_models_sharing_generic_mmproj_filename_do_not_collide(
+    tmp_path, db_proxy, monkeypatch
+):
+    import requests
+    import urllib.request
+    from services.gguf_inspector import find_matching_mmproj, resolve_local_mmproj_filename
+
+    model_a_bytes = _make_gguf_bytes(b"qwen35-main")
+    mmproj_a_bytes = _make_gguf_bytes(b"qwen35-mmproj")
+    model_b_bytes = _make_gguf_bytes(b"qwen4-main")
+    mmproj_b_bytes = _make_gguf_bytes(b"qwen4-mmproj")
+
+    files = {
+        "/org/qwen35-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf": model_a_bytes,
+        "/org/qwen35-GGUF/resolve/main/mmproj-F16.gguf": mmproj_a_bytes,
+        "/org/qwen4-GGUF/resolve/main/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": model_b_bytes,
+        "/org/qwen4-GGUF/resolve/main/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": model_b_bytes,
+        "/org/qwen4-GGUF/resolve/main/mmproj-F16.gguf": mmproj_b_bytes,
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_HEAD(self):
+            body = files.get(self.path)
+            if body is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+
+        def do_GET(self):
+            body = files.get(self.path)
+            if body is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        hhd.merge_catalog_entries([
+            {
+                "id": "qwen35-collision-a",
+                "name": "Qwen3.5 9B",
+                "hf_repo": "org/qwen35-GGUF",
+                "hf_filename": "Qwen3.5-9B-Q4_K_M.gguf",
+                "sha256": hashlib.sha256(model_a_bytes).hexdigest(),
+                "mmproj_filename": "mmproj-F16.gguf",
+                "mmproj_sha256": hashlib.sha256(mmproj_a_bytes).hexdigest(),
+                "supports_vision": True,
+            },
+            {
+                "id": "qwen4-collision-b",
+                "name": "Qwen4 35B A3B",
+                "hf_repo": "org/qwen4-GGUF",
+                "hf_filename": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                "sha256": hashlib.sha256(model_b_bytes).hexdigest(),
+                "mmproj_filename": "mmproj-F16.gguf",
+                "mmproj_sha256": hashlib.sha256(mmproj_b_bytes).hexdigest(),
+                "supports_vision": True,
+            },
+        ])
+
+        orig_head = requests.Session.head
+        orig_get = requests.Session.get
+
+        def _rewrite(url: str) -> str:
+            if url.startswith("https://huggingface.co/"):
+                return f"http://127.0.0.1:{port}/" + url[len("https://huggingface.co/"):]
+            return url
+
+        monkeypatch.setattr(requests.Session, "head", lambda self, url, **kw: orig_head(self, _rewrite(url), **kw))
+        monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: orig_get(self, _rewrite(url), **kw))
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: None)
+
+        models_dir = tmp_path / "models"
+        models_dir.mkdir()
+        mgr = ModelManager(models_dir=str(models_dir))
+
+        events_a = [e async for e in mgr.download_model("qwen35-collision-a")]
+        assert events_a[-1]["status"] == "done"
+        events_b = [e async for e in mgr.download_model("qwen4-collision-b")]
+        assert events_b[-1]["status"] == "done"
+
+        scoped_a = models_dir / resolve_local_mmproj_filename("Qwen3.5-9B-Q4_K_M.gguf", "mmproj-F16.gguf")
+        scoped_b = models_dir / resolve_local_mmproj_filename(
+            "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "mmproj-F16.gguf"
+        )
+        assert scoped_a != scoped_b
+        assert scoped_a.read_bytes() == mmproj_a_bytes
+        assert scoped_b.read_bytes() == mmproj_b_bytes
+
+        # Each model pairs with its own scoped projector
+        model_a_path = models_dir / "Qwen3.5-9B-Q4_K_M.gguf"
+        model_b_path = models_dir / "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+        assert find_matching_mmproj(model_a_path, mmproj_filename="mmproj-F16.gguf") == str(scoped_a)
+        assert find_matching_mmproj(model_b_path, mmproj_filename="mmproj-F16.gguf") == str(scoped_b)
+        assert find_matching_mmproj(model_a_path) == str(scoped_a)
+        assert find_matching_mmproj(model_b_path) == str(scoped_b)
+
+        # Seeder registers both with their distinct scoped mmproj paths
+        monkeypatch.setattr("services.local_model_seeder.MODELS_DIR", str(models_dir))
+        synced = await sync_local_models_to_db(db_proxy)
+        assert synced == 2
+        docs = {d["id"]: d async for d in db_proxy["models"].find({})}
+        assert docs["local:qwen35-collision-a"]["model_metadata"]["mmproj_path"] == str(scoped_a)
+        assert docs["local:qwen4-collision-b"]["model_metadata"]["mmproj_path"] == str(scoped_b)
+
+        # Deleting model A removes only model A's projector, leaving model B intact
+        del_res = mgr.delete_model("qwen35-collision-a")
+        assert del_res["status"] == "deleted"
+        assert not scoped_a.exists()
+        assert scoped_b.exists()
+    finally:
+        hhd.restore_builtin_catalog()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.asyncio
+async def test_mmproj_sha_mismatch_preserves_verified_main_shards(tmp_path, monkeypatch):
+    import requests
+    import urllib.request
+
+    shard1_bytes = _make_gguf_bytes(b"verified-shard-1")
+    shard2_bytes = _make_gguf_bytes(b"verified-shard-2")
+    bad_mmproj_bytes = _make_gguf_bytes(b"wrong-mmproj")
+
+    files = {
+        "/org/sharded-vl/resolve/main/ShardedVL-00001-of-00002.gguf": shard1_bytes,
+        "/org/sharded-vl/resolve/main/ShardedVL-00002-of-00002.gguf": shard2_bytes,
+        "/org/sharded-vl/resolve/main/mmproj-F16.gguf": bad_mmproj_bytes,
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_HEAD(self):
+            body = files.get(self.path)
+            if body is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+
+        def do_GET(self):
+            body = files.get(self.path)
+            if body is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        hhd.merge_catalog_entries([
+            {
+                "id": "sharded-vl-mismatch",
+                "name": "Sharded VL",
+                "hf_repo": "org/sharded-vl",
+                "hf_filename": "ShardedVL-00001-of-00002.gguf",
+                "sha256": hashlib.sha256(shard1_bytes).hexdigest(),
+                "mmproj_filename": "mmproj-F16.gguf",
+                "mmproj_sha256": "0" * 64,
+                "supports_vision": True,
+            }
+        ])
+
+        orig_head = requests.Session.head
+        orig_get = requests.Session.get
+
+        def _rewrite(url: str) -> str:
+            if url.startswith("https://huggingface.co/"):
+                return f"http://127.0.0.1:{port}/" + url[len("https://huggingface.co/"):]
+            return url
+
+        monkeypatch.setattr(requests.Session, "head", lambda self, url, **kw: orig_head(self, _rewrite(url), **kw))
+        monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: orig_get(self, _rewrite(url), **kw))
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: None)
+
+        models_dir = tmp_path / "models"
+        models_dir.mkdir()
+        mgr = ModelManager(models_dir=str(models_dir))
+
+        events = [e async for e in mgr.download_model("sharded-vl-mismatch")]
+        assert events[-1]["status"] == "error"
+        assert "mismatch" in events[-1]["detail"].lower()
+
+        # Verified main shards must remain intact; only bad projector is deleted
+        assert (models_dir / "ShardedVL-00001-of-00002.gguf").read_bytes() == shard1_bytes
+        assert (models_dir / "ShardedVL-00002-of-00002.gguf").read_bytes() == shard2_bytes
+        assert not (models_dir / "shardedvl-mmproj-F16.gguf").exists()
+    finally:
+        hhd.restore_builtin_catalog()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.asyncio
+async def test_list_installed_custom_id_matches_seeder(tmp_path, db_proxy, monkeypatch):
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    gguf_path = models_dir / "My Custom Model Q4_K_M.gguf"
+    gguf_path.write_bytes(_make_gguf_bytes(b"custom-weights"))
+
+    mgr = ModelManager(models_dir=str(models_dir))
+    installed = mgr.list_installed()
+    assert len(installed) == 1
+    assert installed[0]["id"] == "custom-my-custom-model-q4_k_m"
+
+    monkeypatch.setattr("services.local_model_seeder.MODELS_DIR", str(models_dir))
+    synced = await sync_local_models_to_db(db_proxy)
+    assert synced == 1
+    docs = [d async for d in db_proxy["models"].find({})]
+    assert len(docs) == 1
+    assert docs[0]["id"] == f"local:{installed[0]['id']}"

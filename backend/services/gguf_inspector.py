@@ -346,6 +346,30 @@ def _normalize_mmproj_base(stem: str) -> str:
     return _normalize_gguf_base(s)
 
 
+def resolve_local_mmproj_filename(model_filename: str, mmproj_filename: str) -> str:
+    """Return a collision-safe local filename for a companion ``mmproj`` file.
+
+    If ``mmproj_filename`` is already model-specific (e.g.
+    ``mmproj-vision-demo-f16.gguf``), its basename is kept as-is.
+    If it is generic (e.g. ``mmproj-F16.gguf``), it is prefixed with the
+    normalized base name of ``model_filename`` (e.g.
+    ``qwen4-35b-a3b-mmproj-F16.gguf``) so multiple vision models can coexist
+    in the same models directory without overwriting each other.
+    """
+    raw_name = Path(str(mmproj_filename or "").replace("\\", "/").strip()).name
+    if not raw_name:
+        return ""
+    cand_base = _normalize_mmproj_base(Path(raw_name).stem)
+    if cand_base not in _GENERIC_MMPROJ_BASES:
+        return raw_name
+    model_base = _normalize_gguf_base(
+        Path(str(model_filename or "").replace("\\", "/").strip()).stem
+    )
+    if model_base:
+        return f"{model_base}-{raw_name}"
+    return raw_name
+
+
 def find_matching_mmproj(
     model_path: Union[str, Path],
     mmproj_filename: Optional[str] = None,
@@ -360,31 +384,39 @@ def find_matching_mmproj(
         if not parent.is_dir():
             return None
 
+        explicit_name: Optional[str] = None
         if mmproj_filename:
-            explicit_name = Path(str(mmproj_filename).strip()).name
+            explicit_name = Path(str(mmproj_filename).replace("\\", "/").strip()).name
             if not explicit_name:
                 return None
-            explicit_path = parent / explicit_name
-            return str(explicit_path) if explicit_path.is_file() else None
+            scoped_name = resolve_local_mmproj_filename(p.name, explicit_name)
+            if scoped_name:
+                scoped_path = parent / scoped_name
+                if scoped_path.is_file():
+                    return str(scoped_path)
+            # If the caller named a model-specific projector file, do not fall back
+            # to a different projector file on disk.
+            if _normalize_mmproj_base(Path(explicit_name).stem) not in _GENERIC_MMPROJ_BASES:
+                return None
 
         candidates = sorted(
             f
             for f in parent.iterdir()
             if f.is_file() and "mmproj" in f.name.lower() and f.name.lower().endswith(".gguf")
         )
-        if not candidates:
-            return None
-
         model_base = _normalize_gguf_base(p.stem)
-        if not model_base:
-            return None
+        if candidates and model_base:
+            for cand in candidates:
+                cand_base = _normalize_mmproj_base(cand.stem)
+                if cand_base in _GENERIC_MMPROJ_BASES:
+                    continue
+                if model_base == cand_base or model_base.startswith(f"{cand_base}-"):
+                    return str(cand)
 
-        for cand in candidates:
-            cand_base = _normalize_mmproj_base(cand.stem)
-            if cand_base in _GENERIC_MMPROJ_BASES:
-                continue
-            if model_base == cand_base or model_base.startswith(f"{cand_base}-"):
-                return str(cand)
+        if explicit_name:
+            explicit_path = parent / explicit_name
+            if explicit_path.is_file():
+                return str(explicit_path)
     except Exception:
         return None
     return None
