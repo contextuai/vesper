@@ -448,6 +448,66 @@ def generate_abom(
         active_model = {"loaded": False}
 
     try:
+        from services.opencode_runtime_manager import opencode_runtime_manager as _oc_mgr
+
+        raw_coding = dict(_oc_mgr.get_abom_info())
+        binary_path = raw_coding.get("binary_path")
+        if (
+            not raw_coding.get("sha256")
+            and isinstance(binary_path, str)
+            and os.path.isfile(binary_path)
+        ):
+            try:
+                cached_sha = _get_cached_sha256(binary_path)
+                if cached_sha:
+                    raw_coding["sha256"] = cached_sha
+                    raw_coding["hash_status"] = "cached"
+                else:
+                    raw_coding["sha256"] = compute_file_sha256_cached(binary_path)
+                    raw_coding["hash_status"] = "computed"
+            except Exception as sha_exc:
+                logger.warning(
+                    "Failed to compute SHA-256 for coding runtime %s: %s",
+                    binary_path,
+                    sha_exc,
+                )
+        expected_sha = raw_coding.get("expected_sha256")
+        if (
+            expected_sha
+            and raw_coding.get("sha256")
+            and raw_coding.get("integrity_verified") is None
+        ):
+            raw_coding["integrity_verified"] = (
+                str(raw_coding["sha256"]).lower() == str(expected_sha).lower()
+            )
+        coding_runtime: Dict[str, Any] = {
+            "runtime_id": raw_coding.get("runtime_id", "opencode"),
+            "available": bool(raw_coding.get("available", False)),
+            "running": bool(raw_coding.get("running", False)),
+            "version": raw_coding.get("version"),
+            "license": raw_coding.get("license", "MIT"),
+            "binary_path": binary_path,
+            "sha256": raw_coding.get("sha256"),
+            "expected_sha256": expected_sha,
+            "integrity_verified": raw_coding.get("integrity_verified"),
+            "hash_status": raw_coding.get("hash_status"),
+        }
+    except Exception as exc:
+        logger.debug("ABOM coding_runtime degraded gracefully: %s", exc)
+        coding_runtime = {
+            "runtime_id": "opencode",
+            "available": False,
+            "running": False,
+            "version": None,
+            "license": "MIT",
+            "binary_path": None,
+            "sha256": None,
+            "expected_sha256": None,
+            "integrity_verified": None,
+            "hash_status": "unavailable",
+        }
+
+    try:
         audit_summary: Dict[str, Any] = target_repo.summary_counts_sync()
     except Exception as exc:
         logger.warning("ABOM audit_summary unavailable: %s", exc)
@@ -462,6 +522,7 @@ def generate_abom(
         "catalog_policy": catalog_policy,
         "installed_models": installed_models,
         "active_model": active_model,
+        "coding_runtime": coding_runtime,
         "audit_summary": audit_summary,
     }
 

@@ -321,14 +321,73 @@ def _parse_provider(model_name: str) -> Tuple[str, str]:
     return "local", model_name
 
 
+def _require_v1_access(http_request: Request) -> None:
+    """Allow /v1 access for authenticated internal clients or when the local server is enabled."""
+    if getattr(http_request.state, "vesper_internal_client", False) is True:
+        return
+    from routers.local_models import is_local_server_enabled
+
+    if not is_local_server_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Local OpenAI /v1 server is disabled in Settings -> Developer.",
+        )
+
+
+def _redact_messages_including_tools(
+    messages: List[Dict[str, Any]],
+    dlp_service: Any,
+    policy: Dict[str, Any],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Redact message content and string assistant tool_call arguments without mutating input."""
+    redacted_messages, dlp_summary = dlp_service.redact_messages(messages, policy=policy)
+    counts_by_category: Dict[str, int] = dict(dlp_summary.get("counts_by_category") or {})
+
+    for msg in redacted_messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        tool_calls = msg.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            continue
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if not isinstance(fn, dict):
+                continue
+            args = fn.get("arguments")
+            if not isinstance(args, str) or not args:
+                continue
+            res = dlp_service.scan_and_redact(args, policy=policy)
+            if res.total_redactions > 0:
+                fn["arguments"] = res.redacted_text
+                for cat, cnt in res.counts_by_category.items():
+                    counts_by_category[cat] = counts_by_category.get(cat, 0) + cnt
+
+    total = sum(counts_by_category.values())
+    combined_summary: Dict[str, Any] = {
+        "total_redactions": total,
+        "total": total,
+        "categories": sorted(counts_by_category.keys()),
+        "counts_by_category": counts_by_category,
+    }
+    return redacted_messages, combined_summary
+
+
 def _emit_openai_chunk(
     completion_id: str,
     model_id: str,
     created: int,
     content: str = "",
     finish_reason: Optional[str] = None,
+    tool_calls: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Serialize a single OpenAI SSE chat.completion.chunk to ``data: {...}\\n\\n``."""
+    delta: Dict[str, Any] = {}
+    if content:
+        delta["content"] = content
+    if tool_calls is not None:
+        delta["tool_calls"] = tool_calls
     chunk: Dict[str, Any] = {
         "id": completion_id,
         "created": created,
@@ -336,7 +395,7 @@ def _emit_openai_chunk(
         "object": "chat.completion.chunk",
         "choices": [{
             "index": 0,
-            "delta": {"content": content} if content else {},
+            "delta": delta,
             "finish_reason": finish_reason,
         }],
     }
@@ -415,7 +474,7 @@ async def _resolve_model_and_load(model_name: str) -> Tuple[Dict[str, Any], Dict
 # ── GET /v1/models ───────────────────────────────────────────────────────────
 
 @router.get("/v1/models")
-async def list_models(db=Depends(get_database)):
+async def list_models(http_request: Request, db=Depends(get_database)):
     """List all available models in OpenAI format.
 
     Includes:
@@ -423,13 +482,7 @@ async def list_models(db=Depends(get_database)):
     - Cloud provider models for each saved provider key
     - Ollama models discovered from a running local Ollama server
     """
-    from routers.local_models import is_local_server_enabled
-
-    if not is_local_server_enabled():
-        raise HTTPException(
-            status_code=503,
-            detail="Local OpenAI /v1 server is disabled in Settings -> Developer.",
-        )
+    _require_v1_access(http_request)
 
     from services.model_manager import model_manager
     from services.cloud_provider_service import CloudProviderService
@@ -542,13 +595,7 @@ async def chat_completions(
     Routes by model-id prefix to the appropriate provider.
     Bare model names use the local llama-cpp path.
     """
-    from routers.local_models import is_local_server_enabled
-
-    if not is_local_server_enabled():
-        raise HTTPException(
-            status_code=503,
-            detail="Local OpenAI /v1 server is disabled in Settings -> Developer.",
-        )
+    _require_v1_access(http_request)
 
     include_thinking = http_request.query_params.get("include_thinking", "").lower() in ("true", "1", "yes")
     client_name = (http_request.headers.get("X-Vesper-Client") or "external").strip() or "external"
@@ -593,8 +640,8 @@ async def chat_completions(
             if not net_guard.is_loopback_url(target_url):
                 dlp_settings = dlp_service.get_dlp_settings()
                 if dlp_settings.get("enabled", True):
-                    messages, dlp_summary = dlp_service.redact_messages(
-                        messages, policy=dlp_settings
+                    messages, dlp_summary = _redact_messages_including_tools(
+                        messages, dlp_service, dlp_settings
                     )
                     dlp_redactions = int(dlp_summary.get("total_redactions", 0))
                     if dlp_redactions > 0:
@@ -690,13 +737,19 @@ async def _cloud_stream_iter(
         stop=stop or None,
     )
 
+    tool_kwargs: Dict[str, Any] = {}
+    if request.tools is not None:
+        tool_kwargs["tools"] = request.tools
+    if request.tool_choice is not None:
+        tool_kwargs["tool_choice"] = request.tool_choice
+
     if provider == "anthropic":
         api_key = creds.get("api_key") or ""
         if not api_key:
             raise HTTPException(401, "Anthropic API key not configured")
         from services.anthropic_direct_service import AnthropicDirectService
         svc = AnthropicDirectService()
-        return svc.stream_chat(messages, api_key=api_key, **kwargs)
+        return svc.stream_chat(messages, api_key=api_key, **kwargs, **tool_kwargs)
 
     if provider == "openai":
         api_key = creds.get("api_key") or ""
@@ -704,7 +757,7 @@ async def _cloud_stream_iter(
             raise HTTPException(401, "OpenAI API key not configured")
         from services.openai_direct_service import OpenAIDirectService
         svc = OpenAIDirectService()
-        return svc.stream_chat(messages, api_key=api_key, **kwargs)
+        return svc.stream_chat(messages, api_key=api_key, **kwargs, **tool_kwargs)
 
     if provider == "google":
         api_key = creds.get("api_key") or ""
@@ -712,7 +765,7 @@ async def _cloud_stream_iter(
             raise HTTPException(401, "Google API key not configured")
         from services.google_direct_service import GoogleDirectService
         svc = GoogleDirectService()
-        return svc.stream_chat(messages, api_key=api_key, **kwargs)
+        return svc.stream_chat(messages, api_key=api_key, **kwargs, **tool_kwargs)
 
     if provider == "bedrock":
         aws_key = creds.get("aws_access_key_id") or ""
@@ -738,7 +791,7 @@ async def _cloud_stream_iter(
         api_key = creds.get("api_key") or None  # optional for keyless servers
         from services.openai_direct_service import OpenAIDirectService
         svc = OpenAIDirectService()
-        return svc.stream_chat(messages, api_key=api_key, base_url=base_url, **kwargs)
+        return svc.stream_chat(messages, api_key=api_key, base_url=base_url, **kwargs, **tool_kwargs)
 
     raise HTTPException(400, f"Unknown provider: {provider!r}")
 
@@ -761,6 +814,13 @@ async def _stream_cloud_chat(
         if event["type"] == "delta":
             out_tokens += 1
             yield _emit_openai_chunk(completion_id, model_id, created, content=event["content"])
+        elif event["type"] == "tool_calls":
+            yield _emit_openai_chunk(
+                completion_id,
+                model_id,
+                created,
+                tool_calls=event["tool_calls"],
+            )
         elif event["type"] == "done":
             usage = event.get("usage") or {}
             prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
@@ -803,12 +863,32 @@ async def _sync_cloud_chat(
     """Accumulate the normalized stream and return a single chat.completion."""
     t0 = time.monotonic()
     content_parts: List[str] = []
+    accumulated_tool_calls: Dict[int, Dict[str, Any]] = {}
     finish_reason = "stop"
     usage: Dict[str, int] = {}
 
     async for event in stream_iter:
         if event["type"] == "delta":
             content_parts.append(event["content"])
+        elif event["type"] == "tool_calls":
+            for tc_delta in event.get("tool_calls") or []:
+                if not isinstance(tc_delta, dict):
+                    continue
+                idx = int(tc_delta.get("index", 0) or 0)
+                entry = accumulated_tool_calls.setdefault(
+                    idx,
+                    {"id": "", "type": "", "function": {"name": "", "arguments": ""}},
+                )
+                if tc_delta.get("id"):
+                    entry["id"] += str(tc_delta["id"])
+                if tc_delta.get("type"):
+                    entry["type"] += str(tc_delta["type"])
+                fn_delta = tc_delta.get("function")
+                if isinstance(fn_delta, dict):
+                    if fn_delta.get("name"):
+                        entry["function"]["name"] += str(fn_delta["name"])
+                    if fn_delta.get("arguments"):
+                        entry["function"]["arguments"] += str(fn_delta["arguments"])
         elif event["type"] == "done":
             finish_reason = event.get("finish_reason", "stop")
             usage = event.get("usage", {})
@@ -832,6 +912,24 @@ async def _sync_cloud_chat(
     )
 
     full_content = "".join(content_parts)
+    if accumulated_tool_calls:
+        tool_calls_list: List[Dict[str, Any]] = []
+        for idx in sorted(accumulated_tool_calls.keys()):
+            tc = accumulated_tool_calls[idx]
+            if not tc["type"]:
+                tc["type"] = "function"
+            if not tc["id"]:
+                tc["id"] = f"call_{uuid.uuid4().hex[:24]}"
+            tool_calls_list.append(tc)
+        message: Dict[str, Any] = {
+            "role": "assistant",
+            "content": full_content or None,
+            "tool_calls": tool_calls_list,
+        }
+        finish_reason = "tool_calls"
+    else:
+        message = {"role": "assistant", "content": full_content}
+
     return {
         "id": completion_id,
         "object": "chat.completion",
@@ -839,7 +937,7 @@ async def _sync_cloud_chat(
         "model": model_id,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": full_content},
+            "message": message,
             "finish_reason": finish_reason,
         }],
         "usage": usage,
@@ -1193,7 +1291,7 @@ async def _stream_chat(
 # Text / FIM completions for inline autocomplete (Copilot-style plugins)
 
 @router.post("/v1/completions")
-async def completions(request: CompletionRequest):
+async def completions(request: CompletionRequest, http_request: Request):
     """OpenAI-compatible text completions endpoint with FIM support.
 
     Used by IDE extensions for inline code autocomplete:
@@ -1203,13 +1301,7 @@ async def completions(request: CompletionRequest):
 
     Compatible with: Continue.dev, Tabby, Cody, llama.cpp server clients.
     """
-    from routers.local_models import is_local_server_enabled
-
-    if not is_local_server_enabled():
-        raise HTTPException(
-            status_code=503,
-            detail="Local OpenAI /v1 server is disabled in Settings -> Developer.",
-        )
+    _require_v1_access(http_request)
 
     catalog_entry, model_config = await _resolve_model_and_load(request.model)
 

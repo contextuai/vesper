@@ -50,6 +50,7 @@ from routers.audit import router as audit_router
 from routers.enterprise import router as enterprise_router
 from routers.tool_approvals import router as tool_approvals_router
 from routers.automations import router as automations_router
+from routers.coding import router as coding_router
 import settings as app_settings
 
 # ---------------------------------------------------------------------------
@@ -103,15 +104,20 @@ async def sidecar_token_middleware(request: Request, call_next):
 
     if path.startswith("/v1/"):
         from routers.local_models import get_v1_auth_config
+        from services.internal_v1_auth import is_valid_internal_v1_token
+
+        auth_header = (request.headers.get("Authorization") or "").strip()
+        provided = (
+            auth_header[7:].strip()
+            if auth_header.lower().startswith("bearer ")
+            else ""
+        )
+        if provided and is_valid_internal_v1_token(provided):
+            request.state.vesper_internal_client = True
+            return await call_next(request)
 
         v1_auth = get_v1_auth_config()
         if v1_auth.get("require_auth") and v1_auth.get("api_key"):
-            auth_header = (request.headers.get("Authorization") or "").strip()
-            provided = (
-                auth_header[7:].strip()
-                if auth_header.lower().startswith("bearer ")
-                else ""
-            )
             if not provided or not hmac.compare_digest(provided, str(v1_auth["api_key"])):
                 return JSONResponse(
                     status_code=401,
@@ -171,6 +177,7 @@ app.include_router(audit_router)
 app.include_router(enterprise_router)
 app.include_router(tool_approvals_router)
 app.include_router(automations_router)
+app.include_router(coding_router)
 
 
 # ---------------------------------------------------------------------------
@@ -596,6 +603,13 @@ async def shutdown_event():
             await auto_sched.stop()
     except Exception:
         logger.exception("Error stopping AutomationScheduler")
+
+    try:
+        from services.opencode_runtime_manager import opencode_runtime_manager
+
+        await opencode_runtime_manager.stop_all()
+    except Exception:
+        logger.exception("Error stopping OpenCode background servers")
 
 
 # ---------------------------------------------------------------------------

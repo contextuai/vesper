@@ -235,6 +235,8 @@ def _serialize_automation(doc: Dict[str, Any]) -> Dict[str, Any]:
         "watch_folder_path": doc.get("watch_folder_path"),
         "execution_policy": doc.get("execution_policy", "read_only"),
         "output_save_path": doc.get("output_save_path"),
+        "target_type": doc.get("target_type", "prompt"),
+        "code_task_config": doc.get("code_task_config"),
         "max_tokens": int(doc.get("max_tokens", 2048)),
         "timeout_seconds": int(doc.get("timeout_seconds", 120)),
         "enabled": bool(doc.get("enabled", True)),
@@ -263,6 +265,8 @@ def _serialize_run(doc: Dict[str, Any]) -> Dict[str, Any]:
         "folder_changes": list(doc.get("folder_changes") or []),
         "proposed_artifact_path": doc.get("proposed_artifact_path"),
         "artifact_written": bool(doc.get("artifact_written", False)),
+        "code_task_id": doc.get("code_task_id"),
+        "diff_summary": doc.get("diff_summary"),
         "dlp_redactions": int(doc.get("dlp_redactions", 0)),
         "dlp_categories": list(doc.get("dlp_categories") or []),
         "prompt_tokens": int(doc.get("prompt_tokens", 0)),
@@ -524,6 +528,17 @@ class AutomationService:
             )
 
         t0 = time.monotonic()
+        if doc.get("target_type") == "code_task":
+            return await self._run_code_task_automation(
+                automation_id,
+                doc,
+                started_at=started_at,
+                t0=t0,
+                dry_run=dry_run,
+                trigger_source=trigger_source,
+                folder_changes=folder_changes,
+            )
+
         run_doc = await self.run_repo.create_run(
             {
                 "automation_id": automation_id,
@@ -725,6 +740,240 @@ class AutomationService:
             )
             return _serialize_run(updated_run or run_doc)
 
+    async def _run_code_task_automation(
+        self,
+        automation_id: str,
+        doc: Dict[str, Any],
+        *,
+        started_at: str,
+        t0: float,
+        dry_run: bool,
+        trigger_source: str,
+        folder_changes: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        from services.enterprise_policy import is_code_agent_allowed
+
+        if not is_code_agent_allowed():
+            blocked_run = await self.run_repo.create_run(
+                {
+                    "automation_id": automation_id,
+                    "automation_name": doc.get("name", ""),
+                    "status": "blocked_policy",
+                    "trigger_source": trigger_source,
+                    "dry_run": dry_run,
+                    "model_id": doc.get("model_id", "__DEFAULT__"),
+                    "output_text": "",
+                    "error_message": "Blocked by enterprise policy (allow_code_agent=false).",
+                    "citations": [],
+                    "folder_changes": list(folder_changes or []),
+                    "artifact_written": False,
+                    "code_task_id": None,
+                    "diff_summary": None,
+                    "dlp_redactions": 0,
+                    "dlp_categories": [],
+                    "started_at": started_at,
+                    "completed_at": _iso_utc(_utc_now()),
+                }
+            )
+            _emit_audit(
+                "AUTOMATION_FAILED",
+                automation_id,
+                error=True,
+                details={
+                    "reason": "blocked_code_agent_policy",
+                    "run_id": str(blocked_run.get("_id") or blocked_run.get("id")),
+                },
+            )
+            raise PermissionError("Code Agent is disabled by enterprise policy.")
+
+        run_doc = await self.run_repo.create_run(
+            {
+                "automation_id": automation_id,
+                "automation_name": doc.get("name", ""),
+                "status": "running",
+                "trigger_source": trigger_source,
+                "dry_run": dry_run,
+                "model_id": doc.get("model_id", "__DEFAULT__"),
+                "output_text": "",
+                "citations": [],
+                "folder_changes": list(folder_changes or []),
+                "proposed_artifact_path": doc.get("output_save_path"),
+                "artifact_written": False,
+                "code_task_id": None,
+                "diff_summary": None,
+                "dlp_redactions": 0,
+                "dlp_categories": [],
+                "started_at": started_at,
+            }
+        )
+        run_id = str(run_doc.get("_id") or run_doc.get("id"))
+
+        try:
+            from models.coding_models import CodeTaskCreate
+            from services.code_orchestrator_service import CodeOrchestratorService
+
+            today_str = _utc_now().strftime("%Y-%m-%d")
+            changes_list = list(folder_changes or [])
+            changes_block = (
+                "\n".join(f"- {p}" for p in changes_list)
+                if changes_list
+                else "- (no file changes reported)"
+            )
+            rendered_prompt = (
+                str(doc.get("prompt") or "")
+                .replace("{date}", today_str)
+                .replace("{folder_changes}", changes_block)
+            )
+
+            cfg = dict(doc.get("code_task_config") or {})
+            workspace_root = str(cfg.get("workspace_root") or "").strip()
+            if not workspace_root:
+                raise ValueError(
+                    "code_task automation requires code_task_config.workspace_root"
+                )
+
+            team = dict(cfg.get("team") or {})
+            if not team.get("orchestrator_model_id"):
+                team["orchestrator_model_id"] = doc.get("model_id") or "__DEFAULT__"
+            # Prevent unattended decomposed runs from stalling on manual plan approval.
+            if team.get("orchestration_mode") == "decomposed":
+                team["auto_approve_plan"] = True
+
+            code_timeout = int(
+                cfg.get("timeout_seconds") or doc.get("timeout_seconds", 600)
+            )
+            code_timeout = max(30, min(3600, code_timeout))
+
+            task_payload = CodeTaskCreate(
+                title=str(doc.get("name") or "Scheduled Code Task")[:160],
+                prompt=rendered_prompt,
+                workspace_root=workspace_root,
+                team=team,
+                base_branch=cfg.get("base_branch"),
+                timeout_seconds=code_timeout,
+            )
+
+            orchestrator = CodeOrchestratorService(self.db)
+            created_task = await orchestrator.create_task(
+                task_payload, auto_start=False
+            )
+            code_task_id = str(created_task.get("_id") or created_task.get("id"))
+            await self.run_repo.update_run(run_id, {"code_task_id": code_task_id})
+
+            if team.get("orchestration_mode") == "decomposed":
+                done_task = await orchestrator.run_plan_phase(code_task_id)
+            else:
+                done_task = await orchestrator.run_delegated(code_task_id)
+
+            diff_summary = done_task.get("diff_summary") or {
+                "files": [],
+                "file_count": 0,
+                "has_changes": False,
+                "additions": 0,
+                "deletions": 0,
+            }
+            has_changes = bool(diff_summary.get("has_changes"))
+            exec_policy = doc.get("execution_policy", "read_only")
+            artifact_written = False
+
+            if dry_run or exec_policy == "read_only":
+                await orchestrator.discard_task(code_task_id)
+                final_status = "completed"
+                artifact_written = False
+            elif exec_policy == "ask_approval":
+                final_status = "awaiting_approval" if has_changes else "completed"
+                artifact_written = False
+            elif exec_policy == "trusted":
+                if has_changes:
+                    await orchestrator.apply_task(code_task_id)
+                    artifact_written = True
+                final_status = "completed"
+            else:
+                await orchestrator.discard_task(code_task_id)
+                final_status = "completed"
+
+            completed_at = _iso_utc(_utc_now())
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            output_text = (
+                done_task.get("review_summary")
+                or done_task.get("output_summary")
+                or f"Code task {code_task_id} completed ({diff_summary.get('file_count', 0)} file(s) changed)."
+            )
+
+            updated_run = await self.run_repo.update_run(
+                run_id,
+                {
+                    "status": final_status,
+                    "output_text": output_text,
+                    "code_task_id": code_task_id,
+                    "diff_summary": diff_summary,
+                    "artifact_written": artifact_written,
+                    "duration_ms": duration_ms,
+                    "completed_at": completed_at,
+                },
+            )
+            next_run_at = (
+                compute_next_run(
+                    doc.get("trigger_type", "manual"),
+                    interval_minutes=doc.get("interval_minutes"),
+                    cron_expression=doc.get("cron_expression"),
+                )
+                if doc.get("enabled", True)
+                else None
+            )
+            await self.repo.record_run_metadata(
+                automation_id,
+                status=final_status,
+                last_run_at=completed_at,
+                next_run_at=next_run_at,
+            )
+            _emit_audit(
+                "AUTOMATION_EXECUTED",
+                automation_id,
+                details={
+                    "run_id": run_id,
+                    "code_task_id": code_task_id,
+                    "status": final_status,
+                    "dry_run": dry_run,
+                    "artifact_written": artifact_written,
+                },
+            )
+            return _serialize_run(updated_run or run_doc)
+        except Exception as exc:
+            completed_at = _iso_utc(_utc_now())
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            updated_run = await self.run_repo.update_run(
+                run_id,
+                {
+                    "status": "failed",
+                    "error_message": str(exc),
+                    "duration_ms": duration_ms,
+                    "completed_at": completed_at,
+                },
+            )
+            next_run_at = (
+                compute_next_run(
+                    doc.get("trigger_type", "manual"),
+                    interval_minutes=doc.get("interval_minutes"),
+                    cron_expression=doc.get("cron_expression"),
+                )
+                if doc.get("enabled", True)
+                else None
+            )
+            await self.repo.record_run_metadata(
+                automation_id,
+                status="failed",
+                last_run_at=completed_at,
+                next_run_at=next_run_at,
+            )
+            _emit_audit(
+                "AUTOMATION_FAILED",
+                automation_id,
+                error=True,
+                details={"run_id": run_id, "error": str(exc)},
+            )
+            return _serialize_run(updated_run or run_doc)
+
     async def approve_run(
         self, run_id: str, note: Optional[str] = None
     ) -> Dict[str, Any]:
@@ -738,7 +987,13 @@ class AutomationService:
 
         artifact_written = False
         proposed_path = run_doc.get("proposed_artifact_path")
-        if proposed_path and not run_doc.get("dry_run"):
+        code_task_id = run_doc.get("code_task_id")
+        if code_task_id and not run_doc.get("dry_run"):
+            from services.code_orchestrator_service import CodeOrchestratorService
+
+            await CodeOrchestratorService(self.db).apply_task(str(code_task_id))
+            artifact_written = True
+        elif proposed_path and not run_doc.get("dry_run"):
             proposed_path = safe_write_markdown(
                 proposed_path, run_doc.get("output_text", "")
             )
@@ -760,6 +1015,7 @@ class AutomationService:
             run_doc.get("automation_id", ""),
             details={
                 "run_id": run_id,
+                "code_task_id": code_task_id,
                 "artifact_written": artifact_written,
             },
         )
@@ -776,6 +1032,12 @@ class AutomationService:
                 f"Run '{run_id}' is in state '{run_doc.get('status')}', not 'awaiting_approval'"
             )
 
+        code_task_id = run_doc.get("code_task_id")
+        if code_task_id:
+            from services.code_orchestrator_service import CodeOrchestratorService
+
+            await CodeOrchestratorService(self.db).discard_task(str(code_task_id))
+
         reviewed_at = _iso_utc(_utc_now())
         updated = await self.run_repo.update_run(
             run_id,
@@ -789,7 +1051,7 @@ class AutomationService:
         _emit_audit(
             "AUTOMATION_REJECTED",
             run_doc.get("automation_id", ""),
-            details={"run_id": run_id},
+            details={"run_id": run_id, "code_task_id": code_task_id},
         )
         return _serialize_run(updated or run_doc)
 
