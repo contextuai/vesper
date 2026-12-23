@@ -415,7 +415,7 @@ export function ProviderCard({ guide, saved, onSave, onTest, onRemove }: Provide
           data-testid={`save-btn-${guide.id}`}
           className={cn(
             "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors",
-            "bg-primary-500 text-white hover:bg-primary-600",
+            "bg-primary-500 text-on-primary hover:bg-primary-600",
             "disabled:opacity-50 disabled:cursor-not-allowed",
           )}
         >

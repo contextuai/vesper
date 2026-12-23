@@ -49,7 +49,7 @@ export function Tabs({ tabs, activeTab, onChange, className }: TabsProps) {
                 className={cn(
                   "px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums",
                   active
-                    ? "bg-primary-500 text-white"
+                    ? "bg-primary-500 text-on-primary"
                     : "bg-neutral-200 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300"
                 )}
               >

@@ -305,7 +305,7 @@ export function CommandPalette({
                           className={cn(
                             "p-2 rounded-lg shrink-0",
                             active
-                              ? "bg-primary-500 text-white"
+                              ? "bg-primary-500 text-on-primary"
                               : "bg-neutral-100 dark:bg-neutral-800 text-neutral-500 dark:text-neutral-400"
                           )}
                         >

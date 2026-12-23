@@ -587,7 +587,7 @@ export default function PersonasPage() {
           </button>
           <button
             onClick={openCreate}
-            className="flex items-center gap-2 px-4 py-2.5 bg-primary-500 hover:bg-primary-600 text-white rounded-full text-sm font-medium shadow-sm shadow-primary-500/25 transition-all active:scale-[0.98]"
+            className="flex items-center gap-2 px-4 py-2.5 bg-primary-500 hover:bg-primary-600 text-on-primary rounded-full text-sm font-medium shadow-sm shadow-primary-500/25 transition-all active:scale-[0.98]"
           >
             <Plus className="w-4 h-4" />
             Add MCP / Connector
@@ -684,7 +684,7 @@ export default function PersonasPage() {
           {personas.length === 0 && (
             <button
               onClick={openCreate}
-              className="inline-flex items-center gap-2 px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white rounded-full text-sm font-medium transition-all active:scale-[0.98]"
+              className="inline-flex items-center gap-2 px-4 py-2 bg-primary-500 hover:bg-primary-600 text-on-primary rounded-full text-sm font-medium transition-all active:scale-[0.98]"
             >
               <Plus className="w-4 h-4" />
               Create Connector
@@ -1168,7 +1168,7 @@ export default function PersonasPage() {
                       className={cn(
                         "w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold transition-colors",
                         wizardStep >= 1
-                          ? "bg-primary-500 text-white"
+                          ? "bg-primary-500 text-on-primary"
                           : "bg-neutral-200 dark:bg-neutral-700 text-neutral-500"
                       )}
                     >
@@ -1186,7 +1186,7 @@ export default function PersonasPage() {
                       className={cn(
                         "w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold transition-colors",
                         wizardStep >= 2
-                          ? "bg-primary-500 text-white"
+                          ? "bg-primary-500 text-on-primary"
                           : "bg-neutral-200 dark:bg-neutral-700 text-neutral-500"
                       )}
                     >
@@ -1644,7 +1644,7 @@ export default function PersonasPage() {
                   {wizardStep === 1 && (
                     <button
                       onClick={() => setWizardStep(2)}
-                      className="flex items-center gap-2 px-5 py-2 rounded-lg bg-primary-500 text-white hover:bg-primary-600 transition-colors text-sm font-medium"
+                      className="flex items-center gap-2 px-5 py-2 rounded-lg bg-primary-500 text-on-primary hover:bg-primary-600 transition-colors text-sm font-medium"
                     >
                       Next <ArrowRight className="w-4 h-4" />
                     </button>
@@ -1653,7 +1653,7 @@ export default function PersonasPage() {
                     <button
                       onClick={handleSave}
                       disabled={!form.name.trim() || saving || loadingEditCreds || credLoadFailed}
-                      className="flex items-center gap-2 px-5 py-2 rounded-lg bg-primary-500 text-white hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors text-sm font-medium"
+                      className="flex items-center gap-2 px-5 py-2 rounded-lg bg-primary-500 text-on-primary hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors text-sm font-medium"
                     >
                       {saving || loadingEditCreds ? (
                         <Loader2 className="w-4 h-4 animate-spin" />

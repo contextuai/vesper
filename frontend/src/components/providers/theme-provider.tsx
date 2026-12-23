@@ -3,6 +3,7 @@ import { createContext, useContext, useState, useEffect, useCallback, ReactNode 
 export type Theme = "light" | "dark" | "system";
 
 export type ColorThemeId =
+  | "monochrome-ink"
   | "solo-terracotta"
   | "vesper-indigo"
   | "sovereign-emerald"
@@ -22,13 +23,22 @@ export interface ColorThemeOption {
 
 export const M3_COLOR_THEMES: ColorThemeOption[] = [
   {
+    id: "monochrome-ink",
+    name: "Vesper Monochrome",
+    subtitle: "Crisp black & white — paper light and obsidian dark",
+    primaryHex: "#18181B",
+    surfaceDarkHex: "#09090B",
+    surfaceLightHex: "#FAFAFA",
+    badge: "Default",
+  },
+  {
     id: "sovereign-emerald",
     name: "Vesper Emerald",
     subtitle: "Signature Vesper green — jade on deep forest obsidian",
     primaryHex: "#10B981",
     surfaceDarkHex: "#051510",
     surfaceLightHex: "#F0FAF5",
-    badge: "Vesper",
+    badge: "Classic",
   },
   {
     id: "solo-terracotta",
@@ -78,8 +88,8 @@ const COLOR_THEME_EXPLICIT_KEY = "contextuai-color-theme-explicit";
 
 const VALID_IDS = new Set<ColorThemeId>(M3_COLOR_THEMES.map((t) => t.id));
 
-/** Brand default for Vesper: Sovereign Emerald. */
-export const DEFAULT_COLOR_THEME: ColorThemeId = "sovereign-emerald";
+/** Brand default for Vesper: Black & White Monochrome. */
+export const DEFAULT_COLOR_THEME: ColorThemeId = "monochrome-ink";
 
 function readInitialColorTheme(): ColorThemeId {
   if (typeof window === "undefined") return DEFAULT_COLOR_THEME;
@@ -107,7 +117,7 @@ const ThemeContext = createContext<ThemeContextType>({
   theme: "system",
   setTheme: () => {},
   resolvedTheme: "dark",
-  colorTheme: "sovereign-emerald",
+  colorTheme: "monochrome-ink",
   setColorTheme: () => {},
   resetColorThemeToBrand: () => {},
 });

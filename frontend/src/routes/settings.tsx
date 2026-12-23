@@ -598,14 +598,14 @@ function AppearanceTab() {
                     : "border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:border-neutral-300 dark:hover:border-neutral-700"
                 )}
               >
-                <div
-                  className={cn(
-                    "flex items-center justify-center w-10 h-10 rounded-xl",
-                    isSelected
-                      ? "bg-primary-500 text-white"
-                      : "bg-neutral-100 dark:bg-neutral-800 text-neutral-500 dark:text-neutral-400"
-                  )}
-                >
+                  <div
+                    className={cn(
+                      "flex items-center justify-center w-10 h-10 rounded-xl",
+                      isSelected
+                        ? "bg-primary-500 text-on-primary"
+                        : "bg-neutral-100 dark:bg-neutral-800 text-neutral-500 dark:text-neutral-400"
+                    )}
+                  >
                   <Icon className="w-5 h-5" />
                 </div>
                 <span className="text-sm font-medium text-neutral-900 dark:text-white">
@@ -681,7 +681,7 @@ function AppearanceTab() {
             </p>
           </div>
           <Badge variant="default" dot>
-            {M3_COLOR_THEMES.find((t) => t.id === colorTheme)?.name || "Warm Ember"}
+            {M3_COLOR_THEMES.find((t) => t.id === colorTheme)?.name || "Vesper Monochrome"}
           </Badge>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -701,11 +701,24 @@ function AppearanceTab() {
               >
                 <div className="flex items-center -space-x-1.5 shrink-0">
                   <span
-                    className="w-7 h-7 rounded-full border-2 border-white dark:border-neutral-900 shadow-sm"
-                    style={{ backgroundColor: item.primaryHex }}
+                    className={cn(
+                      "w-7 h-7 rounded-full border-2 shadow-sm",
+                      item.id === "monochrome-ink"
+                        ? "border-neutral-300 dark:border-neutral-700"
+                        : "border-white dark:border-neutral-900"
+                    )}
+                    style={{
+                      backgroundColor:
+                        item.id === "monochrome-ink" ? item.surfaceLightHex : item.primaryHex,
+                    }}
                   />
                   <span
-                    className="w-6 h-6 rounded-full border-2 border-white dark:border-neutral-900 shadow-sm"
+                    className={cn(
+                      "w-6 h-6 rounded-full border-2 shadow-sm",
+                      item.id === "monochrome-ink"
+                        ? "border-neutral-300 dark:border-neutral-700"
+                        : "border-white dark:border-neutral-900"
+                    )}
                     style={{ backgroundColor: item.surfaceDarkHex }}
                   />
                 </div>

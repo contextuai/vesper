@@ -48,6 +48,7 @@ export default {
     extend: {
       colors: {
         primary: m3Primary,
+        "on-primary": "rgb(var(--m3-on-primary) / <alpha-value>)",
         secondary: secondaryColors,
         neutral: m3Neutral,
         dark: m3Neutral,
