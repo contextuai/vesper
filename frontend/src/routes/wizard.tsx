@@ -53,10 +53,10 @@ const PROVIDERS = [
     name: "Local AI",
     subtitle: "Free & private. Runs on\nyour computer.",
     icon: Monitor,
-    iconBg: "bg-emerald-100 dark:bg-emerald-500/20",
-    iconColor: "text-emerald-600 dark:text-emerald-400",
+    iconBg: "bg-primary-100 dark:bg-primary-500/20",
+    iconColor: "text-primary-600 dark:text-primary-300",
     badge: "Recommended",
-    badgeColor: "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400",
+    badgeColor: "bg-primary-100 text-primary-700 dark:bg-primary-500/20 dark:text-primary-300",
     models: LOCAL_MODELS.map((m) => ({ id: m.id, name: `${m.name} by ${m.maker} (${m.size})`, tag: m.tag })),
     isLocal: true,
   },
@@ -79,8 +79,8 @@ const PROVIDERS = [
     name: "OpenAI (GPT-4)",
     subtitle: "Strong alternative with image\ngeneration.",
     icon: Zap,
-    iconBg: "bg-emerald-100 dark:bg-emerald-500/20",
-    iconColor: "text-emerald-600 dark:text-emerald-400",
+    iconBg: "bg-neutral-100 dark:bg-neutral-800",
+    iconColor: "text-neutral-700 dark:text-neutral-300",
     pricingUrl: "https://openai.com/api/pricing",
     models: [
       { id: "gpt-4o", name: "GPT-4o", tag: "Recommended" },
@@ -111,7 +111,7 @@ const PROVIDERS = [
     iconBg: "bg-violet-100 dark:bg-violet-500/20",
     iconColor: "text-violet-600 dark:text-violet-400",
     badge: "Free",
-    badgeColor: "bg-green-100 text-green-700 dark:bg-green-500/20 dark:text-green-400",
+    badgeColor: "bg-primary-100 text-primary-700 dark:bg-primary-500/20 dark:text-primary-300",
     models: [
       { id: "llama3.2:3b", name: "Llama 3.2 (3B)", tag: "Lightweight" },
       { id: "llama3.1:8b", name: "Llama 3.1 (8B)", tag: "Recommended" },
@@ -507,8 +507,8 @@ export default function WizardPage() {
             <div className={cn(
               "relative rounded-2xl border-2 p-6 mb-6 transition-all overflow-hidden",
               isLocal
-                ? "border-emerald-500 bg-gradient-to-br from-emerald-50 via-white to-emerald-50/50 dark:from-emerald-500/10 dark:via-neutral-900 dark:to-emerald-500/5"
-                : "border-emerald-300 dark:border-emerald-800 bg-white dark:bg-neutral-900 hover:border-emerald-400 cursor-pointer"
+                ? "border-primary-500 bg-gradient-to-br from-primary-50 via-white to-primary-50/40 dark:from-primary-500/10 dark:via-neutral-900 dark:to-primary-500/5"
+                : "border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:border-primary-400 cursor-pointer"
             )}
               onClick={() => {
                 if (!isLocal) {
@@ -520,18 +520,18 @@ export default function WizardPage() {
               }}
             >
               {/* Decorative glow */}
-              <div className="absolute -top-20 -right-20 w-40 h-40 bg-emerald-400/10 dark:bg-emerald-400/5 rounded-full blur-3xl" />
+              <div className="absolute -top-20 -right-20 w-40 h-40 bg-primary-400/10 dark:bg-primary-400/5 rounded-full blur-3xl" />
 
               {/* Header row */}
               <div className="relative flex items-center justify-between mb-4">
                 <div className="flex items-center gap-3">
-                  <div className="p-2.5 rounded-xl bg-emerald-100 dark:bg-emerald-500/20">
-                    <Monitor className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
+                  <div className="p-2.5 rounded-xl bg-primary-100 dark:bg-primary-500/20">
+                    <Monitor className="w-5 h-5 text-primary-600 dark:text-primary-300" />
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
                       <h2 className="text-lg font-bold text-neutral-900 dark:text-white">Local AI</h2>
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400">
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-primary-100 text-primary-700 dark:bg-primary-500/20 dark:text-primary-300">
                         Recommended
                       </span>
                     </div>
@@ -541,8 +541,8 @@ export default function WizardPage() {
                   </div>
                 </div>
                 {isLocal && (
-                  <div className="w-6 h-6 rounded-full bg-emerald-500 flex items-center justify-center">
-                    <Check className="w-3.5 h-3.5 text-white" />
+                  <div className="w-6 h-6 rounded-full bg-primary-500 flex items-center justify-center">
+                    <Check className="w-3.5 h-3.5 text-on-primary" />
                   </div>
                 )}
               </div>
@@ -557,7 +557,7 @@ export default function WizardPage() {
                 ].map((f) => (
                   <span
                     key={f.label}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 text-[11px] font-medium"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-primary-50 dark:bg-primary-500/10 border border-primary-200 dark:border-primary-500/30 text-primary-700 dark:text-primary-300 text-[11px] font-medium"
                   >
                     {f.icon && <span className="font-bold">{f.icon}</span>}
                     {f.label}
@@ -582,15 +582,15 @@ export default function WizardPage() {
                           className={cn(
                             "flex items-center justify-between px-3.5 py-2.5 rounded-xl border text-left text-sm transition-all",
                             selected
-                              ? "border-emerald-500 bg-emerald-50 dark:bg-emerald-500/10"
-                              : "border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-800/50 hover:border-emerald-300 dark:hover:border-emerald-700",
-                            isRecommended && !selected && "ring-1 ring-emerald-200 dark:ring-emerald-800"
+                              ? "border-primary-500 bg-primary-50 dark:bg-primary-500/10"
+                              : "border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-800/50 hover:border-primary-300 dark:hover:border-primary-500/50",
+                            isRecommended && !selected && "ring-1 ring-primary-200 dark:ring-primary-500/30"
                           )}
                         >
                           <div className="flex items-center gap-2.5">
                             {selected ? (
-                              <div className="w-4 h-4 rounded-full bg-emerald-500 flex items-center justify-center flex-shrink-0">
-                                <Check className="w-2.5 h-2.5 text-white" />
+                              <div className="w-4 h-4 rounded-full bg-primary-500 flex items-center justify-center flex-shrink-0">
+                                <Check className="w-2.5 h-2.5 text-on-primary" />
                               </div>
                             ) : (
                               <div className="w-4 h-4 rounded-full border-2 border-neutral-300 dark:border-neutral-600 flex-shrink-0" />
@@ -598,7 +598,7 @@ export default function WizardPage() {
                             <div>
                               <span className={cn(
                                 "font-medium block",
-                                selected ? "text-emerald-700 dark:text-emerald-400" : "text-neutral-900 dark:text-white"
+                                selected ? "text-primary-700 dark:text-primary-300" : "text-neutral-900 dark:text-white"
                               )}>
                                 {m.name}
                               </span>
@@ -611,7 +611,7 @@ export default function WizardPage() {
                             <span className={cn(
                               "text-[10px] font-semibold px-2 py-0.5 rounded-full",
                               isRecommended
-                                ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400"
+                                ? "bg-primary-100 text-primary-700 dark:bg-primary-500/20 dark:text-primary-300"
                                 : m.tag === "Best"
                                   ? "bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400"
                                   : "bg-neutral-100 text-neutral-500 dark:bg-neutral-700 dark:text-neutral-400"
@@ -623,7 +623,7 @@ export default function WizardPage() {
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => e.stopPropagation()}
-                              className="text-neutral-300 hover:text-emerald-500 transition-colors"
+                              className="text-neutral-300 hover:text-primary-500 transition-colors"
                               title="View on HuggingFace"
                             >
                               <ExternalLink className="w-3 h-3" />
@@ -643,7 +643,7 @@ export default function WizardPage() {
                         className={cn(
                           "w-full flex items-center justify-center gap-2 py-3.5 rounded-xl text-sm font-bold transition-all",
                           data.model
-                            ? "bg-emerald-500 hover:bg-emerald-600 text-white shadow-lg shadow-emerald-500/25 hover:shadow-emerald-500/40"
+                            ? "bg-primary-500 hover:bg-primary-600 text-on-primary shadow-lg shadow-primary-500/20 hover:shadow-primary-500/30"
                             : "bg-neutral-200 dark:bg-neutral-700 text-neutral-400 cursor-not-allowed"
                         )}
                       >
@@ -653,22 +653,22 @@ export default function WizardPage() {
                     )}
 
                     {downloading && downloadProgress && (
-                      <div className="p-4 bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-800 rounded-xl">
+                      <div className="p-4 bg-primary-50 dark:bg-primary-500/10 border border-primary-200 dark:border-primary-500/30 rounded-xl">
                         <div className="flex items-center justify-between mb-2">
-                          <span className="text-sm font-medium text-emerald-700 dark:text-emerald-400">
+                          <span className="text-sm font-medium text-primary-700 dark:text-primary-300">
                             Downloading...
                           </span>
-                          <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                          <span className="text-xs font-bold text-primary-600 dark:text-primary-300">
                             {Math.round(downloadProgress.percent || 0)}%
                           </span>
                         </div>
-                        <div className="w-full h-2.5 bg-emerald-200 dark:bg-emerald-900 rounded-full overflow-hidden">
+                        <div className="w-full h-2.5 bg-primary-200/70 dark:bg-primary-900/50 rounded-full overflow-hidden">
                           <div
-                            className="h-full bg-gradient-to-r from-emerald-400 to-emerald-500 rounded-full transition-all duration-300"
+                            className="h-full bg-primary-500 rounded-full transition-all duration-300"
                             style={{ width: `${Math.round(downloadProgress.percent || 0)}%` }}
                           />
                         </div>
-                        <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-1.5">
+                        <p className="text-xs text-primary-600 dark:text-primary-300 mt-1.5">
                           {((downloadProgress.completed || 0) / 1024 / 1024).toFixed(0)} MB
                           {(downloadProgress.total || 0) > 0 && ` / ${((downloadProgress.total || 0) / 1024 / 1024).toFixed(0)} MB`}
                         </p>
@@ -677,14 +677,14 @@ export default function WizardPage() {
 
                     {downloading && !downloadProgress && (
                       <div className="flex items-center justify-center gap-2 py-4">
-                        <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
+                        <Loader2 className="w-4 h-4 animate-spin text-primary-500" />
                         <span className="text-sm text-neutral-500">Starting download...</span>
                       </div>
                     )}
 
                     {testResult === "success" && isLocal && (
-                      <div className="p-4 bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-800 rounded-xl">
-                        <p className="text-sm font-medium text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                      <div className="p-4 bg-primary-50 dark:bg-primary-500/10 border border-primary-200 dark:border-primary-500/30 rounded-xl">
+                        <p className="text-sm font-medium text-primary-700 dark:text-primary-300 flex items-center gap-1.5">
                           <Check className="w-4 h-4" /> Model ready! You&apos;re all set.
                         </p>
                       </div>
@@ -799,8 +799,8 @@ export default function WizardPage() {
                 )}
 
                 {data.provider === "ollama" && (
-                  <div className="p-4 bg-green-50 dark:bg-green-500/10 border border-green-200 dark:border-green-800 rounded-xl">
-                    <p className="text-sm text-green-700 dark:text-green-400">
+                  <div className="p-4 bg-primary-50 dark:bg-primary-500/10 border border-primary-200 dark:border-primary-500/30 rounded-xl">
+                    <p className="text-sm text-primary-700 dark:text-primary-300">
                       Ollama runs models locally — no API key needed. Make sure Ollama is installed and running.
                     </p>
                   </div>
@@ -837,7 +837,7 @@ export default function WizardPage() {
                             <span className={cn(
                               "text-[10px] font-medium px-2 py-0.5 rounded-full",
                               m.tag === "Recommended"
-                                ? "bg-green-100 text-green-700 dark:bg-green-500/20 dark:text-green-400"
+                                ? "bg-primary-100 text-primary-700 dark:bg-primary-500/20 dark:text-primary-300"
                                 : m.tag === "Budget"
                                   ? "bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-400"
                                   : "bg-neutral-100 text-neutral-600 dark:bg-neutral-700 dark:text-neutral-300"
@@ -886,7 +886,7 @@ export default function WizardPage() {
                             handleLocalDownload();
                           }}
                           disabled={!data.model || downloading}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-600 text-white transition-colors disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary-500 hover:bg-primary-600 text-on-primary transition-colors disabled:opacity-50"
                         >
                           <Download className="w-3.5 h-3.5" />
                           Download now
@@ -919,7 +919,7 @@ export default function WizardPage() {
               <div className="flex items-center gap-3">
                 {/* Readiness hint — tells the user where they stand before they proceed */}
                 {isReady ? (
-                  <span className="hidden sm:flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                  <span className="hidden sm:flex items-center gap-1.5 text-xs font-medium text-primary-600 dark:text-primary-300">
                     <Check className="w-3.5 h-3.5" /> Ready to chat
                   </span>
                 ) : (

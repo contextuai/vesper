@@ -14,12 +14,14 @@ Design
 * Tables are auto-created on first access (schema-less, like MongoDB).
 """
 
+import asyncio
 import json
 import logging
 import os
 import re
 import time
 import uuid
+import weakref
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -48,6 +50,24 @@ class SQLiteAdapter(DatabaseAdapter):
         self.db_path = db_path
         self._db: Optional[aiosqlite.Connection] = None
         self._ensured_tables: Set[str] = set()
+        self._write_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
+        self._write_lock: Optional[asyncio.Lock] = None
+
+    def _get_write_lock(self) -> asyncio.Lock:
+        """Return an ``asyncio.Lock`` bound to the current running event loop."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if self._write_lock is None:
+                self._write_lock = asyncio.Lock()
+            return self._write_lock
+        lock = self._write_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._write_locks[loop] = lock
+        return lock
 
     # ------------------------------------------------------------------
     # Initialisation
@@ -60,6 +80,8 @@ class SQLiteAdapter(DatabaseAdapter):
         self._db.row_factory = aiosqlite.Row
         await self._db.execute("PRAGMA journal_mode=WAL")
         await self._db.execute("PRAGMA foreign_keys=ON")
+        await self._db.execute("PRAGMA busy_timeout=15000")
+        await self._db.execute("PRAGMA synchronous=NORMAL")
         # Verify JSON1 is available
         try:
             async with self._db.execute(
@@ -73,8 +95,8 @@ class SQLiteAdapter(DatabaseAdapter):
             )
         logger.info("SQLiteAdapter initialised at %s", self.db_path)
 
-    async def _ensure_table(self, collection: str) -> None:
-        """Create the table for *collection* if it does not exist yet."""
+    async def _ensure_table_unlocked(self, collection: str) -> None:
+        """Create the table for *collection* if needed (caller must hold write lock)."""
         if collection in self._ensured_tables:
             return
         safe_name = self._safe_table_name(collection)
@@ -91,11 +113,14 @@ class SQLiteAdapter(DatabaseAdapter):
         await self._db.commit()
         self._ensured_tables.add(collection)
 
-    # ------------------------------------------------------------------
-    # Public interface
-    # ------------------------------------------------------------------
+    async def _ensure_table(self, collection: str) -> None:
+        """Create the table for *collection* if it does not exist yet."""
+        if collection in self._ensured_tables:
+            return
+        async with self._get_write_lock():
+            await self._ensure_table_unlocked(collection)
 
-    async def find(
+    async def _find_unlocked(
         self,
         collection: str,
         filter: dict,
@@ -104,7 +129,7 @@ class SQLiteAdapter(DatabaseAdapter):
         skip: int = 0,
         projection: dict = None,
     ) -> list:
-        await self._ensure_table(collection)
+        """Query documents without acquiring the write lock."""
         where, params = self._build_where(filter)
         order_by = self._build_order_by(sort)
         sql = f"SELECT _id, data FROM [{self._safe_table_name(collection)}]"
@@ -123,16 +148,18 @@ class SQLiteAdapter(DatabaseAdapter):
             docs = [self._apply_projection(doc, projection) for doc in docs]
         return docs
 
-    async def find_one(
+    async def _find_one_unlocked(
         self, collection: str, filter: dict, projection: dict = None
     ) -> Optional[dict]:
-        results = await self.find(
+        """Find a single document without acquiring the write lock."""
+        results = await self._find_unlocked(
             collection, filter, limit=1, projection=projection
         )
         return results[0] if results else None
 
-    async def insert_one(self, collection: str, document: dict) -> str:
-        await self._ensure_table(collection)
+    async def _insert_one_unlocked(self, collection: str, document: dict) -> str:
+        """Insert a single document without acquiring the write lock."""
+        await self._ensure_table_unlocked(collection)
         doc = document.copy()
         doc_id = str(doc.pop("_id", None) or uuid.uuid4())
         doc["_id"] = doc_id
@@ -145,23 +172,60 @@ class SQLiteAdapter(DatabaseAdapter):
         await self._db.commit()
         return doc_id
 
-    async def insert_many(self, collection: str, documents: list) -> list:
+    # ------------------------------------------------------------------
+    # Public interface
+    # ------------------------------------------------------------------
+
+    async def find(
+        self,
+        collection: str,
+        filter: dict,
+        sort: list = None,
+        limit: int = 0,
+        skip: int = 0,
+        projection: dict = None,
+    ) -> list:
         await self._ensure_table(collection)
-        ids: List[str] = []
-        now = datetime.now(timezone.utc).isoformat()
-        table = self._safe_table_name(collection)
-        for doc in documents:
-            doc = doc.copy()
-            doc_id = str(doc.pop("_id", None) or uuid.uuid4())
-            doc["_id"] = doc_id
-            data_json = json.dumps(doc, default=str)
-            await self._db.execute(
-                f"INSERT INTO [{table}] (_id, data, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (doc_id, data_json, now, now),
-            )
-            ids.append(doc_id)
-        await self._db.commit()
-        return ids
+        return await self._find_unlocked(
+            collection,
+            filter,
+            sort=sort,
+            limit=limit,
+            skip=skip,
+            projection=projection,
+        )
+
+    async def find_one(
+        self, collection: str, filter: dict, projection: dict = None
+    ) -> Optional[dict]:
+        results = await self.find(
+            collection, filter, limit=1, projection=projection
+        )
+        return results[0] if results else None
+
+    async def insert_one(self, collection: str, document: dict) -> str:
+        async with self._get_write_lock():
+            await self._ensure_table_unlocked(collection)
+            return await self._insert_one_unlocked(collection, document)
+
+    async def insert_many(self, collection: str, documents: list) -> list:
+        async with self._get_write_lock():
+            await self._ensure_table_unlocked(collection)
+            ids: List[str] = []
+            now = datetime.now(timezone.utc).isoformat()
+            table = self._safe_table_name(collection)
+            for doc in documents:
+                doc = doc.copy()
+                doc_id = str(doc.pop("_id", None) or uuid.uuid4())
+                doc["_id"] = doc_id
+                data_json = json.dumps(doc, default=str)
+                await self._db.execute(
+                    f"INSERT INTO [{table}] (_id, data, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    (doc_id, data_json, now, now),
+                )
+                ids.append(doc_id)
+            await self._db.commit()
+            return ids
 
     async def update_one(
         self,
@@ -170,67 +234,71 @@ class SQLiteAdapter(DatabaseAdapter):
         update: dict,
         upsert: bool = False,
     ) -> int:
-        await self._ensure_table(collection)
-        doc = await self.find_one(collection, filter)
-        if doc is None:
-            if upsert:
-                merged = self._apply_update_operators(filter.copy(), update)
-                await self.insert_one(collection, merged)
-                return 1
-            return 0
-        updated_doc = self._apply_update_operators(doc, update)
-        now = datetime.now(timezone.utc).isoformat()
-        data_json = json.dumps(updated_doc, default=str)
-        await self._db.execute(
-            f"UPDATE [{self._safe_table_name(collection)}] SET data = ?, updated_at = ? WHERE _id = ?",
-            (data_json, now, doc["_id"]),
-        )
-        await self._db.commit()
-        return 1
+        async with self._get_write_lock():
+            await self._ensure_table_unlocked(collection)
+            doc = await self._find_one_unlocked(collection, filter)
+            if doc is None:
+                if upsert:
+                    merged = self._apply_update_operators(filter.copy(), update)
+                    await self._insert_one_unlocked(collection, merged)
+                    return 1
+                return 0
+            updated_doc = self._apply_update_operators(doc, update)
+            now = datetime.now(timezone.utc).isoformat()
+            data_json = json.dumps(updated_doc, default=str)
+            await self._db.execute(
+                f"UPDATE [{self._safe_table_name(collection)}] SET data = ?, updated_at = ? WHERE _id = ?",
+                (data_json, now, doc["_id"]),
+            )
+            await self._db.commit()
+            return 1
 
     async def update_many(
         self, collection: str, filter: dict, update: dict
     ) -> int:
-        await self._ensure_table(collection)
-        docs = await self.find(collection, filter)
-        if not docs:
-            return 0
-        now = datetime.now(timezone.utc).isoformat()
-        table = self._safe_table_name(collection)
-        count = 0
-        for doc in docs:
-            updated_doc = self._apply_update_operators(doc, update)
-            data_json = json.dumps(updated_doc, default=str)
-            await self._db.execute(
-                f"UPDATE [{table}] SET data = ?, updated_at = ? WHERE _id = ?",
-                (data_json, now, doc["_id"]),
-            )
-            count += 1
-        await self._db.commit()
-        return count
+        async with self._get_write_lock():
+            await self._ensure_table_unlocked(collection)
+            docs = await self._find_unlocked(collection, filter)
+            if not docs:
+                return 0
+            now = datetime.now(timezone.utc).isoformat()
+            table = self._safe_table_name(collection)
+            count = 0
+            for doc in docs:
+                updated_doc = self._apply_update_operators(doc, update)
+                data_json = json.dumps(updated_doc, default=str)
+                await self._db.execute(
+                    f"UPDATE [{table}] SET data = ?, updated_at = ? WHERE _id = ?",
+                    (data_json, now, doc["_id"]),
+                )
+                count += 1
+            await self._db.commit()
+            return count
 
     async def delete_one(self, collection: str, filter: dict) -> int:
-        await self._ensure_table(collection)
-        doc = await self.find_one(collection, filter)
-        if doc is None:
-            return 0
-        await self._db.execute(
-            f"DELETE FROM [{self._safe_table_name(collection)}] WHERE _id = ?",
-            (doc["_id"],),
-        )
-        await self._db.commit()
-        return 1
+        async with self._get_write_lock():
+            await self._ensure_table_unlocked(collection)
+            doc = await self._find_one_unlocked(collection, filter)
+            if doc is None:
+                return 0
+            await self._db.execute(
+                f"DELETE FROM [{self._safe_table_name(collection)}] WHERE _id = ?",
+                (doc["_id"],),
+            )
+            await self._db.commit()
+            return 1
 
     async def delete_many(self, collection: str, filter: dict) -> int:
-        await self._ensure_table(collection)
-        where, params = self._build_where(filter)
-        sql = f"DELETE FROM [{self._safe_table_name(collection)}]"
-        if where:
-            sql += f" WHERE {where}"
-        async with self._db.execute(sql, params) as cursor:
-            count = cursor.rowcount
-        await self._db.commit()
-        return count
+        async with self._get_write_lock():
+            await self._ensure_table_unlocked(collection)
+            where, params = self._build_where(filter)
+            sql = f"DELETE FROM [{self._safe_table_name(collection)}]"
+            if where:
+                sql += f" WHERE {where}"
+            async with self._db.execute(sql, params) as cursor:
+                count = cursor.rowcount
+            await self._db.commit()
+            return count
 
     async def count(self, collection: str, filter: dict = None) -> int:
         await self._ensure_table(collection)
@@ -274,27 +342,28 @@ class SQLiteAdapter(DatabaseAdapter):
         upsert: bool = False,
         return_document: bool = True,
     ) -> Optional[dict]:
-        await self._ensure_table(collection)
-        doc = await self.find_one(collection, filter)
-        if doc is None and not upsert:
-            return None
-        if doc is None:
-            # upsert — create
-            merged = self._apply_update_operators(filter.copy(), update)
-            doc_id = await self.insert_one(collection, merged)
-            return await self.find_one(collection, {"_id": doc_id})
-        # update in place
-        updated_doc = self._apply_update_operators(doc, update)
-        now = datetime.now(timezone.utc).isoformat()
-        data_json = json.dumps(updated_doc, default=str)
-        await self._db.execute(
-            f"UPDATE [{self._safe_table_name(collection)}] SET data = ?, updated_at = ? WHERE _id = ?",
-            (data_json, now, doc["_id"]),
-        )
-        await self._db.commit()
-        if return_document:
-            return updated_doc
-        return doc  # return the *before* image
+        async with self._get_write_lock():
+            await self._ensure_table_unlocked(collection)
+            doc = await self._find_one_unlocked(collection, filter)
+            if doc is None and not upsert:
+                return None
+            if doc is None:
+                # upsert — create
+                merged = self._apply_update_operators(filter.copy(), update)
+                doc_id = await self._insert_one_unlocked(collection, merged)
+                return await self._find_one_unlocked(collection, {"_id": doc_id})
+            # update in place
+            updated_doc = self._apply_update_operators(doc, update)
+            now = datetime.now(timezone.utc).isoformat()
+            data_json = json.dumps(updated_doc, default=str)
+            await self._db.execute(
+                f"UPDATE [{self._safe_table_name(collection)}] SET data = ?, updated_at = ? WHERE _id = ?",
+                (data_json, now, doc["_id"]),
+            )
+            await self._db.commit()
+            if return_document:
+                return updated_doc
+            return doc  # return the *before* image
 
     async def aggregate(self, collection: str, pipeline: list) -> list:
         """Execute a basic aggregation pipeline.
@@ -354,7 +423,6 @@ class SQLiteAdapter(DatabaseAdapter):
         - A string (single field name)
         - A list of ``(field, direction)`` tuples (compound index)
         """
-        await self._ensure_table(collection)
         table = self._safe_table_name(collection)
 
         if isinstance(keys, str):
@@ -379,12 +447,14 @@ class SQLiteAdapter(DatabaseAdapter):
         cols = ", ".join(parts)
 
         sql = f"CREATE {unique} INDEX IF NOT EXISTS [{idx_name}] ON [{table}] ({cols})"
-        try:
-            await self._db.execute(sql)
-            await self._db.commit()
-        except Exception as exc:
-            # Non-fatal — indexes are performance aids, not requirements
-            logger.warning("Failed to create index %s: %s", idx_name, exc)
+        async with self._get_write_lock():
+            await self._ensure_table_unlocked(collection)
+            try:
+                await self._db.execute(sql)
+                await self._db.commit()
+            except Exception as exc:
+                # Non-fatal — indexes are performance aids, not requirements
+                logger.warning("Failed to create index %s: %s", idx_name, exc)
         return idx_name
 
     # ------------------------------------------------------------------

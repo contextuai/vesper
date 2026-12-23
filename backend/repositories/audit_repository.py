@@ -19,12 +19,13 @@ import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path, PurePath
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
 _PATH_LOCKS: Dict[str, threading.RLock] = {}
 _PATH_LOCKS_GUARD = threading.Lock()
+_INITIALIZED_PATHS: Set[str] = set()
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _SCHEMA_SQL = """
@@ -194,11 +195,37 @@ class AuditRepository:
             finally:
                 conn.close()
 
+    @contextmanager
+    def _read_connection(self) -> Iterator[sqlite3.Connection]:
+        if self.db_path == ":memory:":
+            with self._connection() as conn:
+                yield conn
+            return
+
+        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=30000")
+            yield conn
+        finally:
+            conn.close()
+
     def _init_schema(self) -> None:
+        norm_key: Optional[str] = None
+        if self.db_path != ":memory:":
+            norm_key = os.path.normcase(os.path.abspath(self.db_path))
+            with _PATH_LOCKS_GUARD:
+                if norm_key in _INITIALIZED_PATHS and os.path.exists(self.db_path):
+                    return
+
         with self._connection() as conn:
-            if self.db_path != ":memory:":
+            if norm_key is not None:
                 conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA_SQL)
+
+        if norm_key is not None:
+            with _PATH_LOCKS_GUARD:
+                _INITIALIZED_PATHS.add(norm_key)
 
     def close(self) -> None:
         """Close any persistent connection (relevant for ':memory:' databases)."""
@@ -349,7 +376,7 @@ class AuditRepository:
         safe_size = max(1, min(int(page_size), 50000))
         offset = (safe_page - 1) * safe_size
 
-        with self._connection() as conn:
+        with self._read_connection() as conn:
             total_row = conn.execute(
                 f"SELECT COUNT(*) AS cnt FROM audit_events {where_sql}",
                 params,
@@ -403,7 +430,7 @@ class AuditRepository:
 
     def summary_counts_sync(self) -> Dict[str, Any]:
         """Synchronously return aggregate audit counts by action and severity."""
-        with self._connection() as conn:
+        with self._read_connection() as conn:
             total_row = conn.execute(
                 "SELECT COUNT(*) AS total, "
                 "COALESCE(SUM(CASE WHEN airplane_lock = 1 THEN 1 ELSE 0 END), 0) AS lock_cnt, "

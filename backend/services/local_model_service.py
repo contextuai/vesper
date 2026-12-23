@@ -18,6 +18,8 @@ import os
 import pathlib
 import re
 import time
+import weakref
+from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator, AsyncIterator, Dict, List, Optional, Tuple, Union
 
 import httpx
@@ -111,7 +113,12 @@ class LocalModelService:
         self._load_diagnostics: Dict[str, Any] = {}
         self._benchmarks: Dict[str, Dict[str, Any]] = {}
         self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
         self._interactive_active_count: int = 0
+        self._foreground_coding_count: int = 0
+        self._active_inferences: int = 0
         logger.info(
             "LocalModelService initialized – models dir: %s, runtime available: %s",
             MODELS_DIR,
@@ -121,6 +128,27 @@ class LocalModelService:
     # ------------------------------------------------------------------
     # Detection & availability
     # ------------------------------------------------------------------
+
+    def _get_lifecycle_lock(self) -> asyncio.Lock:
+        """Return a lifecycle lock bound to the current running event loop."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return self._lifecycle_lock
+        lock = self._lifecycle_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._lifecycle_locks[loop] = lock
+        return lock
+
+    @asynccontextmanager
+    async def _inference_lease(self) -> AsyncIterator[None]:
+        """Track an active in-flight HTTP inference request against the local runtime."""
+        self._active_inferences += 1
+        try:
+            yield
+        finally:
+            self._active_inferences = max(0, self._active_inferences - 1)
 
     def begin_interactive(self) -> None:
         """Mark an interactive user chat generation as active so background jobs yield."""
@@ -133,6 +161,47 @@ class LocalModelService:
     def is_interactive_busy(self) -> bool:
         """Return True when at least one foreground user chat turn is actively generating."""
         return self._interactive_active_count > 0
+
+    def begin_foreground_coding(self) -> None:
+        """Mark a foreground coding task as active so background automations yield."""
+        self._foreground_coding_count += 1
+
+    def end_foreground_coding(self) -> None:
+        """Release an active foreground coding slot."""
+        self._foreground_coding_count = max(0, self._foreground_coding_count - 1)
+
+    def is_foreground_coding_busy(self) -> bool:
+        """Return True when at least one foreground coding task is active."""
+        return self._foreground_coding_count > 0
+
+    def is_foreground_busy(self) -> bool:
+        """Return True when foreground chat or coding is actively running."""
+        return self.is_interactive_busy() or self.is_foreground_coding_busy()
+
+    async def wait_for_foreground_idle(
+        self,
+        timeout_seconds: float,
+        *,
+        include_coding: bool = True,
+        poll_interval: float = 0.05,
+    ) -> bool:
+        """Wait until foreground chat (and optionally coding) is idle or timeout expires."""
+
+        def _is_busy() -> bool:
+            return (
+                self.is_foreground_busy()
+                if include_coding
+                else self.is_interactive_busy()
+            )
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, float(timeout_seconds))
+        while _is_busy():
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                return False
+            await asyncio.sleep(min(poll_interval, max(0.0, remaining)))
+        return True
 
     def is_runtime_available(self) -> bool:
         """Return True if at least one managed local runtime binary is available."""
@@ -490,18 +559,22 @@ class LocalModelService:
         model_id: Optional[str] = None,
         model_config: Optional[Dict[str, Any]] = None,
         runtime_id: Optional[str] = None,
+        *,
+        allow_model_switch_while_interactive: bool = True,
     ) -> str:
         """Verify integrity, select runtime, and start or reuse the runtime subprocess."""
         model_path = os.path.normpath(os.path.abspath(model_path))
 
-        # Strictly FIRST: verify SHA-256 BEFORE unloading or spawning any runtime
-        catalog_entry, verification = self._verify_model_integrity(model_path)
+        # Strictly FIRST: verify SHA-256 BEFORE unloading or launching any runtime
+        catalog_entry, verification = await asyncio.to_thread(
+            self._verify_model_integrity, model_path
+        )
 
         hw_profile: Dict[str, Any] = {}
         try:
             from services.hardware import get_hardware_profile
 
-            hw_profile = get_hardware_profile()
+            hw_profile = await asyncio.to_thread(get_hardware_profile)
         except Exception:
             hw_profile = {}
 
@@ -574,6 +647,20 @@ class LocalModelService:
 
         # Mutual exclusion: stop any running runtime (llama-server <-> strata) before loading
         if running_id is not None or self._loaded_model_path is not None:
+            if not allow_model_switch_while_interactive and (
+                self.is_interactive_busy() or self._active_inferences > 0
+            ):
+                raise RuntimeError(
+                    "Interactive chat is actively using the local GPU; refusing to switch local model."
+                )
+            if allow_model_switch_while_interactive and self._active_inferences > 0:
+                loop = asyncio.get_running_loop()
+                drain_deadline = loop.time() + 5.0
+                while self._active_inferences > 0:
+                    remaining = drain_deadline - loop.time()
+                    if remaining <= 0.0:
+                        break
+                    await asyncio.sleep(min(0.05, remaining))
             logger.info(
                 "Unloading previous model/runtime: %s (%s)",
                 self._loaded_model_path,
@@ -920,7 +1007,7 @@ class LocalModelService:
 
     async def unload_model(self) -> None:
         """Stop any running local runtime and release loaded model state."""
-        async with self._lifecycle_lock:
+        async with self._get_lifecycle_lock():
             await self._unload_unlocked()
 
     def unload_model_sync(self) -> None:
@@ -943,6 +1030,8 @@ class LocalModelService:
         model_id: str,
         model_config: Optional[Dict[str, Any]] = None,
         runtime_id: Optional[str] = None,
+        *,
+        allow_model_switch_while_interactive: bool = True,
     ) -> Dict[str, Any]:
         """Ensure ``model_id`` is loaded in the resolved runtime and return current status."""
         resolved_config = model_config
@@ -962,12 +1051,13 @@ class LocalModelService:
                 pass
 
         model_path = self._resolve_model_path(model_id, resolved_config)
-        async with self._lifecycle_lock:
+        async with self._get_lifecycle_lock():
             await self._ensure_model(
                 model_path,
                 model_id=model_id,
                 model_config=resolved_config,
                 runtime_id=runtime_id,
+                allow_model_switch_while_interactive=allow_model_switch_while_interactive,
             )
         return self.get_status()
 
@@ -1354,11 +1444,12 @@ class LocalModelService:
             response_format=response_format,
         )
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
-            resp = await client.post(url, json=payload)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Local runtime error {resp.status_code}: {resp.text}")
-            return resp.json()
+        async with self._inference_lease():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
+                resp = await client.post(url, json=payload)
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Local runtime error {resp.status_code}: {resp.text}")
+                return resp.json()
 
     async def stream_chat_completion(
         self,
@@ -1413,25 +1504,26 @@ class LocalModelService:
             response_format=response_format,
         )
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
-            async with client.stream("POST", url, json=payload) as resp:
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")
-                    raise RuntimeError(f"Local runtime error {resp.status_code}: {body}")
-                async for line in resp.aiter_lines():
-                    if not line:
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[len("data:"):].strip()
-                    if not data_str:
-                        continue
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        yield json.loads(data_str)
-                    except json.JSONDecodeError:
-                        logger.debug("Skipping non-JSON SSE line from local runtime: %s", data_str)
+        async with self._inference_lease():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
+                async with client.stream("POST", url, json=payload) as resp:
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", errors="replace")
+                        raise RuntimeError(f"Local runtime error {resp.status_code}: {body}")
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[len("data:"):].strip()
+                        if not data_str:
+                            continue
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            yield json.loads(data_str)
+                        except json.JSONDecodeError:
+                            logger.debug("Skipping non-JSON SSE line from local runtime: %s", data_str)
 
     async def text_completion(
         self,
@@ -1471,11 +1563,12 @@ class LocalModelService:
         if stop is not None:
             payload["stop"] = stop
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
-            resp = await client.post(url, json=payload)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Local runtime error {resp.status_code}: {resp.text}")
-            return resp.json()
+        async with self._inference_lease():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
+                resp = await client.post(url, json=payload)
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Local runtime error {resp.status_code}: {resp.text}")
+                return resp.json()
 
     async def stream_text_completion(
         self,
@@ -1515,25 +1608,26 @@ class LocalModelService:
         if stop is not None:
             payload["stop"] = stop
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
-            async with client.stream("POST", url, json=payload) as resp:
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")
-                    raise RuntimeError(f"Local runtime error {resp.status_code}: {body}")
-                async for line in resp.aiter_lines():
-                    if not line:
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data_str = line[len("data:"):].strip()
-                    if not data_str:
-                        continue
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        yield json.loads(data_str)
-                    except json.JSONDecodeError:
-                        logger.debug("Skipping non-JSON SSE line from local runtime: %s", data_str)
+        async with self._inference_lease():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
+                async with client.stream("POST", url, json=payload) as resp:
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", errors="replace")
+                        raise RuntimeError(f"Local runtime error {resp.status_code}: {body}")
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[len("data:"):].strip()
+                        if not data_str:
+                            continue
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            yield json.loads(data_str)
+                        except json.JSONDecodeError:
+                            logger.debug("Skipping non-JSON SSE line from local runtime: %s", data_str)
 
     async def tokenize(self, text: str) -> Optional[int]:
         """Count tokens for ``text`` via ``POST /tokenize`` if a local runtime is running."""

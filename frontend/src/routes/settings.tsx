@@ -227,20 +227,20 @@ function AiModeCard() {
           className={cn(
             "relative p-4 rounded-xl border-2 text-left transition-all",
             aiMode === "local"
-              ? "border-emerald-500 bg-emerald-50 dark:bg-emerald-500/5"
+              ? "border-primary-500 bg-primary-50 dark:bg-primary-500/10"
               : "border-neutral-200 dark:border-neutral-700 hover:border-neutral-300 dark:hover:border-neutral-600"
           )}
         >
           <div className="flex items-center gap-2 mb-1.5">
-            <MonitorIcon className={cn("w-4 h-4", aiMode === "local" ? "text-emerald-500" : "text-neutral-400")} />
-            <span className={cn("text-sm font-medium", aiMode === "local" ? "text-emerald-600 dark:text-emerald-400" : "text-neutral-900 dark:text-white")}>
+            <MonitorIcon className={cn("w-4 h-4", aiMode === "local" ? "text-primary-600 dark:text-primary-300" : "text-neutral-400")} />
+            <span className={cn("text-sm font-medium", aiMode === "local" ? "text-primary-700 dark:text-primary-300" : "text-neutral-900 dark:text-white")}>
               Local AI
             </span>
           </div>
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
             Free, private, offline. Smaller models, slower on CPU.
           </p>
-          {aiMode === "local" && <div className="absolute top-2 right-2 w-2 h-2 rounded-full bg-emerald-500" />}
+          {aiMode === "local" && <div className="absolute top-2 right-2 w-2 h-2 rounded-full bg-primary-500" />}
         </button>
         <button
           onClick={() => setAiMode("cloud")}
@@ -386,8 +386,8 @@ function AIProvidersTab() {
               }}
               className="w-full flex items-center gap-4 p-4 text-left"
             >
-              <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500 to-green-600 shrink-0">
-                <MonitorIcon className="w-5 h-5 text-white" />
+              <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-primary-500 shrink-0">
+                <MonitorIcon className="w-5 h-5 text-on-primary" />
               </div>
               <div className="flex-1 min-w-0">
                 <span className="text-sm font-semibold text-neutral-900 dark:text-white">
@@ -849,8 +849,8 @@ function DataExportTab() {
       {/* Import */}
       <div className="bg-white dark:bg-neutral-900 rounded-2xl border border-neutral-200 dark:border-neutral-800 p-5">
         <div className="flex items-start gap-4">
-          <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 shrink-0">
-            <Upload className="w-5 h-5 text-emerald-500" />
+          <div className="flex items-center justify-center w-10 h-10 rounded-xl bg-primary-50 dark:bg-primary-500/10 shrink-0">
+            <Upload className="w-5 h-5 text-primary-600 dark:text-primary-300" />
           </div>
           <div className="flex-1">
             <h4 className="text-sm font-semibold text-neutral-900 dark:text-white">Import Data</h4>
