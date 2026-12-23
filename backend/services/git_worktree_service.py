@@ -12,6 +12,7 @@ import asyncio
 import os
 import re
 import shutil
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -48,6 +49,25 @@ _STATUS_MAP = {
 
 _SKIP_TREE_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
 
+_REPO_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_repo_lock(repo_root: Path) -> asyncio.Lock:
+    """Return a per-event-loop, per-resolved-repository ``asyncio.Lock``."""
+    loop = asyncio.get_running_loop()
+    per_loop = _REPO_LOCKS.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _REPO_LOCKS[loop] = per_loop
+    key = os.path.normcase(str(repo_root.resolve()))
+    lock = per_loop.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        per_loop[key] = lock
+    return lock
+
 
 async def _run_git(
     args: List[str],
@@ -55,6 +75,7 @@ async def _run_git(
     cwd: Optional[Path] = None,
     check: bool = True,
     allow_codes: Tuple[int, ...] = (0,),
+    timeout: float = 120.0,
 ) -> Tuple[int, str, str]:
     """Execute ``git`` via ``create_subprocess_exec`` (never shell=True)."""
     proc = await asyncio.create_subprocess_exec(
@@ -64,7 +85,23 @@ async def _run_git(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout_b, stderr_b = await proc.communicate()
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(
+            proc.communicate(), timeout=timeout
+        )
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+        try:
+            await asyncio.shield(proc.wait())
+        except BaseException:
+            pass
+        raise
     stdout = stdout_b.decode("utf-8", errors="replace")
     stderr = stderr_b.decode("utf-8", errors="replace")
     rc = proc.returncode if proc.returncode is not None else -1
@@ -171,23 +208,24 @@ async def create_worktree(
     branch_name = f"vesper/code-{short_id}{clean_suffix}"
     worktree_path = get_worktrees_root() / f"{short_id}{clean_suffix}"
 
-    await _run_git(["-C", str(repo_root), "worktree", "prune"], check=False)
+    async with _get_repo_lock(repo_root):
+        await _run_git(["-C", str(repo_root), "worktree", "prune"], check=False)
 
-    if worktree_path.exists():
-        await discard_worktree(repo_root, worktree_path, branch_name)
+        if worktree_path.exists():
+            await _discard_worktree_unlocked(repo_root, worktree_path, branch_name)
 
-    await _run_git(
-        [
-            "-C",
-            str(repo_root),
-            "worktree",
-            "add",
-            "-b",
-            branch_name,
-            str(worktree_path),
-            base_ref,
-        ]
-    )
+        await _run_git(
+            [
+                "-C",
+                str(repo_root),
+                "worktree",
+                "add",
+                "-b",
+                branch_name,
+                str(worktree_path),
+                base_ref,
+            ]
+        )
     return {
         "worktree_path": str(worktree_path),
         "branch_name": branch_name,
@@ -300,7 +338,9 @@ async def get_worktree_diff(
         full_path = worktree_path / rel_clean
         if not full_path.is_file():
             continue
-        untracked_patch, line_count = _synthesize_untracked_diff(worktree_path, rel_clean)
+        untracked_patch, line_count = await asyncio.to_thread(
+            _synthesize_untracked_diff, worktree_path, rel_clean
+        )
         if untracked_patch:
             patch_parts.append(untracked_patch)
         files.append(
@@ -383,49 +423,50 @@ async def apply_worktree_to_repo(
     """Commit dirty worktree edits, merge ``--no-ff`` into ``repo_root``, remove worktree."""
     msg = commit_message or f"Apply Vesper code task ({branch_name})"
 
-    if worktree_path.exists():
-        await commit_worktree_changes(worktree_path, msg)
+    async with _get_repo_lock(repo_root):
+        if worktree_path.exists():
+            await commit_worktree_changes(worktree_path, msg)
 
-    if target_branch and target_branch.strip():
-        _, cur_branch_out, _ = await _run_git(
-            ["-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
+        if target_branch and target_branch.strip():
+            _, cur_branch_out, _ = await _run_git(
+                ["-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
+                check=False,
+            )
+            if cur_branch_out.strip() != target_branch.strip():
+                await _run_git(["-C", str(repo_root), "checkout", target_branch.strip()])
+
+        rc, stdout, stderr = await _run_git(
+            [
+                "-C",
+                str(repo_root),
+                *_GIT_IDENTITY_ARGS,
+                "merge",
+                "--no-ff",
+                "-m",
+                msg,
+                branch_name,
+            ],
             check=False,
         )
-        if cur_branch_out.strip() != target_branch.strip():
-            await _run_git(["-C", str(repo_root), "checkout", target_branch.strip()])
+        if rc != 0:
+            _, conflict_out, _ = await _run_git(
+                ["-C", str(repo_root), "diff", "--name-only", "--diff-filter=U"],
+                check=False,
+            )
+            conflicts = [line.strip() for line in conflict_out.splitlines() if line.strip()]
+            await _run_git(["-C", str(repo_root), "merge", "--abort"], check=False)
+            detail = ", ".join(conflicts) if conflicts else (stderr.strip() or stdout.strip())
+            raise RuntimeError(f"Merge conflict applying '{branch_name}': {detail}")
 
-    rc, stdout, stderr = await _run_git(
-        [
-            "-C",
-            str(repo_root),
-            *_GIT_IDENTITY_ARGS,
-            "merge",
-            "--no-ff",
-            "-m",
-            msg,
-            branch_name,
-        ],
-        check=False,
-    )
-    if rc != 0:
-        _, conflict_out, _ = await _run_git(
-            ["-C", str(repo_root), "diff", "--name-only", "--diff-filter=U"],
+        commit_sha = await get_head_commit(repo_root, "HEAD")
+
+        await _run_git(
+            ["-C", str(repo_root), "worktree", "remove", "--force", str(worktree_path)],
             check=False,
         )
-        conflicts = [line.strip() for line in conflict_out.splitlines() if line.strip()]
-        await _run_git(["-C", str(repo_root), "merge", "--abort"], check=False)
-        detail = ", ".join(conflicts) if conflicts else (stderr.strip() or stdout.strip())
-        raise RuntimeError(f"Merge conflict applying '{branch_name}': {detail}")
-
-    commit_sha = await get_head_commit(repo_root, "HEAD")
-
-    await _run_git(
-        ["-C", str(repo_root), "worktree", "remove", "--force", str(worktree_path)],
-        check=False,
-    )
-    if worktree_path.exists():
-        shutil.rmtree(worktree_path, ignore_errors=True)
-    await _run_git(["-C", str(repo_root), "worktree", "prune"], check=False)
+        if worktree_path.exists():
+            await asyncio.to_thread(shutil.rmtree, worktree_path, ignore_errors=True)
+        await _run_git(["-C", str(repo_root), "worktree", "prune"], check=False)
 
     return {
         "applied": True,
@@ -435,21 +476,31 @@ async def apply_worktree_to_repo(
     }
 
 
+async def _discard_worktree_unlocked(
+    repo_root: Path,
+    worktree_path: Path,
+    branch_name: Optional[str] = None,
+) -> None:
+    """Force-remove a worktree directory and optionally delete its branch (caller holds lock)."""
+    await _run_git(
+        ["-C", str(repo_root), "worktree", "remove", "--force", str(worktree_path)],
+        check=False,
+    )
+    if worktree_path.exists():
+        await asyncio.to_thread(shutil.rmtree, worktree_path, ignore_errors=True)
+    await _run_git(["-C", str(repo_root), "worktree", "prune"], check=False)
+    if branch_name:
+        await _run_git(["-C", str(repo_root), "branch", "-D", branch_name], check=False)
+
+
 async def discard_worktree(
     repo_root: Path,
     worktree_path: Path,
     branch_name: Optional[str] = None,
 ) -> None:
     """Force-remove a worktree directory and optionally delete its branch."""
-    await _run_git(
-        ["-C", str(repo_root), "worktree", "remove", "--force", str(worktree_path)],
-        check=False,
-    )
-    if worktree_path.exists():
-        shutil.rmtree(worktree_path, ignore_errors=True)
-    await _run_git(["-C", str(repo_root), "worktree", "prune"], check=False)
-    if branch_name:
-        await _run_git(["-C", str(repo_root), "branch", "-D", branch_name], check=False)
+    async with _get_repo_lock(repo_root):
+        await _discard_worktree_unlocked(repo_root, worktree_path, branch_name)
 
 
 async def list_repo_tree_summary(repo_root: Path, max_entries: int = 120) -> List[str]:
@@ -461,12 +512,17 @@ async def list_repo_tree_summary(repo_root: Path, max_entries: int = 120) -> Lis
     if rc == 0 and stdout.strip():
         return [line.strip() for line in stdout.splitlines() if line.strip()][:max_entries]
 
-    entries: List[str] = []
-    for current_root, dirs, files in os.walk(repo_root):
-        dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_TREE_DIRS and not d.startswith(".git")]
-        for fname in sorted(files):
-            rel = str((Path(current_root) / fname).relative_to(repo_root))
-            entries.append(rel)
-            if len(entries) >= max_entries:
-                return entries
-    return entries
+    def _walk_repo_tree() -> List[str]:
+        entries: List[str] = []
+        for current_root, dirs, files in os.walk(repo_root):
+            dirs[:] = [
+                d for d in sorted(dirs) if d not in _SKIP_TREE_DIRS and not d.startswith(".git")
+            ]
+            for fname in sorted(files):
+                rel = str((Path(current_root) / fname).relative_to(repo_root))
+                entries.append(rel)
+                if len(entries) >= max_entries:
+                    return entries
+        return entries
+
+    return await asyncio.to_thread(_walk_repo_tree)

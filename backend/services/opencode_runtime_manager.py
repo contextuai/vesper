@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections import deque
 from pathlib import Path
 from typing import Any, AsyncGenerator, Deque, Dict, List, Optional, Tuple
@@ -59,6 +60,25 @@ _SCRUBBED_ENV_KEYS: Tuple[str, ...] = (
     "AZURE_OPENAI_API_KEY",
 )
 _SCRUBBED_ENV_KEYS_UPPER = frozenset(k.upper() for k in _SCRUBBED_ENV_KEYS)
+
+_SERVER_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_server_lock(task_id: str) -> asyncio.Lock:
+    """Return a per-event-loop, per-task ``asyncio.Lock`` serializing start/stop."""
+    loop = asyncio.get_running_loop()
+    per_loop = _SERVER_LOCKS.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _SERVER_LOCKS[loop] = per_loop
+    key = str(task_id)
+    lock = per_loop.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        per_loop[key] = lock
+    return lock
 
 
 def _binary_candidates() -> Tuple[str, ...]:
@@ -499,136 +519,139 @@ class OpenCodeRuntimeManager:
                 "Install it or set VESPER_OPENCODE_BINARY_PATH."
             )
 
-        await self.stop_server(task_id)
+        async with _get_server_lock(task_id):
+            await self._stop_server_unlocked(task_id)
 
-        port = pick_free_port()
-        password = secrets.token_urlsafe(24)
-        base_url = f"http://127.0.0.1:{port}"
-        cmd = [
-            str(binary),
-            "serve",
-            "--hostname",
-            "127.0.0.1",
-            "--port",
-            str(port),
-        ]
-        env = build_scrubbed_env(Path(config_path), password)
+            port = pick_free_port()
+            password = secrets.token_urlsafe(24)
+            base_url = f"http://127.0.0.1:{port}"
+            cmd = [
+                str(binary),
+                "serve",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                str(port),
+            ]
+            env = build_scrubbed_env(Path(config_path), password)
 
-        popen_kwargs: Dict[str, Any] = {
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.PIPE,
-            "cwd": str(workspace_dir),
-            "env": env,
-        }
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = (
-                subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+            popen_kwargs: Dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.PIPE,
+                "cwd": str(workspace_dir),
+                "env": env,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = (
+                    subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            stderr_lines: Deque[str] = deque(maxlen=200)
+            logger.info(
+                "Starting opencode server for task=%s on 127.0.0.1:%d (cwd=%s)",
+                task_id,
+                port,
+                workspace_dir,
             )
-        else:
-            popen_kwargs["start_new_session"] = True
-            if sys.platform.startswith("linux"):
-                def _set_pdeathsig() -> None:
-                    try:
-                        import ctypes
+            proc = await asyncio.to_thread(subprocess.Popen, cmd, **popen_kwargs)
 
-                        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-                        pr_set_pdeathsig = 1
-                        libc.prctl(pr_set_pdeathsig, signal.SIGTERM)
-                    except Exception:
-                        pass
+            stderr_thread: Optional[threading.Thread] = None
+            if proc.stderr is not None:
+                stderr_thread = threading.Thread(
+                    target=self._drain_stderr,
+                    args=(proc.stderr, stderr_lines),
+                    name=f"opencode-stderr-{task_id[:12]}",
+                    daemon=True,
+                )
+                stderr_thread.start()
 
-                popen_kwargs["preexec_fn"] = _set_pdeathsig
-
-        stderr_lines: Deque[str] = deque(maxlen=200)
-        logger.info(
-            "Starting opencode server for task=%s on 127.0.0.1:%d (cwd=%s)",
-            task_id,
-            port,
-            workspace_dir,
-        )
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-
-        stderr_thread: Optional[threading.Thread] = None
-        if proc.stderr is not None:
-            stderr_thread = threading.Thread(
-                target=self._drain_stderr,
-                args=(proc.stderr, stderr_lines),
-                name=f"opencode-stderr-{task_id[:12]}",
-                daemon=True,
-            )
-            stderr_thread.start()
-
-        handle: Dict[str, Any] = {
-            "task_id": task_id,
-            "proc": proc,
-            "port": port,
-            "base_url": base_url,
-            "password": password,
-            "stderr_lines": stderr_lines,
-            "stderr_thread": stderr_thread,
-        }
-        with self._lock:
-            self._handles[task_id] = handle
-
-        deadline = time.monotonic() + max(1.0, float(timeout_seconds))
-        health_url = f"{base_url}/global/health"
-        auth = httpx.BasicAuth("opencode", password)
-
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(2.0)) as client:
-                while time.monotonic() < deadline:
-                    rc = proc.poll()
-                    if rc is not None:
-                        if stderr_thread is not None:
-                            stderr_thread.join(timeout=0.5)
-                        stderr_tail = "\n".join(stderr_lines)
-                        msg = (
-                            f"opencode server (task={task_id}) exited early with code {rc}"
-                            + (f": {stderr_tail}" if stderr_tail else "")
-                        )
-                        self._last_error = msg
-                        self.stop_server_sync(task_id)
-                        raise RuntimeError(msg)
-
-                    try:
-                        resp = await client.get(health_url, auth=auth)
-                        if resp.status_code == 200:
-                            return {
-                                "task_id": task_id,
-                                "base_url": base_url,
-                                "port": port,
-                                "password": password,
-                                "pid": proc.pid,
-                            }
-                    except (
-                        httpx.ConnectError,
-                        httpx.ReadTimeout,
-                        httpx.ConnectTimeout,
-                        OSError,
-                    ):
-                        pass
-
-                    await asyncio.sleep(0.15)
-        except Exception:
+            handle: Dict[str, Any] = {
+                "task_id": task_id,
+                "proc": proc,
+                "port": port,
+                "base_url": base_url,
+                "password": password,
+                "stderr_lines": stderr_lines,
+                "stderr_thread": stderr_thread,
+            }
             with self._lock:
-                still_owned = self._handles.get(task_id) is handle
-            if still_owned:
-                self.stop_server_sync(task_id)
-            raise
+                self._handles[task_id] = handle
 
-        stderr_tail = "\n".join(stderr_lines)
-        msg = (
-            f"opencode server (task={task_id}) failed to become healthy "
-            f"within {timeout_seconds:.0f}s"
-            + (f": {stderr_tail}" if stderr_tail else "")
-        )
-        self._last_error = msg
-        self.stop_server_sync(task_id)
-        raise RuntimeError(msg)
+            deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+            health_url = f"{base_url}/global/health"
+            auth = httpx.BasicAuth("opencode", password)
 
-    def stop_server_sync(self, task_id: str) -> None:
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(2.0)) as client:
+                    while time.monotonic() < deadline:
+                        rc = proc.poll()
+                        if rc is not None:
+                            if stderr_thread is not None:
+                                await asyncio.to_thread(stderr_thread.join, 0.5)
+                            stderr_tail = "\n".join(stderr_lines)
+                            msg = (
+                                f"opencode server (task={task_id}) exited early with code {rc}"
+                                + (f": {stderr_tail}" if stderr_tail else "")
+                            )
+                            self._last_error = msg
+                            await self._stop_server_unlocked(
+                                task_id, expected_handle=handle
+                            )
+                            raise RuntimeError(msg)
+
+                        try:
+                            resp = await client.get(health_url, auth=auth)
+                            if resp.status_code == 200:
+                                return {
+                                    "task_id": task_id,
+                                    "base_url": base_url,
+                                    "port": port,
+                                    "password": password,
+                                    "pid": proc.pid,
+                                }
+                        except (
+                            httpx.ConnectError,
+                            httpx.ReadTimeout,
+                            httpx.ConnectTimeout,
+                            OSError,
+                        ):
+                            pass
+
+                        await asyncio.sleep(0.15)
+            except BaseException:
+                try:
+                    await asyncio.shield(
+                        self._stop_server_unlocked(task_id, expected_handle=handle)
+                    )
+                except BaseException:
+                    pass
+                raise
+
+            stderr_tail = "\n".join(stderr_lines)
+            msg = (
+                f"opencode server (task={task_id}) failed to become healthy "
+                f"within {timeout_seconds:.0f}s"
+                + (f": {stderr_tail}" if stderr_tail else "")
+            )
+            self._last_error = msg
+            await self._stop_server_unlocked(task_id, expected_handle=handle)
+            raise RuntimeError(msg)
+
+    def stop_server_sync(
+        self,
+        task_id: str,
+        *,
+        expected_handle: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """Synchronously terminate and reap the OpenCode subprocess for ``task_id``."""
         with self._lock:
+            current = self._handles.get(task_id)
+            if current is None:
+                return
+            if expected_handle is not None and current is not expected_handle:
+                return
             handle = self._handles.pop(task_id, None)
         if not handle:
             return
@@ -654,7 +677,20 @@ class OpenCodeRuntimeManager:
                         except (ProcessLookupError, PermissionError, OSError):
                             proc.kill()
                     else:
-                        proc.kill()
+                        try:
+                            subprocess.run(
+                                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=5.0,
+                                check=False,
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                     proc.wait(timeout=5.0)
             else:
                 proc.wait(timeout=1.0)
@@ -664,9 +700,27 @@ class OpenCodeRuntimeManager:
             if stderr_thread is not None:
                 stderr_thread.join(timeout=0.5)
 
-    async def stop_server(self, task_id: str) -> None:
+    async def _stop_server_unlocked(
+        self,
+        task_id: str,
+        *,
+        expected_handle: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        await asyncio.to_thread(
+            self.stop_server_sync, task_id, expected_handle=expected_handle
+        )
+
+    async def stop_server(
+        self,
+        task_id: str,
+        *,
+        expected_handle: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """Asynchronously terminate and reap the OpenCode subprocess for ``task_id``."""
-        await asyncio.to_thread(self.stop_server_sync, task_id)
+        async with _get_server_lock(task_id):
+            await self._stop_server_unlocked(
+                task_id, expected_handle=expected_handle
+            )
 
     def stop_all_sync(self) -> None:
         """Synchronously terminate all active OpenCode subprocesses."""

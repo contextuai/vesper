@@ -8,6 +8,7 @@ audit export helpers.
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
 import io
@@ -339,16 +340,19 @@ async def audit_log(
 ) -> None:
     """Async fire-and-forget audit helper writing directly to SQLite."""
     try:
-        svc = AuditService(repo or AuditRepository())
-        await svc.log(
-            action,
-            user_id=user_id,
-            resource_type=resource_type,
-            resource_id=resource_id,
-            details=details,
-            severity=severity,
-            **kwargs,
-        )
+        def _do_log() -> None:
+            svc = AuditService(repo or AuditRepository())
+            svc.log_sync(
+                action,
+                user_id=user_id,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                details=details,
+                severity=severity,
+                **kwargs,
+            )
+
+        await asyncio.to_thread(_do_log)
     except Exception as exc:
         logger.error("audit_log convenience function failed: %s", exc)
 

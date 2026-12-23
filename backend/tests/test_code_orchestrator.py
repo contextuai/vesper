@@ -627,7 +627,7 @@ async def test_automation_code_task_dry_run_reject_and_approve(db_proxy, tmp_pat
 
 
 def test_coding_router_smoke_endpoints(db_proxy):
-    from database import get_db
+    import database
 
     mini_app = FastAPI()
     mini_app.include_router(coding_router.router)
@@ -635,7 +635,8 @@ def test_coding_router_smoke_endpoints(db_proxy):
     async def _get_db():
         return db_proxy
 
-    mini_app.dependency_overrides[get_db] = _get_db
+    mini_app.dependency_overrides[coding_router.get_db] = _get_db
+    mini_app.dependency_overrides[database.get_db] = _get_db
     client = TestClient(mini_app)
 
     r_presets = client.get("/api/v1/code/presets")
@@ -647,6 +648,35 @@ def test_coding_router_smoke_endpoints(db_proxy):
     body_status = r_status.json()
     assert body_status["runtime_id"] == "opencode"
     assert "policy_allowed" in body_status
+
+    r_models = client.get("/api/v1/code/models")
+    assert r_models.status_code == 200
+    assert isinstance(r_models.json()["models"], list)
+
+    r_tasks = client.get("/api/v1/code/tasks")
+    assert r_tasks.status_code == 200
+    assert r_tasks.json()["tasks"] == []
+    assert r_tasks.json()["policy_allowed"] is True
+
+
+def test_coding_router_override_survives_polluted_database_get_db(db_proxy, monkeypatch):
+    import database
+
+    async def _broken_get_db():
+        raise AssertionError("polluted database.get_db should not be called")
+
+    # Simulate test_app teardown leaving a stale/monkeypatched database.get_db
+    monkeypatch.setattr(database, "get_db", _broken_get_db)
+
+    mini_app = FastAPI()
+    mini_app.include_router(coding_router.router)
+
+    async def _get_db():
+        return db_proxy
+
+    mini_app.dependency_overrides[coding_router.get_db] = _get_db
+    mini_app.dependency_overrides[database.get_db] = _get_db
+    client = TestClient(mini_app)
 
     r_models = client.get("/api/v1/code/models")
     assert r_models.status_code == 200

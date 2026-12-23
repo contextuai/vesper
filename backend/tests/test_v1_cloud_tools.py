@@ -141,7 +141,7 @@ def test_require_v1_access_allows_internal_and_blocks_external_when_disabled():
 
 
 def test_v1_router_access_gate_with_internal_token_middleware(db_proxy, monkeypatch):
-    from database import get_database, get_db
+    import database
 
     mini_app = FastAPI()
 
@@ -157,8 +157,9 @@ def test_v1_router_access_gate_with_internal_token_middleware(db_proxy, monkeypa
     async def _get_db():
         return db_proxy
 
-    mini_app.dependency_overrides[get_db] = _get_db
-    mini_app.dependency_overrides[get_database] = _get_db
+    mini_app.dependency_overrides[openai_compat.get_database] = _get_db
+    mini_app.dependency_overrides[database.get_database] = _get_db
+    mini_app.dependency_overrides[database.get_db] = _get_db
 
     client = TestClient(mini_app)
     token = get_internal_v1_token()
@@ -174,6 +175,47 @@ def test_v1_router_access_gate_with_internal_token_middleware(db_proxy, monkeypa
         r_bad = client.get("/v1/models", headers={"Authorization": "Bearer wrong"})
         assert r_bad.status_code == 503
 
+        r_int = client.get("/v1/models", headers={"Authorization": f"Bearer {token}"})
+        assert r_int.status_code == 200
+        assert r_int.json()["object"] == "list"
+
+
+def test_v1_router_override_survives_polluted_database_globals(db_proxy, monkeypatch):
+    import database
+
+    async def _broken_db():
+        raise AssertionError("polluted database dependency should not be called")
+
+    # Simulate test_app teardown leaving stale/monkeypatched database.get_database/get_db
+    monkeypatch.setattr(database, "get_database", _broken_db)
+    monkeypatch.setattr(database, "get_db", _broken_db)
+
+    mini_app = FastAPI()
+
+    @mini_app.middleware("http")
+    async def _internal_auth(request: Request, call_next):
+        auth = request.headers.get("Authorization", "")
+        bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else None
+        request.state.vesper_internal_client = is_valid_internal_v1_token(bearer)
+        return await call_next(request)
+
+    mini_app.include_router(openai_compat.router)
+
+    async def _get_db():
+        return db_proxy
+
+    mini_app.dependency_overrides[openai_compat.get_database] = _get_db
+    mini_app.dependency_overrides[database.get_database] = _get_db
+    mini_app.dependency_overrides[database.get_db] = _get_db
+
+    client = TestClient(mini_app)
+    token = get_internal_v1_token()
+
+    with patch("routers.local_models.is_local_server_enabled", return_value=False), \
+         patch("services.model_manager.model_manager.list_installed", return_value=[]), \
+         patch("services.model_manager.model_manager.is_installed", return_value=False), \
+         patch("services.cloud_provider_service.CloudProviderService.get_credentials", return_value=None), \
+         patch("services.ollama_direct_service.OllamaDirectService.list_models", return_value=[]):
         r_int = client.get("/v1/models", headers={"Authorization": f"Bearer {token}"})
         assert r_int.status_code == 200
         assert r_int.json()["object"] == "list"

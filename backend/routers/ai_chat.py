@@ -616,6 +616,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                     }
                     logger.warning(f"⚠️ No catalog entry for {catalog_id}, using minimal config")
 
+            local_model_service.begin_interactive()
             try:
                 local_runtime_status = await local_model_service.ensure_loaded(
                     model_id, model_config=model_config
@@ -631,6 +632,8 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
 
                     return StreamingResponse(_load_err_stream(), media_type="text/plain")
                 raise HTTPException(status_code=500, detail=str(load_exc)) from load_exc
+            finally:
+                local_model_service.end_interactive()
 
             n_ctx = int(
                 (local_runtime_status or {}).get("n_ctx")

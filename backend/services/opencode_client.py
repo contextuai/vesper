@@ -60,6 +60,9 @@ def build_isolated_opencode_config(
     policy: Dict[str, Any],
     airplane_lock: bool,
     model_catalog_ids: Optional[List[str]] = None,
+    unattended: bool = False,
+    unattended_allow_shell: bool = False,
+    background: bool = False,
 ) -> Dict[str, Any]:
     """Build a strict, single-provider OpenCode JSON configuration.
 
@@ -97,13 +100,18 @@ def build_isolated_opencode_config(
         mid: {"name": mid, "tools": True} for mid in model_ids
     }
 
-    orch_edit = "ask" if require_approval else "allow"
-    orch_bash = (
-        "deny"
-        if not allow_shell_policy
-        else ("ask" if require_approval else "allow")
-    )
-    orch_webfetch = "deny" if lock_active else "ask"
+    if unattended:
+        orch_edit = "allow"
+        orch_bash = "allow" if (allow_shell_policy and unattended_allow_shell) else "deny"
+        orch_webfetch = "deny"
+    else:
+        orch_edit = "ask" if require_approval else "allow"
+        orch_bash = (
+            "deny"
+            if not allow_shell_policy
+            else ("ask" if require_approval else "allow")
+        )
+        orch_webfetch = "deny" if lock_active else "ask"
 
     agents: Dict[str, Dict[str, Any]] = {
         "orchestrator": {
@@ -142,9 +150,14 @@ def build_isolated_opencode_config(
             and allow_shell_policy
         )
 
-        sub_edit = "deny" if not can_edit else ("ask" if require_approval else "allow")
-        sub_bash = "deny" if not can_shell else ("ask" if require_approval else "allow")
-        sub_webfetch = "deny" if lock_active else "ask"
+        if unattended:
+            sub_edit = "deny" if not can_edit else "allow"
+            sub_bash = "allow" if (can_shell and unattended_allow_shell) else "deny"
+            sub_webfetch = "deny"
+        else:
+            sub_edit = "deny" if not can_edit else ("ask" if require_approval else "allow")
+            sub_bash = "deny" if not can_shell else ("ask" if require_approval else "allow")
+            sub_webfetch = "deny" if lock_active else "ask"
 
         agents[agent_key] = {
             "mode": "subagent",
@@ -172,6 +185,13 @@ def build_isolated_opencode_config(
         "external_directory": "deny",
     }
 
+    provider_headers: Dict[str, str] = {
+        "X-Vesper-Client": "opencode",
+        "X-Vesper-Min-Context": "32768",
+    }
+    if background:
+        provider_headers["X-Vesper-Background"] = "1"
+
     return {
         "$schema": "https://opencode.ai/config.json",
         "model": f"vesper/{orch_model}",
@@ -183,10 +203,7 @@ def build_isolated_opencode_config(
                 "options": {
                     "baseURL": v1_base_url.rstrip("/"),
                     "apiKey": internal_token,
-                    "headers": {
-                        "X-Vesper-Client": "opencode",
-                        "X-Vesper-Min-Context": "32768",
-                    },
+                    "headers": provider_headers,
                 },
                 "models": models_map,
             }

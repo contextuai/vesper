@@ -435,7 +435,11 @@ def _build_fim_prompt(prompt: str, suffix: str, model_family: str) -> str:
     return f"{prompt}"
 
 
-async def _resolve_model_and_load(model_name: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+async def _resolve_model_and_load(
+    model_name: str,
+    *,
+    allow_model_switch_while_interactive: bool = True,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Resolve a model name to catalog/custom entry and ensure llama-server is loaded.
 
     Returns ``(catalog_entry, model_config)`` or raises ``HTTPException``.
@@ -467,7 +471,20 @@ async def _resolve_model_and_load(model_name: str) -> Tuple[Dict[str, Any], Dict
             "gguf_path": gguf_path,
         }
     }
-    await local_model_service.ensure_loaded(catalog_entry["id"], model_config=model_config)
+    try:
+        await local_model_service.ensure_loaded(
+            catalog_entry["id"],
+            model_config=model_config,
+            allow_model_switch_while_interactive=allow_model_switch_while_interactive,
+        )
+    except RuntimeError as exc:
+        if "interactive chat" in str(exc).lower():
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": "5"},
+            ) from exc
+        raise
     return catalog_entry, model_config
 
 
@@ -692,7 +709,11 @@ async def chat_completions(
             )
 
     # ── Local llama-server path ──────────────────────────────────────────────
-    catalog_entry, model_config = await _resolve_model_and_load(request.model)
+    is_bg = http_request.headers.get("X-Vesper-Background") == "1"
+    catalog_entry, model_config = await _resolve_model_and_load(
+        request.model,
+        allow_model_switch_while_interactive=(not is_bg),
+    )
     ctx_warning = _build_context_warning_header(http_request)
 
     if request.stream:
@@ -1303,7 +1324,11 @@ async def completions(request: CompletionRequest, http_request: Request):
     """
     _require_v1_access(http_request)
 
-    catalog_entry, model_config = await _resolve_model_and_load(request.model)
+    is_bg = http_request.headers.get("X-Vesper-Background") == "1"
+    catalog_entry, model_config = await _resolve_model_and_load(
+        request.model,
+        allow_model_switch_while_interactive=(not is_bg),
+    )
 
     # Build the effective prompt (FIM or plain)
     if request.suffix:

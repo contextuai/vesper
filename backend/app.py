@@ -8,7 +8,7 @@ Uses SQLite for storage and APScheduler for background tasks.
 import logging
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import hmac
@@ -527,6 +527,37 @@ async def startup_event():
             from services.personal_docs_scheduler import PersonalDocsScheduler
 
             await IndexJobRepository(proxy).reset_orphans()
+            try:
+                _now_iso = datetime.now(timezone.utc).isoformat()
+                _auto_res = await proxy["automation_runs"].update_many(
+                    {"status": "running"},
+                    {
+                        "$set": {
+                            "status": "failed",
+                            "error_message": "Interrupted by backend restart",
+                            "completed_at": _now_iso,
+                        }
+                    },
+                )
+                _code_res = await proxy["code_tasks"].update_many(
+                    {"status": {"$in": ["running", "planning"]}},
+                    {
+                        "$set": {
+                            "status": "failed",
+                            "error_message": "Interrupted by backend restart",
+                        }
+                    },
+                )
+                if _auto_res.modified_count or _code_res.modified_count:
+                    logger.info(
+                        "Reconciled orphaned startup rows: automation_runs=%d, code_tasks=%d",
+                        _auto_res.modified_count,
+                        _code_res.modified_count,
+                    )
+            except Exception:
+                logger.exception(
+                    "Orphan reconciliation failed — continuing startup"
+                )
             app.state.personal_docs_scheduler = PersonalDocsScheduler(proxy)
             await app.state.personal_docs_scheduler.start()
         except Exception:
@@ -558,6 +589,7 @@ async def shutdown_event():
     import asyncio as _asyncio
     import inspect as _inspect
 
+    # 1. Stop background OTA sync task
     try:
         ota_task = getattr(app.state, "ota_sync_task", None)
         if ota_task and not ota_task.done():
@@ -569,26 +601,13 @@ async def shutdown_event():
     except Exception:
         logger.exception("Error cancelling ota_sync_task")
 
+    # 2. Stop schedulers before closing the database adapter
     try:
-        from services.local_model_service import local_model_service
-
-        res = local_model_service.unload_model()
-        if _inspect.isawaitable(res):
-            await res
+        auto_sched = getattr(app.state, "automation_scheduler", None)
+        if auto_sched:
+            await auto_sched.stop()
     except Exception:
-        logger.exception("Error unloading local model / stopping llama-server")
-
-    try:
-        await close_database_adapter()
-        logger.info("Database adapter closed")
-    except Exception:
-        logger.exception("Error closing database adapter")
-
-    try:
-        await stop_scheduler_adapter()
-        logger.info("Scheduler adapter closed")
-    except Exception:
-        logger.exception("Error closing scheduler adapter")
+        logger.exception("Error stopping AutomationScheduler")
 
     try:
         sched = getattr(app.state, "personal_docs_scheduler", None)
@@ -598,11 +617,18 @@ async def shutdown_event():
         logger.exception("Error stopping PersonalDocsScheduler")
 
     try:
-        auto_sched = getattr(app.state, "automation_scheduler", None)
-        if auto_sched:
-            await auto_sched.stop()
+        await stop_scheduler_adapter()
+        logger.info("Scheduler adapter closed")
     except Exception:
-        logger.exception("Error stopping AutomationScheduler")
+        logger.exception("Error closing scheduler adapter")
+
+    # 3. Cancel active coding tasks and stop OpenCode servers before DB close
+    try:
+        from services.code_orchestrator_service import shutdown_active_tasks
+
+        await shutdown_active_tasks(timeout=5.0)
+    except Exception:
+        logger.exception("Error stopping active code tasks")
 
     try:
         from services.opencode_runtime_manager import opencode_runtime_manager
@@ -610,6 +636,23 @@ async def shutdown_event():
         await opencode_runtime_manager.stop_all()
     except Exception:
         logger.exception("Error stopping OpenCode background servers")
+
+    # 4. Unload local model / stop inference runtime
+    try:
+        from services.local_model_service import local_model_service
+
+        res = local_model_service.unload_model()
+        if _inspect.isawaitable(res):
+            await res
+    except Exception:
+        logger.exception("Error unloading local model / stopping llama-server")
+
+    # 5. Close database adapter LAST after all background producers have stopped
+    try:
+        await close_database_adapter()
+        logger.info("Database adapter closed")
+    except Exception:
+        logger.exception("Error closing database adapter")
 
 
 # ---------------------------------------------------------------------------

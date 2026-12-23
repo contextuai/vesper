@@ -16,6 +16,8 @@ import logging
 import os
 import re
 import uuid
+import weakref
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -57,10 +59,34 @@ _KNOWN_REMOTE_PREFIXES = _CLOUD_PROVIDERS + ("ollama",)
 # Module-level GPU serialization lock and live task registries so separate
 # FastAPI requests constructing CodeOrchestratorService(db) share live state.
 _LOCAL_CODING_LOCK = asyncio.Lock()
+_LOCAL_CODING_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
 _SUBSCRIBERS: Dict[str, List[asyncio.Queue]] = {}
 _ACTIVE_ADAPTERS: Dict[str, CodingEngineAdapter] = {}
+_ACTIVE_CHILD_ADAPTERS: Dict[str, Dict[str, Tuple[CodingEngineAdapter, Optional[str]]]] = {}
 _ACTIVE_TASKS: Dict[str, asyncio.Task] = {}
 _SESSION_REMEMBERED_PERMS: Dict[str, set[str]] = {}
+_CRITICAL_EVENTS = frozenset({
+    "permission_asked",
+    "permission_resolved",
+    "plan_ready",
+    "task_completed",
+    "task_failed",
+    "task_aborted",
+    "task_applied",
+    "task_discarded",
+})
+
+
+def _get_local_coding_lock() -> asyncio.Lock:
+    """Return the per-event-loop GPU serialization lock for local coding calls."""
+    loop = asyncio.get_running_loop()
+    lock = _LOCAL_CODING_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOCAL_CODING_LOCKS[loop] = lock
+    return lock
 
 CODING_TEAM_PRESETS: List[Dict[str, Any]] = [
     {
@@ -277,6 +303,23 @@ def _emit_audit(
         pass
 
 
+async def _emit_audit_async(
+    action_name: str,
+    resource_id: str,
+    *,
+    details: Optional[Dict[str, Any]] = None,
+    error: bool = False,
+) -> None:
+    """Offload synchronous audit logging so async endpoints/loops never block."""
+    await asyncio.to_thread(
+        _emit_audit,
+        action_name,
+        resource_id,
+        details=details,
+        error=error,
+    )
+
+
 def subscribe(task_id: str) -> asyncio.Queue:
     """Subscribe to live SSE events for ``task_id``."""
     q: asyncio.Queue = asyncio.Queue(maxsize=200)
@@ -302,16 +345,66 @@ def _publish(task_id: str, event: Dict[str, Any]) -> None:
     payload = dict(event)
     payload.setdefault("task_id", task_id)
     payload.setdefault("timestamp", _utc_now_iso())
+    is_critical = payload.get("type") in _CRITICAL_EVENTS
     for q in list(_SUBSCRIBERS.get(task_id) or []):
         if q.full():
-            try:
-                q.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
+            drained: List[Dict[str, Any]] = []
+            while True:
+                try:
+                    drained.append(q.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            drop_idx = next(
+                (
+                    i
+                    for i, item in enumerate(drained)
+                    if not (
+                        isinstance(item, dict)
+                        and item.get("type") in _CRITICAL_EVENTS
+                    )
+                ),
+                None,
+            )
+            if drop_idx is not None:
+                drained.pop(drop_idx)
+            elif not is_critical:
+                for item in drained:
+                    try:
+                        q.put_nowait(item)
+                    except asyncio.QueueFull:
+                        break
+                continue
+            elif drained:
+                drained.pop(0)
+            for item in drained:
+                try:
+                    q.put_nowait(item)
+                except asyncio.QueueFull:
+                    break
         try:
             q.put_nowait(payload)
         except asyncio.QueueFull:
             pass
+
+
+async def shutdown_active_tasks(timeout: float = 5.0) -> None:
+    """Cancel all live background coding tasks and clear active registries."""
+    current = asyncio.current_task()
+    tasks = [
+        t for t in list(_ACTIVE_TASKS.values()) if t is not current and not t.done()
+    ]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            pass
+    _ACTIVE_TASKS.clear()
+    _ACTIVE_ADAPTERS.clear()
+    _ACTIVE_CHILD_ADAPTERS.clear()
 
 
 async def _resolve_model(db: Any, model_id: Optional[str]) -> str:
@@ -325,17 +418,47 @@ async def _resolve_model(db: Any, model_id: Optional[str]) -> str:
         return "local:default"
 
 
-async def _yield_for_interactive_chat(model_id: str, max_wait_s: float = 30.0) -> None:
-    if not _is_local_model_id(model_id) or max_wait_s <= 0:
-        return
+async def _yield_for_interactive_chat(
+    model_id: str,
+    max_wait_s: float = 30.0,
+    *,
+    include_coding: bool = False,
+) -> bool:
+    if not _is_local_model_id(model_id):
+        return True
+    if max_wait_s <= 0:
+        return True
     try:
         from services.local_model_service import local_model_service
     except Exception:
-        return
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max_wait_s
-    while local_model_service.is_interactive_busy() and loop.time() < deadline:
-        await asyncio.sleep(0.5)
+        return True
+    return await local_model_service.wait_for_foreground_idle(
+        max_wait_s, include_coding=include_coding
+    )
+
+
+@contextmanager
+def _foreground_coding_guard(model_id: str, *, background: bool):
+    """Mark local foreground coding busy only for non-background local model calls."""
+    engaged = False
+    svc = None
+    if not background and _is_local_model_id(model_id):
+        try:
+            from services.local_model_service import local_model_service
+
+            svc = local_model_service
+            svc.begin_foreground_coding()
+            engaged = True
+        except Exception:
+            svc = None
+    try:
+        yield
+    finally:
+        if engaged and svc is not None:
+            try:
+                svc.end_foreground_coding()
+            except Exception:
+                pass
 
 
 def _write_opencode_config(worktree_path: Path, config: Dict[str, Any]) -> Path:
@@ -485,9 +608,11 @@ class CodeOrchestratorService:
             str(worktree_path),
             Path(config_path),
         )
+        timeout_s = float(task_doc.get("timeout_seconds") or 600.0)
         adapter = OpenCodeClient(
             server_info["base_url"],
             password=server_info.get("password"),
+            timeout_seconds=timeout_s,
         )
 
         async def _stop_real() -> None:
@@ -528,6 +653,9 @@ class CodeOrchestratorService:
         task_id: str,
         adapter: CodingEngineAdapter,
         session_id_ref: Dict[str, Optional[str]],
+        *,
+        unattended: bool = False,
+        child_key: Optional[str] = None,
     ) -> None:
         """Consume engine SSE events, persisting & forwarding permission asks."""
         try:
@@ -559,6 +687,25 @@ class CodeOrchestratorService:
                         or session_id_ref.get("id")
                         or ""
                     )
+                    if unattended:
+                        await self._record_and_publish(
+                            task_id,
+                            {
+                                "type": "permission_auto_denied_unattended",
+                                "permission_id": perm_id,
+                                "permission": perm_name,
+                            },
+                        )
+                        if sess_id:
+                            try:
+                                await adapter.respond_permission(
+                                    sess_id, perm_id, decision="deny"
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Unattended auto-deny permission failed: %s", exc
+                                )
+                        continue
                     remembered = _SESSION_REMEMBERED_PERMS.get(task_id, set())
                     if perm_name in remembered and sess_id:
                         try:
@@ -586,6 +733,8 @@ class CodeOrchestratorService:
                         "metadata": event.get("metadata") or props.get("metadata") or {},
                         "title": event.get("title") or props.get("title") or perm_name,
                     }
+                    if child_key:
+                        perm_entry["child_key"] = child_key
                     await self.repo.upsert_permission(task_id, perm_entry)
                     await self.repo.update_task(
                         task_id, {"status": "awaiting_permission"}
@@ -631,7 +780,7 @@ class CodeOrchestratorService:
         auto_start: bool = True,
     ) -> Dict[str, Any]:
         if not _is_code_agent_allowed():
-            _emit_audit(
+            await _emit_audit_async(
                 "CODE_TASK_FAILED",
                 "policy",
                 error=True,
@@ -692,7 +841,7 @@ class CodeOrchestratorService:
             }
         )
         task_id = str(task_doc.get("_id") or task_doc.get("id"))
-        _emit_audit(
+        await _emit_audit_async(
             "CODE_TASK_CREATED",
             task_id,
             details={
@@ -735,7 +884,9 @@ class CodeOrchestratorService:
                 )
             except Exception:
                 pass
-            _emit_audit("CODE_TASK_FAILED", task_id, error=True, details={"error": str(exc)})
+            await _emit_audit_async(
+                "CODE_TASK_FAILED", task_id, error=True, details={"error": str(exc)}
+            )
             _publish(task_id, {"type": "task_failed", "status": "failed", "error": str(exc)})
         finally:
             if _ACTIVE_TASKS.get(task_id) is asyncio.current_task():
@@ -745,7 +896,14 @@ class CodeOrchestratorService:
     # Mode A: Delegated execution
     # ------------------------------------------------------------------
 
-    async def run_delegated(self, task_id: str) -> Dict[str, Any]:
+    async def run_delegated(
+        self,
+        task_id: str,
+        *,
+        background: bool = False,
+        unattended: bool = False,
+        unattended_allow_shell: bool = False,
+    ) -> Dict[str, Any]:
         task = await self.get_task(task_id)
         repo_root = Path(task["workspace_root"])
         team = dict(task.get("team") or {})
@@ -766,6 +924,9 @@ class CodeOrchestratorService:
             policy=policy,
             airplane_lock=_is_airplane_lock(),
             model_catalog_ids=catalog_ids,
+            unattended=unattended,
+            unattended_allow_shell=unattended_allow_shell,
+            background=background,
         )
         cfg_path = _write_opencode_config(wt_path, cfg)
 
@@ -797,7 +958,9 @@ class CodeOrchestratorService:
             _ACTIVE_ADAPTERS[task_id] = adapter
 
             bridge_task = asyncio.create_task(
-                self._stream_bridge(task_id, adapter, session_id_ref)
+                self._stream_bridge(
+                    task_id, adapter, session_id_ref, unattended=unattended
+                )
             )
 
             session = await adapter.create_session(task.get("title") or f"task-{task_id[:8]}")
@@ -816,10 +979,23 @@ class CodeOrchestratorService:
                     timeout=timeout_s,
                 )
 
-            if _is_local_model_id(orch_model):
-                await _yield_for_interactive_chat(orch_model, min(30.0, timeout_s))
-                async with _LOCAL_CODING_LOCK:
-                    prompt_resp = await _invoke_prompt()
+            team_uses_local = _is_local_model_id(orch_model) or any(
+                _is_local_model_id(str(s.get("model_id") or ""))
+                for s in (team.get("sub_agents") or [])
+                if isinstance(s, dict)
+            )
+            if team_uses_local:
+                local_sentinel = (
+                    orch_model if _is_local_model_id(orch_model) else "local:default"
+                )
+                await _yield_for_interactive_chat(
+                    local_sentinel, min(30.0, timeout_s), include_coding=background
+                )
+                async with _get_local_coding_lock():
+                    with _foreground_coding_guard(
+                        local_sentinel, background=background
+                    ):
+                        prompt_resp = await _invoke_prompt()
             else:
                 prompt_resp = await _invoke_prompt()
 
@@ -846,7 +1022,7 @@ class CodeOrchestratorService:
                     "error_message": None,
                 },
             )
-            _emit_audit(
+            await _emit_audit_async(
                 "CODE_TASK_COMPLETED",
                 task_id,
                 details={
@@ -866,15 +1042,17 @@ class CodeOrchestratorService:
             return updated or await self.get_task(task_id)
 
         except asyncio.CancelledError:
-            updated = await self.repo.update_task(task_id, {"status": "aborted"})
-            _publish(task_id, {"type": "task_aborted", "status": "aborted"})
+            cur = await self.repo.get_by_id(task_id)
+            if not cur or cur.get("status") != "discarded":
+                await self.repo.update_task(task_id, {"status": "aborted"})
+                _publish(task_id, {"type": "task_aborted", "status": "aborted"})
             raise
         except Exception as exc:
             await self.repo.update_task(
                 task_id,
                 {"status": "failed", "error_message": str(exc)},
             )
-            _emit_audit(
+            await _emit_audit_async(
                 "CODE_TASK_FAILED",
                 task_id,
                 error=True,
@@ -893,8 +1071,12 @@ class CodeOrchestratorService:
                 except asyncio.CancelledError:
                     pass
             _ACTIVE_ADAPTERS.pop(task_id, None)
+            _SESSION_REMEMBERED_PERMS.pop(task_id, None)
             if stop_fn is not None:
-                await stop_fn()
+                try:
+                    await asyncio.shield(stop_fn())
+                except BaseException:
+                    pass
             _remove_opencode_config(cfg_path)
 
     # ------------------------------------------------------------------
@@ -969,7 +1151,14 @@ class CodeOrchestratorService:
             )
         return normalized
 
-    async def run_plan_phase(self, task_id: str) -> Dict[str, Any]:
+    async def run_plan_phase(
+        self,
+        task_id: str,
+        *,
+        background: bool = False,
+        unattended: bool = False,
+        unattended_allow_shell: bool = False,
+    ) -> Dict[str, Any]:
         task = await self.get_task(task_id)
         repo_root = Path(task["workspace_root"])
         team = dict(task.get("team") or {})
@@ -1008,15 +1197,30 @@ class CodeOrchestratorService:
             {"role": "user", "content": planner_prompt},
         ]
 
+        plan_timeout = min(120.0, float(task.get("timeout_seconds") or 120))
         parsed: Optional[List[Dict[str, Any]]] = None
         try:
-            raw_plan = await self._collect_stream_text(
-                orch_model,
-                messages,
-                temperature=0.2,
-                max_tokens=2048,
-                timeout_s=min(120.0, float(task.get("timeout_seconds") or 120)),
-            )
+            if _is_local_model_id(orch_model):
+                await _yield_for_interactive_chat(
+                    orch_model, min(30.0, plan_timeout), include_coding=background
+                )
+                async with _get_local_coding_lock():
+                    with _foreground_coding_guard(orch_model, background=background):
+                        raw_plan = await self._collect_stream_text(
+                            orch_model,
+                            messages,
+                            temperature=0.2,
+                            max_tokens=2048,
+                            timeout_s=plan_timeout,
+                        )
+            else:
+                raw_plan = await self._collect_stream_text(
+                    orch_model,
+                    messages,
+                    temperature=0.2,
+                    max_tokens=2048,
+                    timeout_s=plan_timeout,
+                )
             parsed = _extract_json_subtasks(raw_plan)
         except Exception as exc:
             logger.warning("Plan phase LLM call failed for task %s: %s", task_id, exc)
@@ -1040,7 +1244,12 @@ class CodeOrchestratorService:
         await self.repo.update_task(task_id, {"subtasks": subtasks})
 
         if team.get("auto_approve_plan"):
-            return await self.run_decomposed_execute(task_id)
+            return await self.run_decomposed_execute(
+                task_id,
+                background=background,
+                unattended=unattended,
+                unattended_allow_shell=unattended_allow_shell,
+            )
 
         updated = await self.repo.update_task(
             task_id, {"status": "awaiting_plan_approval"}
@@ -1062,6 +1271,13 @@ class CodeOrchestratorService:
         execute_now: bool = True,
     ) -> Dict[str, Any]:
         task = await self.get_task(task_id)
+        active_task = _ACTIVE_TASKS.get(task_id)
+        if task.get("status") != "awaiting_plan_approval" or (
+            active_task is not None and not active_task.done()
+        ):
+            raise RuntimeError(
+                "Task is not awaiting plan approval or is already running"
+            )
         team = dict(task.get("team") or {})
 
         raw_list: List[Dict[str, Any]] = []
@@ -1110,13 +1326,22 @@ class CodeOrchestratorService:
                 )
             except Exception:
                 pass
-            _emit_audit("CODE_TASK_FAILED", task_id, error=True, details={"error": str(exc)})
+            await _emit_audit_async(
+                "CODE_TASK_FAILED", task_id, error=True, details={"error": str(exc)}
+            )
             _publish(task_id, {"type": "task_failed", "status": "failed", "error": str(exc)})
         finally:
             if _ACTIVE_TASKS.get(task_id) is asyncio.current_task():
                 _ACTIVE_TASKS.pop(task_id, None)
 
-    async def run_decomposed_execute(self, task_id: str) -> Dict[str, Any]:
+    async def run_decomposed_execute(
+        self,
+        task_id: str,
+        *,
+        background: bool = False,
+        unattended: bool = False,
+        unattended_allow_shell: bool = False,
+    ) -> Dict[str, Any]:
         task = await self.get_task(task_id)
         repo_root = Path(task["workspace_root"])
         team = dict(task.get("team") or {})
@@ -1152,6 +1377,8 @@ class CodeOrchestratorService:
         )
 
         subtask_lock = asyncio.Lock()
+        created_children: List[Tuple[Path, Optional[str]]] = []
+        cleaned_children: set[str] = set()
         catalog_ids = await self._collect_model_catalog_ids()
         airplane_lock = _is_airplane_lock()
         v1_url = _get_internal_v1_url()
@@ -1178,6 +1405,9 @@ class CodeOrchestratorService:
             child_branch: Optional[str] = None
             cfg_path: Optional[Path] = None
             stop_fn = None
+            child_task_id = f"{task_id}-s{idx}"
+            child_bridge_task: Optional[asyncio.Task] = None
+            child_session_ref: Dict[str, Optional[str]] = {"id": None}
 
             try:
                 child_info = await create_worktree(
@@ -1185,6 +1415,7 @@ class CodeOrchestratorService:
                 )
                 child_wt = Path(child_info["worktree_path"])
                 child_branch = child_info["branch_name"]
+                created_children.append((child_wt, child_branch))
 
                 await _patch_subtask(
                     idx,
@@ -1212,17 +1443,37 @@ class CodeOrchestratorService:
                     policy=policy,
                     airplane_lock=airplane_lock,
                     model_catalog_ids=catalog_ids,
+                    unattended=unattended,
+                    unattended_allow_shell=unattended_allow_shell,
+                    background=background,
                 )
                 cfg_path = _write_opencode_config(child_wt, cfg)
 
-                child_task_id = f"{task_id}-s{idx}"
                 adapter, stop_fn = await self._open_engine(
                     child_task_id, child_wt, cfg_path, {**task, "subtask": sub}
+                )
+                _ACTIVE_CHILD_ADAPTERS.setdefault(task_id, {})[child_task_id] = (
+                    adapter,
+                    None,
+                )
+                child_bridge_task = asyncio.create_task(
+                    self._stream_bridge(
+                        task_id,
+                        adapter,
+                        child_session_ref,
+                        unattended=unattended,
+                        child_key=child_task_id,
+                    )
                 )
                 session = await adapter.create_session(
                     f"{task.get('title', 'task')} / {sub.get('title', sub_id)}"
                 )
                 session_id = str(session.get("id") or session.get("session_id") or "")
+                child_session_ref["id"] = session_id or None
+                _ACTIVE_CHILD_ADAPTERS.setdefault(task_id, {})[child_task_id] = (
+                    adapter,
+                    session_id or None,
+                )
 
                 sub_prompt = (
                     f"Overall task: {task.get('title')}\n"
@@ -1230,16 +1481,36 @@ class CodeOrchestratorService:
                     f"{sub.get('description')}\n\n"
                     "Make changes strictly needed for this subtask inside this worktree."
                 )
-                resp = await asyncio.wait_for(
-                    adapter.send_prompt(
-                        session_id,
-                        sub_prompt,
-                        agent="orchestrator",
-                        model=sub_model,
-                    ),
-                    timeout=timeout_s,
-                )
+
+                async def _invoke_sub_prompt() -> Dict[str, Any]:
+                    return await asyncio.wait_for(
+                        adapter.send_prompt(
+                            session_id,
+                            sub_prompt,
+                            agent="orchestrator",
+                            model=sub_model,
+                        ),
+                        timeout=timeout_s,
+                    )
+
+                if _is_local_model_id(sub_model):
+                    await _yield_for_interactive_chat(
+                        sub_model, min(30.0, timeout_s), include_coding=background
+                    )
+                    async with _get_local_coding_lock():
+                        with _foreground_coding_guard(sub_model, background=background):
+                            resp = await _invoke_sub_prompt()
+                else:
+                    resp = await _invoke_sub_prompt()
+
                 summary = _extract_prompt_summary(resp)
+                if child_bridge_task is not None:
+                    child_bridge_task.cancel()
+                    try:
+                        await child_bridge_task
+                    except asyncio.CancelledError:
+                        pass
+                    child_bridge_task = None
                 sub_diff = await get_worktree_diff(child_wt, base_ref=base_ref)
                 sub_diff_summary = _summarize_diff(sub_diff)
                 committed = await commit_worktree_changes(
@@ -1295,8 +1566,22 @@ class CodeOrchestratorService:
                     "error": str(exc),
                 }
             finally:
+                if child_bridge_task is not None and not child_bridge_task.done():
+                    child_bridge_task.cancel()
+                    try:
+                        await child_bridge_task
+                    except asyncio.CancelledError:
+                        pass
+                child_map = _ACTIVE_CHILD_ADAPTERS.get(task_id)
+                if child_map is not None:
+                    child_map.pop(child_task_id, None)
+                    if not child_map:
+                        _ACTIVE_CHILD_ADAPTERS.pop(task_id, None)
                 if stop_fn is not None:
-                    await stop_fn()
+                    try:
+                        await asyncio.shield(stop_fn())
+                    except BaseException:
+                        pass
                 _remove_opencode_config(cfg_path)
 
         cloud_indices: List[int] = []
@@ -1322,31 +1607,61 @@ class CodeOrchestratorService:
         async def _run_local_group() -> List[Dict[str, Any]]:
             out: List[Dict[str, Any]] = []
             for idx in local_indices:
-                mid = str(subtasks[idx].get("assigned_model_id") or "")
-                await _yield_for_interactive_chat(mid, min(30.0, timeout_s))
-                async with _LOCAL_CODING_LOCK:
-                    out.append(await _execute_subtask(idx))
+                out.append(await _execute_subtask(idx))
             return out
 
-        cloud_results, local_results = await asyncio.gather(
-            _run_cloud_group(), _run_local_group()
-        )
-        all_results = sorted(cloud_results + local_results, key=lambda r: r["idx"])
-
+        all_results: List[Dict[str, Any]] = []
         merge_errors: List[str] = []
-        for res in all_results:
-            c_wt = res.get("child_wt")
-            c_branch = res.get("child_branch")
+        try:
+            cloud_results, local_results = await asyncio.gather(
+                _run_cloud_group(), _run_local_group()
+            )
+            all_results = sorted(cloud_results + local_results, key=lambda r: r["idx"])
+
+            for res in all_results:
+                c_wt = res.get("child_wt")
+                c_branch = res.get("child_branch")
+                try:
+                    if not res.get("error") and res.get("committed") and c_branch:
+                        await merge_branch_into_worktree(base_wt_path, c_branch)
+                except Exception as exc:
+                    msg = f"Subtask {res['sub_id']} merge failed: {exc}"
+                    merge_errors.append(msg)
+                    await _patch_subtask(
+                        res["idx"], {"status": "failed", "error_message": str(exc)}
+                    )
+                finally:
+                    if c_wt is not None:
+                        wt_key = os.path.normcase(str(c_wt.resolve()))
+                        if wt_key not in cleaned_children:
+                            try:
+                                await asyncio.shield(
+                                    discard_worktree(repo_root, c_wt, c_branch)
+                                )
+                                cleaned_children.add(wt_key)
+                            except BaseException:
+                                pass
+        except asyncio.CancelledError:
             try:
-                if not res.get("error") and res.get("committed") and c_branch:
-                    await merge_branch_into_worktree(base_wt_path, c_branch)
-            except Exception as exc:
-                msg = f"Subtask {res['sub_id']} merge failed: {exc}"
-                merge_errors.append(msg)
-                await _patch_subtask(res["idx"], {"status": "failed", "error_message": str(exc)})
-            finally:
-                if c_wt is not None:
-                    await discard_worktree(repo_root, c_wt, c_branch)
+                cur = await self.repo.get_by_id(task_id)
+                if not cur or cur.get("status") != "discarded":
+                    await self.repo.update_task(task_id, {"status": "aborted"})
+                    _publish(task_id, {"type": "task_aborted", "status": "aborted"})
+            except Exception:
+                pass
+            raise
+        finally:
+            _SESSION_REMEMBERED_PERMS.pop(task_id, None)
+            for c_wt, c_branch in created_children:
+                wt_key = os.path.normcase(str(c_wt.resolve()))
+                if wt_key not in cleaned_children:
+                    try:
+                        await asyncio.shield(
+                            discard_worktree(repo_root, c_wt, c_branch)
+                        )
+                        cleaned_children.add(wt_key)
+                    except BaseException:
+                        pass
 
         diff = await get_worktree_diff(base_wt_path, base_ref=base_ref)
         diff_summary = _summarize_diff(diff)
@@ -1379,14 +1694,33 @@ class CodeOrchestratorService:
                     ),
                 },
             ]
+            review_timeout = min(120.0, timeout_s)
             try:
-                review_summary = await self._collect_stream_text(
-                    reviewer_model,
-                    review_messages,
-                    temperature=0.2,
-                    max_tokens=1536,
-                    timeout_s=min(120.0, timeout_s),
-                )
+                if _is_local_model_id(reviewer_model):
+                    await _yield_for_interactive_chat(
+                        reviewer_model,
+                        min(30.0, review_timeout),
+                        include_coding=background,
+                    )
+                    async with _get_local_coding_lock():
+                        with _foreground_coding_guard(
+                            reviewer_model, background=background
+                        ):
+                            review_summary = await self._collect_stream_text(
+                                reviewer_model,
+                                review_messages,
+                                temperature=0.2,
+                                max_tokens=1536,
+                                timeout_s=review_timeout,
+                            )
+                else:
+                    review_summary = await self._collect_stream_text(
+                        reviewer_model,
+                        review_messages,
+                        temperature=0.2,
+                        max_tokens=1536,
+                        timeout_s=review_timeout,
+                    )
             except Exception as exc:
                 logger.warning("Reviewer pass failed for task %s: %s", task_id, exc)
                 review_summary = f"Reviewer pass skipped due to error: {exc}"
@@ -1414,7 +1748,7 @@ class CodeOrchestratorService:
             },
         )
         if final_status == "failed":
-            _emit_audit(
+            await _emit_audit_async(
                 "CODE_TASK_FAILED",
                 task_id,
                 error=True,
@@ -1425,7 +1759,7 @@ class CodeOrchestratorService:
                 {"type": "task_failed", "status": "failed", "error": error_msg},
             )
         else:
-            _emit_audit(
+            await _emit_audit_async(
                 "CODE_TASK_COMPLETED",
                 task_id,
                 details={
@@ -1476,16 +1810,31 @@ class CodeOrchestratorService:
         )
         perm_name = str((matching or {}).get("permission") or "")
 
-        if remember_for_session and norm_decision == "allow" and perm_name:
-            _SESSION_REMEMBERED_PERMS.setdefault(task_id, set()).add(perm_name)
+        adapter: Optional[CodingEngineAdapter] = None
+        child_key = str((matching or {}).get("child_key") or "")
+        child_map = _ACTIVE_CHILD_ADAPTERS.get(task_id) or {}
+        if child_key and child_key in child_map:
+            c_adapter, c_sess = child_map[child_key]
+            adapter = c_adapter
+            if not session_id and c_sess:
+                session_id = c_sess
+        elif session_id:
+            for c_adapter, c_sess in child_map.values():
+                if c_sess == session_id:
+                    adapter = c_adapter
+                    break
+        if adapter is None:
+            adapter = _ACTIVE_ADAPTERS.get(task_id)
 
-        adapter = _ACTIVE_ADAPTERS.get(task_id)
         if adapter is not None and session_id:
             await adapter.respond_permission(
                 session_id,
                 permission_id,
                 decision=norm_decision,
             )
+
+        if remember_for_session and norm_decision == "allow" and perm_name:
+            _SESSION_REMEMBERED_PERMS.setdefault(task_id, set()).add(perm_name)
 
         updated = await self.repo.resolve_permission(
             task_id, permission_id, norm_decision
@@ -1499,7 +1848,7 @@ class CodeOrchestratorService:
             if norm_decision == "allow"
             else "CODE_PERMISSION_DENIED"
         )
-        _emit_audit(
+        await _emit_audit_async(
             audit_action,
             task_id,
             details={"permission_id": permission_id, "permission": perm_name},
@@ -1537,6 +1886,8 @@ class CodeOrchestratorService:
         commit_message: Optional[str] = None,
     ) -> Dict[str, Any]:
         task = await self.get_task(task_id)
+        if task.get("status") not in ("ready_to_apply", "completed"):
+            raise RuntimeError("Task is not in a ready state to apply")
         wt_str = task.get("worktree_path")
         branch_name = task.get("branch_name")
         if not wt_str or not branch_name:
@@ -1559,7 +1910,7 @@ class CodeOrchestratorService:
             },
         )
         _SESSION_REMEMBERED_PERMS.pop(task_id, None)
-        _emit_audit(
+        await _emit_audit_async(
             "CODE_PATCH_APPLIED",
             task_id,
             details={
@@ -1578,17 +1929,44 @@ class CodeOrchestratorService:
         )
         return {"task": updated or await self.get_task(task_id), "apply_result": result}
 
+    async def _stop_opencode_servers(self, task_id: str, child_task_ids: List[str]) -> None:
+        try:
+            from services.opencode_runtime_manager import opencode_runtime_manager
+        except Exception:
+            return
+        for cid in list(child_task_ids) + [task_id]:
+            try:
+                await opencode_runtime_manager.stop_server(cid)
+            except Exception as exc:
+                logger.debug("Stop server failed for %s: %s", cid, exc)
+
     async def discard_task(self, task_id: str) -> Dict[str, Any]:
         task = await self.get_task(task_id)
+        child_entries = dict(_ACTIVE_CHILD_ADAPTERS.get(task_id) or {})
         bg = _ACTIVE_TASKS.pop(task_id, None)
-        if bg and not bg.done():
+        if bg is not None and bg is not asyncio.current_task() and not bg.done():
             bg.cancel()
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(bg, return_exceptions=True), timeout=3.0
+                )
+            except asyncio.TimeoutError:
+                pass
+        remaining_children = _ACTIVE_CHILD_ADAPTERS.pop(task_id, None) or {}
+        for cid, entry in remaining_children.items():
+            child_entries.setdefault(cid, entry)
         adapter = _ACTIVE_ADAPTERS.pop(task_id, None)
         if adapter is not None:
             try:
                 await adapter.close()
             except Exception:
                 pass
+        for c_adapter, _ in child_entries.values():
+            try:
+                await c_adapter.close()
+            except Exception:
+                pass
+        await self._stop_opencode_servers(task_id, list(child_entries.keys()))
         wt_str = task.get("worktree_path")
         branch_name = task.get("branch_name")
         if wt_str:
@@ -1599,7 +1977,7 @@ class CodeOrchestratorService:
             )
         _SESSION_REMEMBERED_PERMS.pop(task_id, None)
         updated = await self.repo.update_task(task_id, {"status": "discarded"})
-        _emit_audit(
+        await _emit_audit_async(
             "CODE_PATCH_DISCARDED",
             task_id,
             details={"branch_name": branch_name},
@@ -1612,6 +1990,7 @@ class CodeOrchestratorService:
 
     async def abort_task(self, task_id: str) -> Dict[str, Any]:
         task = await self.get_task(task_id)
+        child_entries = dict(_ACTIVE_CHILD_ADAPTERS.get(task_id) or {})
         adapter = _ACTIVE_ADAPTERS.get(task_id)
         session_id = task.get("session_id")
         if adapter is not None and session_id:
@@ -1619,9 +1998,36 @@ class CodeOrchestratorService:
                 await adapter.abort_session(str(session_id))
             except Exception as exc:
                 logger.debug("Abort session failed for %s: %s", task_id, exc)
+        for cid, (c_adapter, c_sess) in list(child_entries.items()):
+            if c_sess:
+                try:
+                    await c_adapter.abort_session(str(c_sess))
+                except Exception as exc:
+                    logger.debug("Abort child session failed for %s: %s", cid, exc)
         bg = _ACTIVE_TASKS.pop(task_id, None)
-        if bg and not bg.done():
+        if bg is not None and bg is not asyncio.current_task() and not bg.done():
             bg.cancel()
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(bg, return_exceptions=True), timeout=3.0
+                )
+            except asyncio.TimeoutError:
+                pass
+        remaining_children = _ACTIVE_CHILD_ADAPTERS.pop(task_id, None) or {}
+        for cid, entry in remaining_children.items():
+            child_entries.setdefault(cid, entry)
+        popped_parent = _ACTIVE_ADAPTERS.pop(task_id, None)
+        if popped_parent is not None:
+            try:
+                await popped_parent.close()
+            except Exception:
+                pass
+        for c_adapter, _ in child_entries.values():
+            try:
+                await c_adapter.close()
+            except Exception:
+                pass
+        await self._stop_opencode_servers(task_id, list(child_entries.keys()))
         _SESSION_REMEMBERED_PERMS.pop(task_id, None)
         updated = await self.repo.update_task(task_id, {"status": "aborted"})
         await self._record_and_publish(

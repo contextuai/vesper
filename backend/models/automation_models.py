@@ -18,6 +18,7 @@ RunStatus = Literal[
     "rejected",
     "failed",
     "blocked_policy",
+    "deferred",
 ]
 
 

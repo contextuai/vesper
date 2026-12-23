@@ -53,7 +53,15 @@ def _raise_http_for_error(exc: Exception) -> None:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if isinstance(exc, RuntimeError):
         msg = str(exc)
-        status = 409 if any(tok in msg.lower() for tok in ("conflict", "worktree", "state")) else 500
+        low = msg.lower()
+        status = (
+            409
+            if any(
+                tok in low
+                for tok in ("conflict", "worktree", "state", "awaiting", "already running")
+            )
+            else 500
+        )
         raise HTTPException(status_code=status, detail=msg) from exc
     raise exc
 
@@ -62,7 +70,7 @@ def _raise_http_for_error(exc: Exception) -> None:
 async def get_runtime_status():
     from services.opencode_runtime_manager import opencode_runtime_manager
 
-    status = opencode_runtime_manager.get_runtime_status()
+    status = await asyncio.to_thread(opencode_runtime_manager.get_runtime_status)
     return {**status, "policy_allowed": _is_code_agent_allowed()}
 
 
@@ -140,12 +148,15 @@ async def get_code_task(task_id: str, db=Depends(get_db)):
 @router.get("/tasks/{task_id}/stream")
 async def stream_code_task(task_id: str, db=Depends(get_db)):
     svc = CodeOrchestratorService(db)
+    queue = svc.subscribe(task_id)
     try:
         initial = await svc.get_task(task_id)
     except (PermissionError, LookupError, ValueError, RuntimeError) as exc:
+        svc.unsubscribe(task_id, queue)
         _raise_http_for_error(exc)
-
-    queue = svc.subscribe(task_id)
+    except Exception:
+        svc.unsubscribe(task_id, queue)
+        raise
 
     async def event_stream():
         try:

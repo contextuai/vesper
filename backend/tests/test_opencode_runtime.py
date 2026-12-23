@@ -291,6 +291,9 @@ def test_build_scrubbed_env_strips_provider_secrets_and_sets_controls(tmp_path: 
 
 
 def test_generate_abom_includes_coding_runtime_and_cached_sha256(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        "services.model_manager.model_manager.list_installed", lambda: []
+    )
     # 1. Missing binary still includes coding_runtime schema keys.
     abom_missing = audit_service.generate_abom()
     assert "coding_runtime" in abom_missing

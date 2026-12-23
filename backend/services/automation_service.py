@@ -16,7 +16,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import tempfile
 import time
+import weakref
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -28,13 +30,19 @@ from repositories.automation_repository import (
     AutomationRunRepository,
 )
 from services.enterprise_policy import is_automations_allowed
-from services.model_dispatcher import _parse_provider, stream_chat
+from services.model_dispatcher import (
+    DEFAULT_SENTINEL,
+    _parse_provider,
+    resolve_default_model,
+    stream_chat,
+)
 
 logger = logging.getLogger(__name__)
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
 _FORBIDDEN_WRITE_PREFIXES = (
     "/etc",
+    "/private/etc",
     "/System",
     "/bin",
     "/sbin",
@@ -43,6 +51,32 @@ _FORBIDDEN_WRITE_PREFIXES = (
     "C:\\Windows",
 )
 _GRACE_SECONDS = 120.0
+_ACTIVE_AUTOMATION_IDS: set[str] = set()
+_RUN_REVIEW_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+_FALLBACK_RUN_REVIEW_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_run_review_lock(run_id: str) -> asyncio.Lock:
+    """Return a loop-safe per-run lock serializing approve/reject transitions."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        lock = _FALLBACK_RUN_REVIEW_LOCKS.get(run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _FALLBACK_RUN_REVIEW_LOCKS[run_id] = lock
+        return lock
+    locks = _RUN_REVIEW_LOCKS.get(loop)
+    if locks is None:
+        locks = {}
+        _RUN_REVIEW_LOCKS[loop] = locks
+    lock = locks.get(run_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[run_id] = lock
+    return lock
 
 
 def _utc_now() -> datetime:
@@ -140,7 +174,7 @@ def diff_folder_snapshots(
 
 
 def safe_write_markdown(target_path: str, content: str) -> str:
-    """Safely write Markdown output to a non-system user path."""
+    """Safely and atomically write Markdown output to a non-system user path."""
     if not target_path or "\x00" in target_path:
         raise ValueError("Invalid output_save_path")
 
@@ -154,7 +188,27 @@ def safe_write_markdown(target_path: str, content: str) -> str:
             )
 
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    resolved.write_text(content, encoding="utf-8")
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=resolved.parent,
+            prefix=f".{resolved.name}.",
+            suffix=".tmp",
+            delete=False,
+            mode="w",
+            encoding="utf-8",
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(content)
+            tmp_file.flush()
+        os.replace(tmp_path, resolved)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return resolved_str
 
 
@@ -302,6 +356,22 @@ def _emit_audit(
         pass
 
 
+async def _emit_audit_async(
+    action_name: str,
+    resource_id: str,
+    *,
+    details: Optional[Dict[str, Any]] = None,
+    error: bool = False,
+) -> None:
+    await asyncio.to_thread(
+        _emit_audit,
+        action_name,
+        resource_id,
+        details=details,
+        error=error,
+    )
+
+
 class AutomationService:
     """CRUD, execution, dry-run, RAG grounding, and approval gates for automations."""
 
@@ -350,10 +420,12 @@ class AutomationService:
         )
         data["next_run_at"] = next_run_at
         if data.get("trigger_type") == "folder_watch" and data.get("watch_folder_path"):
-            data["folder_snapshot"] = scan_folder_snapshot(data["watch_folder_path"])
+            data["folder_snapshot"] = await asyncio.to_thread(
+                scan_folder_snapshot, data["watch_folder_path"]
+            )
         doc = await self.repo.create_automation(data)
         serialized = _serialize_automation(doc)
-        _emit_audit(
+        await _emit_audit_async(
             "AUTOMATION_CREATED",
             serialized["id"],
             details={
@@ -389,7 +461,9 @@ class AutomationService:
                 raise ValueError("watch_folder_path is required when trigger_type='folder_watch'")
             updates["watch_folder_path"] = watch_path
             if "watch_folder_path" in updates:
-                updates["folder_snapshot"] = scan_folder_snapshot(watch_path)
+                updates["folder_snapshot"] = await asyncio.to_thread(
+                    scan_folder_snapshot, watch_path
+                )
 
         if "output_save_path" in updates and updates["output_save_path"] is not None:
             cleaned = str(updates["output_save_path"]).strip()
@@ -415,7 +489,7 @@ class AutomationService:
         if not doc:
             return None
         serialized = _serialize_automation(doc)
-        _emit_audit(
+        await _emit_audit_async(
             "AUTOMATION_UPDATED",
             serialized["id"],
             details={"updated_fields": sorted(updates.keys())},
@@ -426,7 +500,7 @@ class AutomationService:
         self._require_policy_allowed()
         deleted = await self.repo.delete_automation(automation_id)
         if deleted:
-            _emit_audit("AUTOMATION_DELETED", automation_id)
+            await _emit_audit_async("AUTOMATION_DELETED", automation_id)
         return deleted
 
     async def _build_rag_context(
@@ -443,14 +517,25 @@ class AutomationService:
                 DocumentRepository(self.db),
                 ChunkRepository(self.db),
             )
-            results = await rag.query(kb_id=kb_id, question=query, top_k=5)
+            results = await rag.query(kb_id=kb_id, query=query, top_k=5)
             if not results:
                 return "", []
             citations: List[Dict[str, Any]] = []
             blocks: List[str] = []
             for idx, hit in enumerate(results, start=1):
-                src = hit.get("filename") or hit.get("source") or hit.get("document_id") or f"Source {idx}"
-                text = (hit.get("text") or hit.get("content") or "").strip()
+                src = (
+                    hit.get("filename")
+                    or hit.get("source")
+                    or hit.get("doc_id")
+                    or hit.get("document_id")
+                    or f"Source {idx}"
+                )
+                text = (
+                    hit.get("excerpt")
+                    or hit.get("text")
+                    or hit.get("content")
+                    or ""
+                ).strip()
                 if text:
                     blocks.append(f"[{idx}] {src}:\n{text}")
                 citations.append(
@@ -466,22 +551,121 @@ class AutomationService:
             logger.warning("RAG lookup failed for automation KB %s: %s", kb_id, exc)
             return "", []
 
+    async def _resolve_effective_model_id(self, model_id: Optional[str]) -> str:
+        effective = (model_id or "").strip()
+        if not effective or effective == DEFAULT_SENTINEL:
+            try:
+                resolved = await resolve_default_model(self.db)
+                return str(resolved or "local:default")
+            except Exception:
+                return "local:default"
+        return effective
+
     async def _yield_for_interactive_chat(
-        self, model_id: str, wait_seconds: float
-    ) -> None:
-        if wait_seconds <= 0:
-            return
-        provider, _ = _parse_provider(model_id or "__DEFAULT__")
+        self,
+        model_id: str,
+        wait_seconds: float,
+        *,
+        include_coding: bool = True,
+    ) -> bool:
+        effective_model_id = await self._resolve_effective_model_id(model_id)
+        provider, _ = _parse_provider(effective_model_id)
         if provider != "local":
-            return
+            return True
         try:
             from services.local_model_service import local_model_service
         except Exception:
-            return
+            return True
 
-        deadline = time.monotonic() + wait_seconds
-        while local_model_service.is_interactive_busy() and time.monotonic() < deadline:
-            await asyncio.sleep(0.5)
+        return await local_model_service.wait_for_foreground_idle(
+            wait_seconds,
+            include_coding=include_coding,
+        )
+
+    async def _defer_run(
+        self,
+        automation_id: str,
+        doc: Dict[str, Any],
+        run_id: str,
+        run_doc: Dict[str, Any],
+        *,
+        trigger_source: str,
+        t0: float,
+    ) -> Dict[str, Any]:
+        completed_at = _iso_utc(_utc_now())
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        error_msg = "Deferred: local GPU busy with foreground chat or coding."
+        updated_run = await self.run_repo.update_run(
+            run_id,
+            {
+                "status": "deferred",
+                "error_message": error_msg,
+                "duration_ms": duration_ms,
+                "completed_at": completed_at,
+            },
+        )
+        retry_next = (
+            _iso_utc(_utc_now() + timedelta(minutes=2))
+            if doc.get("enabled", True)
+            else None
+        )
+        await self.repo.record_run_metadata(
+            automation_id,
+            status="deferred",
+            last_run_at=completed_at,
+            next_run_at=retry_next,
+            increment_count=False,
+        )
+        await _emit_audit_async(
+            "AUTOMATION_DEFERRED",
+            automation_id,
+            details={
+                "run_id": run_id,
+                "trigger_source": trigger_source,
+                "reason": error_msg,
+            },
+        )
+        return _serialize_run(updated_run or run_doc)
+
+    async def _discard_task_shielded(
+        self, orchestrator: Any, code_task_id: str
+    ) -> None:
+        async def _discard() -> None:
+            try:
+                await orchestrator.discard_task(code_task_id)
+            except BaseException:
+                logger.debug(
+                    "Failed to discard worktree for automation code task %s",
+                    code_task_id,
+                )
+
+        try:
+            await asyncio.shield(_discard())
+        except BaseException:
+            pass
+
+    async def _mark_run_cancelled(self, run_id: str, t0: float) -> None:
+        completed_at = _iso_utc(_utc_now())
+        duration_ms = int((time.monotonic() - t0) * 1000)
+
+        async def _persist() -> None:
+            try:
+                await self.run_repo.update_run(
+                    run_id,
+                    {
+                        "status": "failed",
+                        "error_message": "Cancelled",
+                        "duration_ms": duration_ms,
+                        "completed_at": completed_at,
+                    },
+                )
+            except BaseException:
+                logger.debug("Failed to persist cancelled status for run %s", run_id)
+
+        try:
+            await asyncio.shield(_persist())
+        except BaseException:
+            pass
 
     async def run_automation(
         self,
@@ -517,7 +701,7 @@ class AutomationService:
                     "completed_at": _iso_utc(_utc_now()),
                 }
             )
-            _emit_audit(
+            await _emit_audit_async(
                 "AUTOMATION_FAILED",
                 automation_id,
                 error=True,
@@ -528,217 +712,246 @@ class AutomationService:
             )
 
         t0 = time.monotonic()
-        if doc.get("target_type") == "code_task":
-            return await self._run_code_task_automation(
-                automation_id,
-                doc,
-                started_at=started_at,
-                t0=t0,
-                dry_run=dry_run,
-                trigger_source=trigger_source,
-                folder_changes=folder_changes,
-            )
-
-        run_doc = await self.run_repo.create_run(
-            {
-                "automation_id": automation_id,
-                "automation_name": doc.get("name", ""),
-                "status": "running",
-                "trigger_source": trigger_source,
-                "dry_run": dry_run,
-                "model_id": doc.get("model_id", "__DEFAULT__"),
-                "output_text": "",
-                "citations": [],
-                "folder_changes": list(folder_changes or []),
-                "proposed_artifact_path": doc.get("output_save_path"),
-                "artifact_written": False,
-                "dlp_redactions": 0,
-                "dlp_categories": [],
-                "started_at": started_at,
-            }
-        )
-        run_id = str(run_doc.get("_id") or run_doc.get("id"))
-
+        is_background = trigger_source in ("schedule", "catchup", "folder_watch")
+        added_active = False
+        if not dry_run and automation_id not in _ACTIVE_AUTOMATION_IDS:
+            _ACTIVE_AUTOMATION_IDS.add(automation_id)
+            added_active = True
         try:
-            model_id = doc.get("model_id") or "__DEFAULT__"
-            await self._yield_for_interactive_chat(model_id, interactive_wait_seconds)
-
-            today_str = _utc_now().strftime("%Y-%m-%d")
-            changes_list = list(folder_changes or [])
-            changes_block = (
-                "\n".join(f"- {p}" for p in changes_list)
-                if changes_list
-                else "- (no file changes reported)"
-            )
-            rendered_prompt = (
-                str(doc.get("prompt") or "")
-                .replace("{date}", today_str)
-                .replace("{folder_changes}", changes_block)
-            )
-
-            citations: List[Dict[str, Any]] = []
-            kb_id = doc.get("knowledge_base_id")
-            if kb_id:
-                rag_context, citations = await self._build_rag_context(
-                    kb_id, rendered_prompt
+            if doc.get("target_type") == "code_task":
+                return await self._run_code_task_automation(
+                    automation_id,
+                    doc,
+                    started_at=started_at,
+                    t0=t0,
+                    dry_run=dry_run,
+                    trigger_source=trigger_source,
+                    folder_changes=folder_changes,
+                    interactive_wait_seconds=interactive_wait_seconds,
                 )
-                if rag_context:
-                    rendered_prompt = (
-                        "Use the following Local Docs context (cite using [1], [2], ...):\n\n"
-                        f"{rag_context}\n\n---\n\n{rendered_prompt}"
+
+            run_doc = await self.run_repo.create_run(
+                {
+                    "automation_id": automation_id,
+                    "automation_name": doc.get("name", ""),
+                    "status": "running",
+                    "trigger_source": trigger_source,
+                    "dry_run": dry_run,
+                    "model_id": doc.get("model_id", "__DEFAULT__"),
+                    "output_text": "",
+                    "citations": [],
+                    "folder_changes": list(folder_changes or []),
+                    "proposed_artifact_path": doc.get("output_save_path"),
+                    "artifact_written": False,
+                    "dlp_redactions": 0,
+                    "dlp_categories": [],
+                    "started_at": started_at,
+                }
+            )
+            run_id = str(run_doc.get("_id") or run_doc.get("id"))
+
+            try:
+                model_id = doc.get("model_id") or "__DEFAULT__"
+                idle = await self._yield_for_interactive_chat(
+                    model_id,
+                    interactive_wait_seconds,
+                    include_coding=is_background,
+                )
+                if is_background and not idle:
+                    return await self._defer_run(
+                        automation_id,
+                        doc,
+                        run_id,
+                        run_doc,
+                        trigger_source=trigger_source,
+                        t0=t0,
                     )
 
-            messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are Vesper's governed background automation assistant. "
-                        "Produce concise, structured, factual output."
-                    ),
-                },
-                {"role": "user", "content": rendered_prompt},
-            ]
-
-            chunks: List[str] = []
-            dlp_redactions = 0
-            dlp_categories: List[str] = []
-            usage: Dict[str, Any] = {}
-            timeout_s = float(doc.get("timeout_seconds", 120))
-            max_tokens = int(doc.get("max_tokens", 2048))
-
-            async def _consume() -> None:
-                nonlocal dlp_redactions, dlp_categories, usage
-                async for event in stream_chat(
-                    model_id,
-                    messages,
-                    db=self.db,
-                    temperature=0.3,
-                    max_tokens=max_tokens,
-                ):
-                    etype = event.get("type")
-                    if etype == "delta":
-                        chunks.append(str(event.get("content") or ""))
-                    elif etype == "dlp_redacted":
-                        summary = event.get("summary") or {}
-                        dlp_redactions += int(summary.get("total_redactions", 0))
-                        for cat in summary.get("categories") or []:
-                            if cat not in dlp_categories:
-                                dlp_categories.append(cat)
-                    elif etype == "done":
-                        usage = event.get("usage") or {}
-
-            await asyncio.wait_for(_consume(), timeout=timeout_s)
-
-            output_text = "".join(chunks)
-            exec_policy = doc.get("execution_policy", "read_only")
-            save_path = doc.get("output_save_path")
-            artifact_written = False
-            proposed_path: Optional[str] = save_path
-
-            if dry_run:
-                final_status = "completed"
-                artifact_written = False
-            elif exec_policy == "ask_approval":
-                final_status = "awaiting_approval"
-                artifact_written = False
-            elif exec_policy == "trusted":
-                final_status = "completed"
-                if save_path:
-                    proposed_path = safe_write_markdown(save_path, output_text)
-                    artifact_written = True
-            else:
-                final_status = "completed"
-                artifact_written = False
-
-            completed_at = _iso_utc(_utc_now())
-            duration_ms = int((time.monotonic() - t0) * 1000)
-
-            updated_run = await self.run_repo.update_run(
-                run_id,
-                {
-                    "status": final_status,
-                    "output_text": output_text,
-                    "citations": citations,
-                    "proposed_artifact_path": proposed_path,
-                    "artifact_written": artifact_written,
-                    "dlp_redactions": dlp_redactions,
-                    "dlp_categories": dlp_categories,
-                    "prompt_tokens": int((usage or {}).get("prompt_tokens", 0) or 0),
-                    "completion_tokens": int(
-                        (usage or {}).get("completion_tokens", 0) or 0
-                    ),
-                    "duration_ms": duration_ms,
-                    "completed_at": completed_at,
-                },
-            )
-
-            next_run_at = (
-                compute_next_run(
-                    doc.get("trigger_type", "manual"),
-                    interval_minutes=doc.get("interval_minutes"),
-                    cron_expression=doc.get("cron_expression"),
+                today_str = _utc_now().strftime("%Y-%m-%d")
+                changes_list = list(folder_changes or [])
+                changes_block = (
+                    "\n".join(f"- {p}" for p in changes_list)
+                    if changes_list
+                    else "- (no file changes reported)"
                 )
-                if doc.get("enabled", True)
-                else None
-            )
-            await self.repo.record_run_metadata(
-                automation_id,
-                status=final_status,
-                last_run_at=completed_at,
-                next_run_at=next_run_at,
-            )
-            _emit_audit(
-                "AUTOMATION_EXECUTED",
-                automation_id,
-                details={
-                    "run_id": run_id,
-                    "status": final_status,
-                    "dry_run": dry_run,
-                    "trigger_source": trigger_source,
-                    "dlp_redactions": dlp_redactions,
-                    "artifact_written": artifact_written,
-                },
-            )
-            return _serialize_run(updated_run or run_doc)
-
-        except Exception as exc:
-            completed_at = _iso_utc(_utc_now())
-            duration_ms = int((time.monotonic() - t0) * 1000)
-            updated_run = await self.run_repo.update_run(
-                run_id,
-                {
-                    "status": "failed",
-                    "error_message": str(exc),
-                    "duration_ms": duration_ms,
-                    "completed_at": completed_at,
-                },
-            )
-            next_run_at = (
-                compute_next_run(
-                    doc.get("trigger_type", "manual"),
-                    interval_minutes=doc.get("interval_minutes"),
-                    cron_expression=doc.get("cron_expression"),
+                rendered_prompt = (
+                    str(doc.get("prompt") or "")
+                    .replace("{date}", today_str)
+                    .replace("{folder_changes}", changes_block)
                 )
-                if doc.get("enabled", True)
-                else None
-            )
-            await self.repo.record_run_metadata(
-                automation_id,
-                status="failed",
-                last_run_at=completed_at,
-                next_run_at=next_run_at,
-            )
-            _emit_audit(
-                "AUTOMATION_FAILED",
-                automation_id,
-                error=True,
-                details={
-                    "run_id": run_id,
-                    "trigger_source": trigger_source,
-                    "error": str(exc),
-                },
-            )
-            return _serialize_run(updated_run or run_doc)
+
+                citations: List[Dict[str, Any]] = []
+                kb_id = doc.get("knowledge_base_id")
+                if kb_id:
+                    rag_context, citations = await self._build_rag_context(
+                        kb_id, rendered_prompt
+                    )
+                    if rag_context:
+                        rendered_prompt = (
+                            "Use the following Local Docs context (cite using [1], [2], ...):\n\n"
+                            f"{rag_context}\n\n---\n\n{rendered_prompt}"
+                        )
+
+                messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are Vesper's governed background automation assistant. "
+                            "Produce concise, structured, factual output."
+                        ),
+                    },
+                    {"role": "user", "content": rendered_prompt},
+                ]
+
+                chunks: List[str] = []
+                dlp_redactions = 0
+                dlp_categories: List[str] = []
+                usage: Dict[str, Any] = {}
+                timeout_s = float(doc.get("timeout_seconds", 120))
+                max_tokens = int(doc.get("max_tokens", 2048))
+
+                async def _consume() -> None:
+                    nonlocal dlp_redactions, dlp_categories, usage
+                    async for event in stream_chat(
+                        model_id,
+                        messages,
+                        db=self.db,
+                        temperature=0.3,
+                        max_tokens=max_tokens,
+                    ):
+                        etype = event.get("type")
+                        if etype == "delta":
+                            chunks.append(str(event.get("content") or ""))
+                        elif etype == "dlp_redacted":
+                            summary = event.get("summary") or {}
+                            dlp_redactions += int(summary.get("total_redactions", 0))
+                            for cat in summary.get("categories") or []:
+                                if cat not in dlp_categories:
+                                    dlp_categories.append(cat)
+                        elif etype == "done":
+                            usage = event.get("usage") or {}
+
+                await asyncio.wait_for(_consume(), timeout=timeout_s)
+
+                output_text = "".join(chunks)
+                exec_policy = doc.get("execution_policy", "read_only")
+                save_path = doc.get("output_save_path")
+                artifact_written = False
+                proposed_path: Optional[str] = save_path
+
+                if dry_run:
+                    final_status = "completed"
+                    artifact_written = False
+                elif exec_policy == "ask_approval":
+                    final_status = "awaiting_approval"
+                    artifact_written = False
+                elif exec_policy == "trusted":
+                    final_status = "completed"
+                    if save_path:
+                        proposed_path = await asyncio.to_thread(
+                            safe_write_markdown, save_path, output_text
+                        )
+                        artifact_written = True
+                else:
+                    final_status = "completed"
+                    artifact_written = False
+
+                completed_at = _iso_utc(_utc_now())
+                duration_ms = int((time.monotonic() - t0) * 1000)
+
+                updated_run = await self.run_repo.update_run(
+                    run_id,
+                    {
+                        "status": final_status,
+                        "output_text": output_text,
+                        "citations": citations,
+                        "proposed_artifact_path": proposed_path,
+                        "artifact_written": artifact_written,
+                        "dlp_redactions": dlp_redactions,
+                        "dlp_categories": dlp_categories,
+                        "prompt_tokens": int((usage or {}).get("prompt_tokens", 0) or 0),
+                        "completion_tokens": int(
+                            (usage or {}).get("completion_tokens", 0) or 0
+                        ),
+                        "duration_ms": duration_ms,
+                        "completed_at": completed_at,
+                    },
+                )
+
+                next_run_at = (
+                    compute_next_run(
+                        doc.get("trigger_type", "manual"),
+                        interval_minutes=doc.get("interval_minutes"),
+                        cron_expression=doc.get("cron_expression"),
+                    )
+                    if doc.get("enabled", True)
+                    else None
+                )
+                await self.repo.record_run_metadata(
+                    automation_id,
+                    status=final_status,
+                    last_run_at=completed_at,
+                    next_run_at=next_run_at,
+                )
+                await _emit_audit_async(
+                    "AUTOMATION_EXECUTED",
+                    automation_id,
+                    details={
+                        "run_id": run_id,
+                        "status": final_status,
+                        "dry_run": dry_run,
+                        "trigger_source": trigger_source,
+                        "dlp_redactions": dlp_redactions,
+                        "artifact_written": artifact_written,
+                    },
+                )
+                return _serialize_run(updated_run or run_doc)
+
+            except asyncio.CancelledError:
+                await self._mark_run_cancelled(run_id, t0)
+                raise
+
+            except Exception as exc:
+                completed_at = _iso_utc(_utc_now())
+                duration_ms = int((time.monotonic() - t0) * 1000)
+                updated_run = await self.run_repo.update_run(
+                    run_id,
+                    {
+                        "status": "failed",
+                        "error_message": str(exc) or type(exc).__name__,
+                        "duration_ms": duration_ms,
+                        "completed_at": completed_at,
+                    },
+                )
+                next_run_at = (
+                    compute_next_run(
+                        doc.get("trigger_type", "manual"),
+                        interval_minutes=doc.get("interval_minutes"),
+                        cron_expression=doc.get("cron_expression"),
+                    )
+                    if doc.get("enabled", True)
+                    else None
+                )
+                await self.repo.record_run_metadata(
+                    automation_id,
+                    status="failed",
+                    last_run_at=completed_at,
+                    next_run_at=next_run_at,
+                )
+                await _emit_audit_async(
+                    "AUTOMATION_FAILED",
+                    automation_id,
+                    error=True,
+                    details={
+                        "run_id": run_id,
+                        "trigger_source": trigger_source,
+                        "error": str(exc) or type(exc).__name__,
+                    },
+                )
+                return _serialize_run(updated_run or run_doc)
+        finally:
+            if added_active:
+                _ACTIVE_AUTOMATION_IDS.discard(automation_id)
 
     async def _run_code_task_automation(
         self,
@@ -750,6 +963,7 @@ class AutomationService:
         dry_run: bool,
         trigger_source: str,
         folder_changes: Optional[List[str]] = None,
+        interactive_wait_seconds: float = 30.0,
     ) -> Dict[str, Any]:
         from services.enterprise_policy import is_code_agent_allowed
 
@@ -775,7 +989,7 @@ class AutomationService:
                     "completed_at": _iso_utc(_utc_now()),
                 }
             )
-            _emit_audit(
+            await _emit_audit_async(
                 "AUTOMATION_FAILED",
                 automation_id,
                 error=True,
@@ -808,9 +1022,54 @@ class AutomationService:
         )
         run_id = str(run_doc.get("_id") or run_doc.get("id"))
 
+        is_background = trigger_source in ("schedule", "catchup", "folder_watch")
+        orchestrator: Any = None
+        code_task_id: Optional[str] = None
+        code_orch_mod: Any = None
+        current_task = asyncio.current_task()
+        registered_active_task = False
+        worktree_finalized = False
         try:
+            cfg = dict(doc.get("code_task_config") or {})
+            team = dict(cfg.get("team") or {})
+            orch_model_id = (
+                team.get("orchestrator_model_id")
+                or doc.get("model_id")
+                or DEFAULT_SENTINEL
+            )
+            candidate_model_ids: List[str] = [str(orch_model_id)]
+            for sub in team.get("sub_agents") or []:
+                if isinstance(sub, dict) and sub.get("model_id"):
+                    candidate_model_ids.append(str(sub["model_id"]))
+
+            uses_local = False
+            for mid in candidate_model_ids:
+                effective_mid = await self._resolve_effective_model_id(mid)
+                if _parse_provider(effective_mid)[0] == "local":
+                    uses_local = True
+                    break
+
+            if is_background and uses_local:
+                idle = await self._yield_for_interactive_chat(
+                    "local:default",
+                    interactive_wait_seconds,
+                    include_coding=True,
+                )
+                if not idle:
+                    return await self._defer_run(
+                        automation_id,
+                        doc,
+                        run_id,
+                        run_doc,
+                        trigger_source=trigger_source,
+                        t0=t0,
+                    )
+
             from models.coding_models import CodeTaskCreate
+            from services import code_orchestrator_service as _code_orch_mod
             from services.code_orchestrator_service import CodeOrchestratorService
+
+            code_orch_mod = _code_orch_mod
 
             today_str = _utc_now().strftime("%Y-%m-%d")
             changes_list = list(folder_changes or [])
@@ -825,16 +1084,14 @@ class AutomationService:
                 .replace("{folder_changes}", changes_block)
             )
 
-            cfg = dict(doc.get("code_task_config") or {})
             workspace_root = str(cfg.get("workspace_root") or "").strip()
             if not workspace_root:
                 raise ValueError(
                     "code_task automation requires code_task_config.workspace_root"
                 )
 
-            team = dict(cfg.get("team") or {})
             if not team.get("orchestrator_model_id"):
-                team["orchestrator_model_id"] = doc.get("model_id") or "__DEFAULT__"
+                team["orchestrator_model_id"] = doc.get("model_id") or DEFAULT_SENTINEL
             # Prevent unattended decomposed runs from stalling on manual plan approval.
             if team.get("orchestration_mode") == "decomposed":
                 team["auto_approve_plan"] = True
@@ -860,10 +1117,26 @@ class AutomationService:
             code_task_id = str(created_task.get("_id") or created_task.get("id"))
             await self.run_repo.update_run(run_id, {"code_task_id": code_task_id})
 
+            if current_task is not None:
+                code_orch_mod._ACTIVE_TASKS[code_task_id] = current_task
+                registered_active_task = True
+
+            allow_shell = doc.get("execution_policy") == "trusted"
             if team.get("orchestration_mode") == "decomposed":
-                done_task = await orchestrator.run_plan_phase(code_task_id)
+                phase_coro = orchestrator.run_plan_phase(
+                    code_task_id,
+                    background=is_background,
+                    unattended=is_background,
+                    unattended_allow_shell=allow_shell,
+                )
             else:
-                done_task = await orchestrator.run_delegated(code_task_id)
+                phase_coro = orchestrator.run_delegated(
+                    code_task_id,
+                    background=is_background,
+                    unattended=is_background,
+                    unattended_allow_shell=allow_shell,
+                )
+            done_task = await asyncio.wait_for(phase_coro, timeout=float(code_timeout))
 
             diff_summary = done_task.get("diff_summary") or {
                 "files": [],
@@ -878,18 +1151,28 @@ class AutomationService:
 
             if dry_run or exec_policy == "read_only":
                 await orchestrator.discard_task(code_task_id)
+                worktree_finalized = True
                 final_status = "completed"
                 artifact_written = False
             elif exec_policy == "ask_approval":
-                final_status = "awaiting_approval" if has_changes else "completed"
+                if has_changes:
+                    final_status = "awaiting_approval"
+                else:
+                    await orchestrator.discard_task(code_task_id)
+                    final_status = "completed"
+                worktree_finalized = True
                 artifact_written = False
             elif exec_policy == "trusted":
                 if has_changes:
                     await orchestrator.apply_task(code_task_id)
                     artifact_written = True
+                else:
+                    await orchestrator.discard_task(code_task_id)
+                worktree_finalized = True
                 final_status = "completed"
             else:
                 await orchestrator.discard_task(code_task_id)
+                worktree_finalized = True
                 final_status = "completed"
 
             completed_at = _iso_utc(_utc_now())
@@ -927,7 +1210,7 @@ class AutomationService:
                 last_run_at=completed_at,
                 next_run_at=next_run_at,
             )
-            _emit_audit(
+            await _emit_audit_async(
                 "AUTOMATION_EXECUTED",
                 automation_id,
                 details={
@@ -939,14 +1222,28 @@ class AutomationService:
                 },
             )
             return _serialize_run(updated_run or run_doc)
+        except asyncio.CancelledError:
+            if orchestrator is not None and code_task_id and not worktree_finalized:
+                await self._discard_task_shielded(orchestrator, code_task_id)
+            await self._mark_run_cancelled(run_id, t0)
+            raise
         except Exception as exc:
+            if orchestrator is not None and code_task_id and not worktree_finalized:
+                try:
+                    await orchestrator.discard_task(code_task_id)
+                except Exception:
+                    logger.debug(
+                        "Failed to discard worktree for failed automation code task %s",
+                        code_task_id,
+                    )
+            error_msg = str(exc) or type(exc).__name__
             completed_at = _iso_utc(_utc_now())
             duration_ms = int((time.monotonic() - t0) * 1000)
             updated_run = await self.run_repo.update_run(
                 run_id,
                 {
                     "status": "failed",
-                    "error_message": str(exc),
+                    "error_message": error_msg,
                     "duration_ms": duration_ms,
                     "completed_at": completed_at,
                 },
@@ -966,106 +1263,142 @@ class AutomationService:
                 last_run_at=completed_at,
                 next_run_at=next_run_at,
             )
-            _emit_audit(
+            await _emit_audit_async(
                 "AUTOMATION_FAILED",
                 automation_id,
                 error=True,
-                details={"run_id": run_id, "error": str(exc)},
+                details={"run_id": run_id, "error": error_msg},
             )
             return _serialize_run(updated_run or run_doc)
+        finally:
+            if (
+                registered_active_task
+                and code_orch_mod is not None
+                and code_task_id
+                and current_task is not None
+            ):
+                if code_orch_mod._ACTIVE_TASKS.get(code_task_id) is current_task:
+                    code_orch_mod._ACTIVE_TASKS.pop(code_task_id, None)
 
     async def approve_run(
         self, run_id: str, note: Optional[str] = None
     ) -> Dict[str, Any]:
-        run_doc = await self.run_repo.get_by_id(run_id)
-        if not run_doc:
-            raise LookupError(f"Automation run '{run_id}' not found")
-        if run_doc.get("status") != "awaiting_approval":
-            raise ValueError(
-                f"Run '{run_id}' is in state '{run_doc.get('status')}', not 'awaiting_approval'"
+        async with _get_run_review_lock(run_id):
+            run_doc = await self.run_repo.get_by_id(run_id)
+            if not run_doc:
+                raise LookupError(f"Automation run '{run_id}' not found")
+            if run_doc.get("status") != "awaiting_approval":
+                raise ValueError(
+                    f"Run '{run_id}' is in state '{run_doc.get('status')}', not 'awaiting_approval'"
+                )
+
+            artifact_written = False
+            proposed_path = run_doc.get("proposed_artifact_path")
+            code_task_id = run_doc.get("code_task_id")
+            if code_task_id and not run_doc.get("dry_run"):
+                from services.code_orchestrator_service import CodeOrchestratorService
+
+                await CodeOrchestratorService(self.db).apply_task(str(code_task_id))
+                artifact_written = True
+            elif proposed_path and not run_doc.get("dry_run"):
+                proposed_path = await asyncio.to_thread(
+                    safe_write_markdown, proposed_path, run_doc.get("output_text", "")
+                )
+                artifact_written = True
+
+            reviewed_at = _iso_utc(_utc_now())
+            updated = await self.run_repo.update_run(
+                run_id,
+                {
+                    "status": "approved",
+                    "proposed_artifact_path": proposed_path,
+                    "artifact_written": artifact_written,
+                    "review_note": note,
+                    "reviewed_at": reviewed_at,
+                },
             )
-
-        artifact_written = False
-        proposed_path = run_doc.get("proposed_artifact_path")
-        code_task_id = run_doc.get("code_task_id")
-        if code_task_id and not run_doc.get("dry_run"):
-            from services.code_orchestrator_service import CodeOrchestratorService
-
-            await CodeOrchestratorService(self.db).apply_task(str(code_task_id))
-            artifact_written = True
-        elif proposed_path and not run_doc.get("dry_run"):
-            proposed_path = safe_write_markdown(
-                proposed_path, run_doc.get("output_text", "")
+            await _emit_audit_async(
+                "AUTOMATION_APPROVED",
+                run_doc.get("automation_id", ""),
+                details={
+                    "run_id": run_id,
+                    "code_task_id": code_task_id,
+                    "artifact_written": artifact_written,
+                },
             )
-            artifact_written = True
-
-        reviewed_at = _iso_utc(_utc_now())
-        updated = await self.run_repo.update_run(
-            run_id,
-            {
-                "status": "approved",
-                "proposed_artifact_path": proposed_path,
-                "artifact_written": artifact_written,
-                "review_note": note,
-                "reviewed_at": reviewed_at,
-            },
-        )
-        _emit_audit(
-            "AUTOMATION_APPROVED",
-            run_doc.get("automation_id", ""),
-            details={
-                "run_id": run_id,
-                "code_task_id": code_task_id,
-                "artifact_written": artifact_written,
-            },
-        )
-        return _serialize_run(updated or run_doc)
+            return _serialize_run(updated or run_doc)
 
     async def reject_run(
         self, run_id: str, note: Optional[str] = None
     ) -> Dict[str, Any]:
-        run_doc = await self.run_repo.get_by_id(run_id)
-        if not run_doc:
-            raise LookupError(f"Automation run '{run_id}' not found")
-        if run_doc.get("status") != "awaiting_approval":
-            raise ValueError(
-                f"Run '{run_id}' is in state '{run_doc.get('status')}', not 'awaiting_approval'"
+        async with _get_run_review_lock(run_id):
+            run_doc = await self.run_repo.get_by_id(run_id)
+            if not run_doc:
+                raise LookupError(f"Automation run '{run_id}' not found")
+            if run_doc.get("status") != "awaiting_approval":
+                raise ValueError(
+                    f"Run '{run_id}' is in state '{run_doc.get('status')}', not 'awaiting_approval'"
+                )
+
+            code_task_id = run_doc.get("code_task_id")
+            if code_task_id:
+                from services.code_orchestrator_service import CodeOrchestratorService
+
+                await CodeOrchestratorService(self.db).discard_task(str(code_task_id))
+
+            reviewed_at = _iso_utc(_utc_now())
+            updated = await self.run_repo.update_run(
+                run_id,
+                {
+                    "status": "rejected",
+                    "artifact_written": False,
+                    "review_note": note,
+                    "reviewed_at": reviewed_at,
+                },
             )
-
-        code_task_id = run_doc.get("code_task_id")
-        if code_task_id:
-            from services.code_orchestrator_service import CodeOrchestratorService
-
-            await CodeOrchestratorService(self.db).discard_task(str(code_task_id))
-
-        reviewed_at = _iso_utc(_utc_now())
-        updated = await self.run_repo.update_run(
-            run_id,
-            {
-                "status": "rejected",
-                "artifact_written": False,
-                "review_note": note,
-                "reviewed_at": reviewed_at,
-            },
-        )
-        _emit_audit(
-            "AUTOMATION_REJECTED",
-            run_doc.get("automation_id", ""),
-            details={"run_id": run_id, "code_task_id": code_task_id},
-        )
-        return _serialize_run(updated or run_doc)
+            await _emit_audit_async(
+                "AUTOMATION_REJECTED",
+                run_doc.get("automation_id", ""),
+                details={"run_id": run_id, "code_task_id": code_task_id},
+            )
+            return _serialize_run(updated or run_doc)
 
 
 class AutomationScheduler:
     """Background sweep loop mirroring ``PersonalDocsScheduler``."""
 
-    def __init__(self, db: Any, tick_seconds: int = 30):
+    def __init__(
+        self,
+        db: Any,
+        tick_seconds: int = 30,
+        max_concurrent_runs: int = 4,
+    ):
         self.db = db
         self._tick = max(1, int(tick_seconds))
+        self._max_concurrent_runs = max(1, int(max_concurrent_runs))
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
         self._in_flight: set[str] = set()
+        self._running_tasks: Dict[str, asyncio.Task] = {}
+        self._semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
+        self._fallback_semaphore: Optional[asyncio.Semaphore] = None
         self._last_tick_at: Optional[str] = None
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        """Return a loop-local concurrency semaphore limiting parallel runs."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if self._fallback_semaphore is None:
+                self._fallback_semaphore = asyncio.Semaphore(self._max_concurrent_runs)
+            return self._fallback_semaphore
+        sem = self._semaphores.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(self._max_concurrent_runs)
+            self._semaphores[loop] = sem
+        return sem
 
     async def start(self) -> None:
         if self._task is not None:
@@ -1073,6 +1406,19 @@ class AutomationScheduler:
         self._stopping = False
         self._task = asyncio.create_task(self._run())
         logger.info("AutomationScheduler started (tick=%ss)", self._tick)
+
+    async def drain(self, timeout: Optional[float] = None) -> None:
+        """Wait for all currently dispatched automation tasks to finish."""
+        tasks = list(self._running_tasks.values())
+        if not tasks:
+            return
+        if timeout is not None:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=timeout,
+            )
+        else:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def stop(self) -> None:
         self._stopping = True
@@ -1083,6 +1429,13 @@ class AutomationScheduler:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        tasks = list(self._running_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._running_tasks.clear()
+        self._in_flight.clear()
         logger.info("AutomationScheduler stopped")
 
     def get_status(self) -> Dict[str, Any]:
@@ -1092,10 +1445,37 @@ class AutomationScheduler:
             "tick_seconds": self._tick,
             "in_flight_count": len(self._in_flight),
             "last_tick_at": self._last_tick_at,
+            "max_concurrent_runs": self._max_concurrent_runs,
+            "active_task_ids": sorted(self._running_tasks.keys()),
         }
 
-    async def tick_once(self, *, now: Optional[datetime] = None) -> List[str]:
-        """Run one deterministic sweep pass; returns IDs of automations executed."""
+    async def _execute_dispatched(
+        self,
+        aid: str,
+        *,
+        trigger_source: str,
+        folder_changes: Optional[List[str]] = None,
+    ) -> None:
+        try:
+            async with self._get_semaphore():
+                await AutomationService(self.db).run_automation(
+                    aid,
+                    trigger_source=trigger_source,
+                    folder_changes=folder_changes,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Dispatched automation %s failed", aid)
+        finally:
+            self._in_flight.discard(aid)
+            if self._running_tasks.get(aid) is asyncio.current_task():
+                self._running_tasks.pop(aid, None)
+
+    async def tick_once(
+        self, *, now: Optional[datetime] = None, wait: bool = True
+    ) -> List[str]:
+        """Run one deterministic sweep pass; returns IDs of automations dispatched."""
         cur_now = now or _utc_now()
         self._last_tick_at = _iso_utc(cur_now)
         if not is_automations_allowed():
@@ -1104,13 +1484,17 @@ class AutomationScheduler:
         svc = AutomationService(self.db)
         enabled = await svc.repo.list_enabled()
         executed: List[str] = []
+        spawned_tasks: List[asyncio.Task] = []
 
         for doc in enabled:
             aid = str(doc.get("_id") or doc.get("id"))
-            if aid in self._in_flight:
+            if aid in self._in_flight or aid in _ACTIVE_AUTOMATION_IDS:
                 continue
 
             trigger_type = doc.get("trigger_type", "manual")
+            source: Optional[str] = None
+            changes: Optional[List[str]] = None
+
             if trigger_type in ("interval", "cron"):
                 next_dt = _parse_iso(doc.get("next_run_at"))
                 if next_dt is None:
@@ -1141,18 +1525,12 @@ class AutomationScheduler:
                     continue
 
                 source = "catchup" if overdue_s > _GRACE_SECONDS else "schedule"
-                self._in_flight.add(aid)
-                try:
-                    await svc.run_automation(aid, trigger_source=source)
-                    executed.append(aid)
-                finally:
-                    self._in_flight.discard(aid)
 
             elif trigger_type == "folder_watch":
                 watch_path = doc.get("watch_folder_path")
                 if not watch_path:
                     continue
-                curr_snap = scan_folder_snapshot(watch_path)
+                curr_snap = await asyncio.to_thread(scan_folder_snapshot, watch_path)
                 prev_snap = doc.get("folder_snapshot")
                 if prev_snap is None:
                     await svc.repo.update_folder_snapshot(aid, curr_snap)
@@ -1161,23 +1539,30 @@ class AutomationScheduler:
                 if not changes:
                     continue
                 await svc.repo.update_folder_snapshot(aid, curr_snap)
+                source = "folder_watch"
+
+            if source is not None:
                 self._in_flight.add(aid)
-                try:
-                    await svc.run_automation(
+                task = asyncio.create_task(
+                    self._execute_dispatched(
                         aid,
-                        trigger_source="folder_watch",
+                        trigger_source=source,
                         folder_changes=changes,
                     )
-                    executed.append(aid)
-                finally:
-                    self._in_flight.discard(aid)
+                )
+                self._running_tasks[aid] = task
+                executed.append(aid)
+                spawned_tasks.append(task)
+
+        if wait and spawned_tasks:
+            await asyncio.gather(*spawned_tasks, return_exceptions=True)
 
         return executed
 
     async def _run(self) -> None:
         while not self._stopping:
             try:
-                await self.tick_once()
+                await self.tick_once(wait=False)
             except Exception:
                 logger.exception("AutomationScheduler tick failed")
             try:
