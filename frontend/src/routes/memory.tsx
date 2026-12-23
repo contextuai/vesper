@@ -258,7 +258,7 @@ export default function MemoryPage() {
               className={cn(
                 "px-3 py-1.5 rounded-full text-xs font-medium transition-colors",
                 statusFilter === f.id
-                  ? "bg-primary-500 text-white"
+                  ? "bg-primary-500 text-on-primary"
                   : "bg-white dark:bg-neutral-900 text-neutral-600 dark:text-neutral-400 border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800",
               )}
             >

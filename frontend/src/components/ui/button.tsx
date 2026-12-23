@@ -12,7 +12,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variantStyles: Record<ButtonVariant, string> = {
   primary: cn(
-    "bg-primary-500 hover:bg-primary-600 text-white",
+    "bg-primary-500 hover:bg-primary-600 text-on-primary",
     "shadow-sm shadow-primary-500/25",
     "disabled:bg-primary-300 dark:disabled:bg-primary-800"
   ),

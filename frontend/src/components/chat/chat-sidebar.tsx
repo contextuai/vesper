@@ -246,7 +246,7 @@ export default function ChatSidebar({
             onClick={() => onNewChat(activeProjectId && activeProjectId !== "unassigned" ? activeProjectId : undefined)}
             className={cn(
               "flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium",
-              "bg-primary-500 hover:bg-primary-600 text-white shadow-sm transition-all active:scale-[0.98]"
+              "bg-primary-500 hover:bg-primary-600 text-on-primary shadow-sm transition-all active:scale-[0.98]"
             )}
           >
             <Plus className="w-3.5 h-3.5" />
@@ -324,7 +324,7 @@ export default function ChatSidebar({
                   type="button"
                   onClick={submitCreateProject}
                   disabled={!newProjectName.trim()}
-                  className="px-2 py-0.5 text-[11px] rounded bg-primary-500 text-white hover:bg-primary-600 disabled:opacity-50"
+                  className="px-2 py-0.5 text-[11px] rounded bg-primary-500 text-on-primary hover:bg-primary-600 disabled:opacity-50"
                 >
                   Save
                 </button>
@@ -502,7 +502,7 @@ export default function ChatSidebar({
                   className={cn(
                     "shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors",
                     isSelected
-                      ? "bg-primary-500 text-white"
+                      ? "bg-primary-500 text-on-primary"
                       : "bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700"
                   )}
                 >
@@ -697,7 +697,7 @@ export default function ChatSidebar({
                             <button
                               type="button"
                               onClick={() => handleAddTagToSession(session, tagDraft)}
-                              className="p-1 rounded bg-primary-500 text-white"
+                              className="p-1 rounded bg-primary-500 text-on-primary"
                             >
                               <Plus className="w-3 h-3" />
                             </button>

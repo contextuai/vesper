@@ -106,7 +106,7 @@ export default function DesktopSidebar() {
                   Vesper
                 </span>
               </div>
-              <span className="text-[10px] font-medium text-primary-500 uppercase tracking-wider truncate">
+              <span className="text-[10px] font-medium text-neutral-500 dark:text-neutral-400 uppercase tracking-wider truncate">
                 by ContextuAI · GGUF Engine
               </span>
             </div>

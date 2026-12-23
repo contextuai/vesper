@@ -376,7 +376,7 @@ function ModelCard({
       )}
     >
       {model.is_recommended && (
-        <span className="absolute -top-2.5 left-3 px-2 py-0.5 text-[10px] font-bold bg-primary-500 text-white rounded-full flex items-center gap-1">
+        <span className="absolute -top-2.5 left-3 px-2 py-0.5 text-[10px] font-bold bg-primary-500 text-on-primary rounded-full flex items-center gap-1">
           <Star className="w-3 h-3" /> Recommended
         </span>
       )}
@@ -498,7 +498,7 @@ function ModelCard({
         ) : (
           <button
             onClick={() => onDownload(model.id)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-full bg-primary-500 hover:bg-primary-600 text-white shadow-sm shadow-primary-500/25 transition-all active:scale-[0.98]"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-full bg-primary-500 hover:bg-primary-600 text-on-primary shadow-sm shadow-primary-500/25 transition-all active:scale-[0.98]"
           >
             <Download className="w-3.5 h-3.5" />
             Download
@@ -609,7 +609,7 @@ function ModelListRow({
         ) : (
           <button
             onClick={() => onDownload(model.id)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-full bg-primary-500 hover:bg-primary-600 text-white shadow-sm shadow-primary-500/25 transition-all active:scale-[0.98]"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-full bg-primary-500 hover:bg-primary-600 text-on-primary shadow-sm shadow-primary-500/25 transition-all active:scale-[0.98]"
           >
             <Download className="w-3.5 h-3.5" />
             Download
@@ -830,7 +830,7 @@ function InstalledRow({
         <button
           type="button"
           onClick={() => onChat(model.id)}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-primary-500 hover:bg-primary-600 text-white transition-colors"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-primary-500 hover:bg-primary-600 text-on-primary transition-colors"
         >
           <MessageSquare className="w-3.5 h-3.5" />
           Open in Chat
@@ -1840,7 +1840,7 @@ export default function ModelsPage() {
             >
               Installed
               {installed.length > 0 && (
-                <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-primary-500 text-white">
+                <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-primary-500 text-on-primary">
                   {installed.length}
                 </span>
               )}
@@ -1903,7 +1903,7 @@ export default function ModelsPage() {
                     className={cn(
                       "px-3 py-1.5 text-xs font-medium rounded-full whitespace-nowrap transition-colors",
                       activeCategory === cat.id
-                        ? "bg-primary-500 text-white"
+                        ? "bg-primary-500 text-on-primary"
                         : "bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-700"
                     )}
                   >
@@ -2021,7 +2021,7 @@ export default function ModelsPage() {
                   ) : (
                     <button
                       onClick={() => handleDownload(bestModel.id)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-primary-500 hover:bg-primary-600 text-white transition-colors"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-primary-500 hover:bg-primary-600 text-on-primary transition-colors"
                     >
                       <Download className="w-4 h-4" />
                       {`1-Click Download (${bestModel.size_gb} GB)`}
@@ -2162,7 +2162,7 @@ export default function ModelsPage() {
                 <div className="flex items-center justify-center gap-3">
                   <button
                     onClick={() => setTab("discover")}
-                    className="px-4 py-2 text-sm font-medium rounded-lg bg-primary-500 text-white hover:bg-primary-600 transition-colors"
+                    className="px-4 py-2 text-sm font-medium rounded-lg bg-primary-500 text-on-primary hover:bg-primary-600 transition-colors"
                   >
                     Browse Models
                   </button>
@@ -2319,7 +2319,7 @@ export default function ModelsPage() {
         actions={
           <button
             onClick={() => setErrorModal(null)}
-            className="px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
+            className="px-4 py-2 text-sm font-medium text-on-primary bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors"
           >
             OK
           </button>
