@@ -281,7 +281,7 @@ function MessageBubble({
         className={cn(
           "relative rounded-2xl px-4 py-2.5 text-sm leading-relaxed max-w-[85%]",
           isUser
-            ? "bg-primary-500 text-white rounded-tr-sm"
+            ? "bg-primary-500 text-on-primary rounded-tr-sm"
             : "bg-neutral-100 dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 rounded-tl-sm"
         )}
       >
@@ -599,7 +599,7 @@ function NoModelState() {
       <div className="flex items-center gap-2.5 flex-wrap justify-center">
         <button
           onClick={() => navigate("/models")}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-emerald-500 hover:bg-emerald-600 text-white shadow-lg shadow-emerald-500/25 transition-all"
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-primary-500 hover:bg-primary-600 text-on-primary shadow-sm shadow-primary-500/20 transition-all"
           data-testid="chat-download-model"
         >
           <Download className="w-4 h-4" />

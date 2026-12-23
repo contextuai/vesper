@@ -404,7 +404,7 @@ export function SecurityAuditTab() {
                   className={cn(
                     "px-3 py-1.5 rounded-xl text-xs font-medium transition-all",
                     active
-                      ? "bg-primary-500 text-white shadow-sm"
+                      ? "bg-primary-500 text-on-primary shadow-sm"
                       : "bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200 dark:hover:bg-neutral-700",
                   )}
                 >

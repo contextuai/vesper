@@ -522,7 +522,7 @@ export default function ChatInput({
                 "flex-shrink-0 flex items-center justify-center w-9 h-9 rounded-full",
                 "transition-all active:scale-95",
                 canSend
-                  ? "bg-primary-500 hover:bg-primary-600 text-white shadow-sm shadow-primary-500/30"
+                  ? "bg-primary-500 hover:bg-primary-600 text-on-primary shadow-sm shadow-primary-500/30"
                   : "bg-neutral-200 dark:bg-neutral-800 text-neutral-400 dark:text-neutral-500 cursor-not-allowed"
               )}
               title="Send message"

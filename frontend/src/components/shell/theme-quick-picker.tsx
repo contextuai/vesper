@@ -18,7 +18,7 @@ export function ThemeQuickPicker({
 }: {
   placement?: "bottom-right" | "top-left";
 }) {
-  const { colorTheme, setColorTheme, theme, setTheme, resetColorThemeToBrand } = useTheme();
+  const { colorTheme, setColorTheme, theme, setTheme, resolvedTheme, resetColorThemeToBrand } = useTheme();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const active = M3_COLOR_THEMES.find((t) => t.id === colorTheme) ?? M3_COLOR_THEMES[0];
@@ -50,8 +50,18 @@ export function ThemeQuickPicker({
         )}
       >
         <span
-          className="w-4 h-4 rounded-full ring-2 ring-white dark:ring-neutral-900 shadow"
-          style={{ backgroundColor: active.primaryHex }}
+          className={cn(
+            "w-4 h-4 rounded-full ring-2 ring-white dark:ring-neutral-900 shadow",
+            active.id === "monochrome-ink" && "border border-neutral-300 dark:border-neutral-600"
+          )}
+          style={{
+            backgroundColor:
+              active.id === "monochrome-ink"
+                ? resolvedTheme === "dark"
+                  ? "#FAFAFA"
+                  : "#18181B"
+                : active.primaryHex,
+          }}
         />
         <Palette className="w-3.5 h-3.5 text-neutral-500 dark:text-neutral-400" />
       </button>
@@ -84,11 +94,17 @@ export function ThemeQuickPicker({
                 >
                   <span className="relative flex -space-x-1 shrink-0">
                     <span
-                      className="w-5 h-5 rounded-full ring-2 ring-white dark:ring-neutral-900"
-                      style={{ backgroundColor: t.primaryHex }}
+                      className={cn(
+                        "w-5 h-5 rounded-full ring-2 ring-white dark:ring-neutral-900",
+                        t.id === "monochrome-ink" && "border border-neutral-300 dark:border-neutral-600"
+                      )}
+                      style={{ backgroundColor: t.id === "monochrome-ink" ? "#FAFAFA" : t.primaryHex }}
                     />
                     <span
-                      className="w-4 h-4 mt-0.5 rounded-full ring-2 ring-white dark:ring-neutral-900"
+                      className={cn(
+                        "w-4 h-4 mt-0.5 rounded-full ring-2 ring-white dark:ring-neutral-900",
+                        t.id === "monochrome-ink" && "border border-neutral-300 dark:border-neutral-600"
+                      )}
                       style={{ backgroundColor: t.surfaceDarkHex }}
                     />
                   </span>

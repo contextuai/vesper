@@ -184,7 +184,7 @@ export function PrivacyShield({ iconOnly = false }: { iconOnly?: boolean }) {
                 setOpen(false);
                 setToggleError(null);
               }}
-              className="px-4 py-1.5 text-xs font-medium rounded-lg bg-primary-500 hover:bg-primary-600 text-white"
+              className="px-4 py-1.5 text-xs font-medium rounded-lg bg-primary-500 hover:bg-primary-600 text-on-primary"
             >
               Done
             </button>

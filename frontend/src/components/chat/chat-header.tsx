@@ -405,7 +405,7 @@ export default function ChatHeader({
                             type="button"
                             onClick={handleSubmitCreateProject}
                             disabled={!newProjectName.trim() || creatingProject}
-                            className="flex-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-primary-500 hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed text-white transition-colors"
+                            className="flex-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-primary-500 hover:bg-primary-600 disabled:opacity-50 disabled:cursor-not-allowed text-on-primary transition-colors"
                           >
                             {creatingProject ? "Creating..." : "Create & Assign"}
                           </button>
@@ -518,7 +518,7 @@ export default function ChatHeader({
                   <button
                     type="button"
                     onClick={handleAddTag}
-                    className="p-1 rounded bg-primary-500 text-white hover:bg-primary-600"
+                    className="p-1 rounded bg-primary-500 text-on-primary hover:bg-primary-600"
                     title="Add tag"
                   >
                     <Plus className="w-3.5 h-3.5" />

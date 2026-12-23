@@ -415,7 +415,7 @@ export default function WizardPage() {
               className={cn(
                 "w-full py-3.5 rounded-xl text-sm font-semibold transition-all",
                 data.name.trim()
-                  ? "bg-primary-500 hover:bg-primary-600 text-white shadow-lg shadow-primary-500/25"
+                  ? "bg-primary-500 hover:bg-primary-600 text-on-primary shadow-lg shadow-primary-500/25"
                   : "bg-neutral-200 dark:bg-neutral-700 text-neutral-400 cursor-not-allowed"
               )}
             >
@@ -941,7 +941,7 @@ export default function WizardPage() {
                   className={cn(
                     "flex items-center gap-2 px-6 py-2.5 rounded-xl text-sm font-semibold transition-all",
                     isReady
-                      ? "bg-primary-500 hover:bg-primary-600 text-white shadow-lg shadow-primary-500/25"
+                      ? "bg-primary-500 hover:bg-primary-600 text-on-primary shadow-lg shadow-primary-500/25"
                       : "bg-neutral-200 dark:bg-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-300 dark:hover:bg-neutral-600"
                   )}
                 >
@@ -1083,7 +1083,7 @@ export default function WizardPage() {
             </button>
             <button
               onClick={handleComplete}
-              className="flex items-center gap-2 px-6 py-2.5 rounded-xl text-sm font-semibold bg-primary-500 hover:bg-primary-600 text-white shadow-lg shadow-primary-500/25 transition-all"
+              className="flex items-center gap-2 px-6 py-2.5 rounded-xl text-sm font-semibold bg-primary-500 hover:bg-primary-600 text-on-primary shadow-lg shadow-primary-500/25 transition-all"
             >
               Continue
               <ArrowRight className="w-4 h-4" />
