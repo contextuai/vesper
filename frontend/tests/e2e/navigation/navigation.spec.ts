@@ -30,7 +30,6 @@ test("DC-NAV-01: sidebar shows all navigation items", async () => {
     "Local Server",
     "Agents",
     "Workspace",
-    "Automations",
     "Approvals",
   ]) {
     expect(labels).not.toContain(hidden);
@@ -45,6 +44,7 @@ test("DC-NAV-02: navigate to each page and verify heading", async ({ page }) => 
       heading:
         /Vesper Sovereign AI Workstation|Start a conversation|Set up an AI model to start chatting/,
     },
+    { label: "Automations", heading: /Automations/i },
     { label: "Local Docs", heading: /Local Docs & RAG|Knowledge Bases/ },
     { label: "Models", heading: "Model Hub" },
     { label: "Tools & MCP", heading: /Connectors & MCP|Connectors/ },
@@ -136,7 +136,7 @@ test("DC-NAV-05: page transitions are smooth", async ({ page }) => {
     page.locator('[aria-label="Toggle Advanced Mode"]')
   ).toHaveCount(0);
 
-  for (const removed of ["Agents", "Workspace", "Automations", "Approvals"]) {
+  for (const removed of ["Agents", "Workspace", "Approvals"]) {
     await expect(
       page.locator("aside nav a", { hasText: removed })
     ).toHaveCount(0);

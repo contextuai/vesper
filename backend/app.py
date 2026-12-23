@@ -49,6 +49,7 @@ from routers.dlp import router as dlp_router
 from routers.audit import router as audit_router
 from routers.enterprise import router as enterprise_router
 from routers.tool_approvals import router as tool_approvals_router
+from routers.automations import router as automations_router
 import settings as app_settings
 
 # ---------------------------------------------------------------------------
@@ -169,6 +170,7 @@ app.include_router(dlp_router)
 app.include_router(audit_router)
 app.include_router(enterprise_router)
 app.include_router(tool_approvals_router)
+app.include_router(automations_router)
 
 
 # ---------------------------------------------------------------------------
@@ -525,6 +527,17 @@ async def startup_event():
                 "PersonalDocsScheduler failed to start — continuing startup"
             )
 
+        # Governed Background Automations scheduler
+        try:
+            from services.automation_service import AutomationScheduler
+
+            app.state.automation_scheduler = AutomationScheduler(proxy)
+            await app.state.automation_scheduler.start()
+        except Exception:
+            logger.exception(
+                "AutomationScheduler failed to start — continuing startup"
+            )
+
         logger.info("Vesper backend ready")
 
     except Exception:
@@ -576,6 +589,13 @@ async def shutdown_event():
             await sched.stop()
     except Exception:
         logger.exception("Error stopping PersonalDocsScheduler")
+
+    try:
+        auto_sched = getattr(app.state, "automation_scheduler", None)
+        if auto_sched:
+            await auto_sched.stop()
+    except Exception:
+        logger.exception("Error stopping AutomationScheduler")
 
 
 # ---------------------------------------------------------------------------

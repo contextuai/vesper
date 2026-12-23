@@ -14,6 +14,7 @@ import {
   Brain,
   Plus,
   Check,
+  Zap,
 } from "lucide-react";
 import { useAiMode } from "@/contexts/ai-mode-context";
 import { CommandPalette } from "@/components/shell/command-palette";
@@ -30,6 +31,7 @@ interface NavItem {
 // Vesper Core navigation
 const coreNavItems: NavItem[] = [
   { label: "Chat", path: "/", icon: MessageSquare },
+  { label: "Automations", path: "/automations", icon: Zap },
   { label: "Local Docs", path: "/knowledge", icon: Library },
   { label: "Models", path: "/models", icon: Cpu },
   { label: "Tools & MCP", path: "/personas", icon: Plug },

@@ -31,7 +31,7 @@ import time
 import uuid
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -63,6 +63,8 @@ def record_v1_request(
     completion_tokens: int = 0,
     latency_ms: int = 0,
     status: str = "ok",
+    dlp_redactions: int = 0,
+    provider: str = "local",
 ) -> None:
     tps = (
         round(completion_tokens / max(latency_ms / 1000.0, 0.001), 1)
@@ -73,13 +75,91 @@ def record_v1_request(
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "endpoint": endpoint,
         "model": model,
+        "provider": provider,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "tps": tps,
         "tokens_per_second": tps,
         "latency_ms": latency_ms,
         "status": status,
+        "dlp_redactions": dlp_redactions,
     })
+
+
+def _emit_v1_audit(
+    endpoint: str,
+    model_id: str,
+    provider: str,
+    *,
+    stream: bool,
+    dlp_redactions: int = 0,
+    client_name: str = "external",
+) -> None:
+    try:
+        from models.audit_models import AuditAction, AuditSeverity
+        from services.audit_service import audit_log_sync
+
+        audit_log_sync(
+            getattr(AuditAction, "V1_COMPLETION_SERVED", "v1.completion.served"),
+            resource_type="v1_proxy",
+            resource_id=model_id,
+            severity=AuditSeverity.INFO,
+            details={
+                "endpoint": endpoint,
+                "provider": provider,
+                "stream": stream,
+                "dlp_redactions": dlp_redactions,
+                "client": client_name,
+            },
+        )
+    except Exception:
+        pass
+
+
+def _emit_v1_dlp_audit(
+    provider: str,
+    model_id: str,
+    summary: Dict[str, Any],
+) -> None:
+    """Fire-and-forget audit event for /v1 DLP redactions (never stores raw secrets)."""
+    try:
+        from models.audit_models import AuditAction, AuditSeverity
+        from services.audit_service import audit_log_sync
+
+        audit_log_sync(
+            getattr(AuditAction, "DLP_REDACTED", "dlp.redacted"),
+            resource_type="v1_proxy",
+            resource_id=model_id,
+            severity=AuditSeverity.INFO,
+            details={
+                "provider": provider,
+                "total_redactions": summary.get("total_redactions", 0),
+                "categories": summary.get("categories", []),
+                "counts_by_category": summary.get("counts_by_category", {}),
+            },
+        )
+    except Exception:
+        pass
+
+
+def _build_context_warning_header(http_request: Request) -> Optional[str]:
+    """Return warning header value when client requests more context than loaded n_ctx."""
+    raw_min = (http_request.headers.get("X-Vesper-Min-Context") or "").strip()
+    if not raw_min:
+        return None
+    try:
+        req_min = int(raw_min)
+    except ValueError:
+        return None
+    if req_min <= 0:
+        return None
+    try:
+        loaded_n_ctx = local_model_service.get_loaded_n_ctx()
+    except Exception:
+        loaded_n_ctx = None
+    if isinstance(loaded_n_ctx, int) and 0 < loaded_n_ctx < req_min:
+        return f"loaded_n_ctx={loaded_n_ctx};requested_min={req_min}"
+    return None
 
 
 def get_recent_v1_requests() -> List[Dict[str, Any]]:
@@ -454,6 +534,7 @@ async def list_models(db=Depends(get_database)):
 async def chat_completions(
     request: ChatCompletionRequest,
     http_request: Request,
+    response: Response,
     db=Depends(get_database),
 ):
     """OpenAI-compatible chat completions endpoint.
@@ -470,6 +551,7 @@ async def chat_completions(
         )
 
     include_thinking = http_request.query_params.get("include_thinking", "").lower() in ("true", "1", "yes")
+    client_name = (http_request.headers.get("X-Vesper-Client") or "external").strip() or "external"
 
     provider, clean_model = _parse_provider(request.model)
     messages: List[Dict[str, Any]] = []
@@ -488,6 +570,9 @@ async def chat_completions(
     # ── Cloud provider path ──────────────────────────────────────────────────
     if provider != "local":
         from services.cloud_provider_service import CloudProviderService
+        from services.model_dispatcher import _resolve_target_url
+        from services import dlp_service, net_guard
+
         svc = CloudProviderService(db)
         creds = await svc.get_credentials(provider)
         if not creds:
@@ -496,6 +581,24 @@ async def chat_completions(
                 detail=f"No saved credentials for provider '{provider}'. "
                        "Add a key in Settings → AI Providers.",
             )
+
+        dlp_redactions = 0
+        target_url = _resolve_target_url(provider, creds)
+        if target_url:
+            try:
+                net_guard.assert_egress_allowed(target_url, purpose=f"v1_proxy:{provider}")
+            except net_guard.EgressBlockedError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+            if not net_guard.is_loopback_url(target_url):
+                dlp_settings = dlp_service.get_dlp_settings()
+                if dlp_settings.get("enabled", True):
+                    messages, dlp_summary = dlp_service.redact_messages(
+                        messages, policy=dlp_settings
+                    )
+                    dlp_redactions = int(dlp_summary.get("total_redactions", 0))
+                    if dlp_redactions > 0:
+                        _emit_v1_dlp_audit(provider, request.model, dlp_summary)
 
         # Build the adapter's stream iterator
         try:
@@ -513,29 +616,56 @@ async def chat_completions(
 
         if request.stream:
             return StreamingResponse(
-                _stream_cloud_chat(stream_iter, completion_id, request.model, created),
+                _stream_cloud_chat(
+                    stream_iter,
+                    completion_id,
+                    request.model,
+                    created,
+                    provider=provider,
+                    dlp_redactions=dlp_redactions,
+                    client_name=client_name,
+                ),
                 media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "X-Vesper-DLP-Redactions": str(dlp_redactions),
+                },
             )
         else:
-            return await _sync_cloud_chat(stream_iter, completion_id, request.model, created)
+            response.headers["X-Vesper-DLP-Redactions"] = str(dlp_redactions)
+            return await _sync_cloud_chat(
+                stream_iter,
+                completion_id,
+                request.model,
+                created,
+                provider=provider,
+                dlp_redactions=dlp_redactions,
+                client_name=client_name,
+            )
 
     # ── Local llama-server path ──────────────────────────────────────────────
     catalog_entry, model_config = await _resolve_model_and_load(request.model)
+    ctx_warning = _build_context_warning_header(http_request)
 
     if request.stream:
+        headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        if ctx_warning:
+            headers["X-Vesper-Context-Warning"] = ctx_warning
         return StreamingResponse(
             _stream_chat(
                 messages, request, completion_id, created, catalog_entry["id"],
-                include_thinking, model_config,
+                include_thinking, model_config, client_name=client_name,
             ),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers=headers,
         )
     else:
+        if ctx_warning:
+            response.headers["X-Vesper-Context-Warning"] = ctx_warning
         return await _sync_chat(
             messages, request, completion_id, created, catalog_entry["id"],
-            include_thinking, model_config,
+            include_thinking, model_config, client_name=client_name,
         )
 
 
@@ -618,16 +748,45 @@ async def _stream_cloud_chat(
     completion_id: str,
     model_id: str,
     created: int,
+    *,
+    provider: str = "cloud",
+    dlp_redactions: int = 0,
+    client_name: str = "external",
 ):
     """Convert normalized provider events to OpenAI SSE chunks."""
+    t0 = time.monotonic()
+    out_tokens = 0
+    prompt_tokens = 0
     async for event in stream_iter:
         if event["type"] == "delta":
+            out_tokens += 1
             yield _emit_openai_chunk(completion_id, model_id, created, content=event["content"])
         elif event["type"] == "done":
+            usage = event.get("usage") or {}
+            prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+            if usage.get("completion_tokens"):
+                out_tokens = int(usage["completion_tokens"])
             yield _emit_openai_chunk(
                 completion_id, model_id, created,
                 finish_reason=event.get("finish_reason", "stop"),
             )
+    record_v1_request(
+        endpoint="/v1/chat/completions",
+        model=model_id,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=out_tokens,
+        latency_ms=int((time.monotonic() - t0) * 1000),
+        dlp_redactions=dlp_redactions,
+        provider=provider,
+    )
+    _emit_v1_audit(
+        "/v1/chat/completions",
+        model_id,
+        provider,
+        stream=True,
+        dlp_redactions=dlp_redactions,
+        client_name=client_name,
+    )
     yield "data: [DONE]\n\n"
 
 
@@ -636,8 +795,13 @@ async def _sync_cloud_chat(
     completion_id: str,
     model_id: str,
     created: int,
+    *,
+    provider: str = "cloud",
+    dlp_redactions: int = 0,
+    client_name: str = "external",
 ) -> Dict[str, Any]:
     """Accumulate the normalized stream and return a single chat.completion."""
+    t0 = time.monotonic()
     content_parts: List[str] = []
     finish_reason = "stop"
     usage: Dict[str, int] = {}
@@ -648,6 +812,24 @@ async def _sync_cloud_chat(
         elif event["type"] == "done":
             finish_reason = event.get("finish_reason", "stop")
             usage = event.get("usage", {})
+
+    record_v1_request(
+        endpoint="/v1/chat/completions",
+        model=model_id,
+        prompt_tokens=int((usage or {}).get("prompt_tokens", 0) or 0),
+        completion_tokens=int((usage or {}).get("completion_tokens", 0) or 0),
+        latency_ms=int((time.monotonic() - t0) * 1000),
+        dlp_redactions=dlp_redactions,
+        provider=provider,
+    )
+    _emit_v1_audit(
+        "/v1/chat/completions",
+        model_id,
+        provider,
+        stream=False,
+        dlp_redactions=dlp_redactions,
+        client_name=client_name,
+    )
 
     full_content = "".join(content_parts)
     return {
@@ -726,6 +908,8 @@ async def _sync_chat(
     model_id: str,
     include_thinking: bool = False,
     model_config: Optional[Dict[str, Any]] = None,
+    *,
+    client_name: str = "external",
 ) -> Dict[str, Any]:
     """Non-streaming chat completion via managed llama-server."""
     t0 = time.monotonic()
@@ -814,6 +998,15 @@ async def _sync_chat(
         prompt_tokens=usage.get("prompt_tokens", 0),
         completion_tokens=usage.get("completion_tokens", 0),
         latency_ms=int((time.monotonic() - t0) * 1000),
+        provider="local",
+    )
+    _emit_v1_audit(
+        "/v1/chat/completions",
+        model_id,
+        "local",
+        stream=False,
+        dlp_redactions=0,
+        client_name=client_name,
     )
     return response
 
@@ -826,6 +1019,8 @@ async def _stream_chat(
     model_id: str,
     include_thinking: bool = False,
     model_config: Optional[Dict[str, Any]] = None,
+    *,
+    client_name: str = "external",
 ):
     """Streaming chat completion as SSE via managed llama-server."""
     t0 = time.monotonic()
@@ -981,6 +1176,15 @@ async def _stream_chat(
         model=model_id,
         completion_tokens=out_tokens,
         latency_ms=int((time.monotonic() - t0) * 1000),
+        provider="local",
+    )
+    _emit_v1_audit(
+        "/v1/chat/completions",
+        model_id,
+        "local",
+        stream=True,
+        dlp_redactions=0,
+        client_name=client_name,
     )
     yield "data: [DONE]\n\n"
 
@@ -1085,6 +1289,15 @@ async def _sync_completion(
         prompt_tokens=usage.get("prompt_tokens", 0),
         completion_tokens=usage.get("completion_tokens", 0),
         latency_ms=int((time.monotonic() - t0) * 1000),
+        provider="local",
+    )
+    _emit_v1_audit(
+        "/v1/completions",
+        model_id,
+        "local",
+        stream=False,
+        dlp_redactions=0,
+        client_name="external",
     )
 
     return {
@@ -1156,5 +1369,14 @@ async def _stream_completion(
         model=model_id,
         completion_tokens=out_tokens,
         latency_ms=int((time.monotonic() - t0) * 1000),
+        provider="local",
+    )
+    _emit_v1_audit(
+        "/v1/completions",
+        model_id,
+        "local",
+        stream=True,
+        dlp_redactions=0,
+        client_name="external",
     )
     yield "data: [DONE]\n\n"

@@ -59,3 +59,13 @@ pub fn get_sidecar_status() -> String {
 pub fn get_sidecar_token() -> Option<String> {
     crate::sidecar::get_token()
 }
+
+#[tauri::command]
+pub fn get_keep_running_in_tray() -> bool {
+    crate::tray::is_keep_running_in_tray()
+}
+
+#[tauri::command]
+pub fn set_keep_running_in_tray(enabled: bool) -> Result<bool, String> {
+    crate::tray::set_keep_running_in_tray(enabled)
+}

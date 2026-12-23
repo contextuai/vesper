@@ -8,6 +8,7 @@ import { type Page, type Locator, expect } from "@playwright/test";
  */
 export const EXPECTED_NAV_LABELS = [
   "Chat",
+  "Automations",
   "Local Docs",
   "Models",
   "Tools & MCP",

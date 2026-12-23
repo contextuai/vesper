@@ -39,6 +39,7 @@ class EnterprisePolicyUpdateRequest(BaseModel):
     require_sha256: Optional[bool] = None
     airplane_lock_enforced: Optional[bool] = None
     allowed_model_sha256: Optional[Any] = None
+    allow_automations: Optional[bool] = None
 
 
 class CatalogSyncRequest(BaseModel):

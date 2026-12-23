@@ -35,13 +35,20 @@ _SHA256_CACHE_MAX = 256
 _SHA256_CACHE: Dict[Tuple[str, int, int], str] = {}
 _SHA256_LOCK = threading.Lock()
 
-_WRITABLE_USER_FIELDS = ("catalog_url", "catalog_exclusive", "require_sha256", "allowed_model_sha256")
+_WRITABLE_USER_FIELDS = (
+    "catalog_url",
+    "catalog_exclusive",
+    "require_sha256",
+    "allowed_model_sha256",
+    "allow_automations",
+)
 _KNOWN_POLICY_FIELDS = (
     "catalog_url",
     "catalog_exclusive",
     "require_sha256",
     "airplane_lock_enforced",
     "allowed_model_sha256",
+    "allow_automations",
 )
 
 
@@ -308,6 +315,19 @@ def get_enterprise_policy() -> Dict[str, Any]:
         if parsed_allowed is not None:
             allowed_model_sha256 = parsed_allowed
 
+    # 6. allow_automations
+    allow_automations: bool = True
+    env_allow_auto = _parse_bool(os.getenv("VESPER_ALLOW_AUTOMATIONS"))
+    if env_allow_auto is not None:
+        allow_automations = env_allow_auto
+        _mark_locked("allow_automations")
+        used_env = True
+    elif "allow_automations" in admin_data and _parse_bool(admin_data["allow_automations"]) is not None:
+        allow_automations = bool(_parse_bool(admin_data["allow_automations"]))
+        _mark_locked("allow_automations")
+    elif "allow_automations" in user_data and _parse_bool(user_data["allow_automations"]) is not None:
+        allow_automations = bool(_parse_bool(user_data["allow_automations"]))
+
     # Explicit locked_fields list in admin policy (optional)
     if isinstance(admin_data.get("locked_fields"), list):
         for f in admin_data["locked_fields"]:
@@ -329,10 +349,16 @@ def get_enterprise_policy() -> Dict[str, Any]:
         "require_sha256": require_sha256,
         "airplane_lock_enforced": airplane_lock_enforced,
         "allowed_model_sha256": allowed_model_sha256,
+        "allow_automations": allow_automations,
         "locked_fields": locked_fields,
         "policy_source": policy_source,
         "policy_file": str(admin_path) if admin_path else None,
     }
+
+
+def is_automations_allowed() -> bool:
+    """Return True if background/scheduled automations are allowed by policy."""
+    return bool(get_enterprise_policy().get("allow_automations", True))
 
 
 def is_airplane_lock_policy_enforced() -> Tuple[bool, Optional[str]]:
@@ -481,7 +507,7 @@ def save_user_enterprise_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
 
         if key == "catalog_url":
             norm_val: Any = str(raw_val).strip() or None if raw_val is not None else None
-        elif key in ("catalog_exclusive", "require_sha256", "airplane_lock_enforced"):
+        elif key in ("catalog_exclusive", "require_sha256", "airplane_lock_enforced", "allow_automations"):
             if raw_val is None:
                 norm_val = current.get(key)
             else:

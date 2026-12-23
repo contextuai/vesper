@@ -111,6 +111,7 @@ class LocalModelService:
         self._load_diagnostics: Dict[str, Any] = {}
         self._benchmarks: Dict[str, Dict[str, Any]] = {}
         self._lifecycle_lock = asyncio.Lock()
+        self._interactive_active_count: int = 0
         logger.info(
             "LocalModelService initialized – models dir: %s, runtime available: %s",
             MODELS_DIR,
@@ -120,6 +121,18 @@ class LocalModelService:
     # ------------------------------------------------------------------
     # Detection & availability
     # ------------------------------------------------------------------
+
+    def begin_interactive(self) -> None:
+        """Mark an interactive user chat generation as active so background jobs yield."""
+        self._interactive_active_count += 1
+
+    def end_interactive(self) -> None:
+        """Release an active interactive chat generation slot."""
+        self._interactive_active_count = max(0, self._interactive_active_count - 1)
+
+    def is_interactive_busy(self) -> bool:
+        """Return True when at least one foreground user chat turn is actively generating."""
+        return self._interactive_active_count > 0
 
     def is_runtime_available(self) -> bool:
         """Return True if at least one managed local runtime binary is available."""
