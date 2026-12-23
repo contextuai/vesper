@@ -38,9 +38,14 @@ fn main() {
 
             Ok(())
         })
-        .on_window_event(|_window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                sidecar::stop_sidecar();
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if tray::is_keep_running_in_tray() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    sidecar::stop_sidecar();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -48,6 +53,8 @@ fn main() {
             commands::get_sidecar_port,
             commands::get_sidecar_status,
             commands::get_sidecar_token,
+            commands::get_keep_running_in_tray,
+            commands::set_keep_running_in_tray,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ContextuAI Solo");

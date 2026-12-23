@@ -944,6 +944,7 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                     early_meta = _build_response_metadata()
                     if early_meta:
                         yield f"data: {json.dumps({'is_final': False, 'metadata': early_meta})}\n\n"
+                    local_model_service.begin_interactive()
                     try:
                         if local_mcp_servers:
                             from services.local_tool_loop import run_local_chat_with_tools
@@ -1025,6 +1026,8 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
                     except Exception as e:
                         logger.error(f"❌ Local model streaming error: {e}")
                         yield f"data: {json.dumps({'status': 'error', 'error': True, 'message': str(e)})}\n\n"
+                    finally:
+                        local_model_service.end_interactive()
 
                     full_response = "".join(collected_response)
                     full_thinking = "".join(collected_thinking)
@@ -1075,37 +1078,41 @@ async def ai_chat(request: ChatRequest, http_request: Request = None):
 
                 return StreamingResponse(local_event_generator(), media_type="text/plain")
             else:
-                if local_mcp_servers:
-                    from services.local_tool_loop import run_local_chat_with_tools
-                    tool_messages = _build_tool_loop_messages()
-                    collected_chunks: List[str] = []
-                    async for event in run_local_chat_with_tools(
-                        model_id=model_id,
-                        messages=tool_messages,
-                        mcp_servers=local_mcp_servers,
-                        model_config=model_config,
-                        require_approval=False,
-                        max_tokens=request.max_tokens or 2048,
-                        temperature=request.temperature if request.temperature is not None else 0.7,
-                    ):
-                        if event.get("chunk"):
-                            collected_chunks.append(event["chunk"])
-                    response_str = "".join(collected_chunks)
-                    tokens_used = {}
-                else:
-                    result = await local_model_service.call_model(
-                        prompt=effective_prompt,
-                        model_id=model_id,
-                        persona_context=persona_context,
-                        conversation_history=simple_history,
-                        max_tokens=request.max_tokens,
-                        temperature=request.temperature,
-                        stream=False,
-                        model_config=model_config,
-                        image_urls=local_image_urls or None,
-                    )
-                    response_str = result.get("content", "")
-                    tokens_used = result.get("tokens_used", {})
+                local_model_service.begin_interactive()
+                try:
+                    if local_mcp_servers:
+                        from services.local_tool_loop import run_local_chat_with_tools
+                        tool_messages = _build_tool_loop_messages()
+                        collected_chunks: List[str] = []
+                        async for event in run_local_chat_with_tools(
+                            model_id=model_id,
+                            messages=tool_messages,
+                            mcp_servers=local_mcp_servers,
+                            model_config=model_config,
+                            require_approval=False,
+                            max_tokens=request.max_tokens or 2048,
+                            temperature=request.temperature if request.temperature is not None else 0.7,
+                        ):
+                            if event.get("chunk"):
+                                collected_chunks.append(event["chunk"])
+                        response_str = "".join(collected_chunks)
+                        tokens_used = {}
+                    else:
+                        result = await local_model_service.call_model(
+                            prompt=effective_prompt,
+                            model_id=model_id,
+                            persona_context=persona_context,
+                            conversation_history=simple_history,
+                            max_tokens=request.max_tokens,
+                            temperature=request.temperature,
+                            stream=False,
+                            model_config=model_config,
+                            image_urls=local_image_urls or None,
+                        )
+                        response_str = result.get("content", "")
+                        tokens_used = result.get("tokens_used", {})
+                finally:
+                    local_model_service.end_interactive()
                 ollama_meta = _build_response_metadata()
                 await store_message(
                     session_id,

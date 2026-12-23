@@ -55,6 +55,12 @@ class AuditAction(str, Enum):
     # System & Automation
     SYSTEM_ERROR = "system.error"
     AUTOMATION_FAILED = "automation.failed"
+    AUTOMATION_CREATED = "automation.created"
+    AUTOMATION_UPDATED = "automation.updated"
+    AUTOMATION_DELETED = "automation.deleted"
+    AUTOMATION_EXECUTED = "automation.executed"
+    AUTOMATION_APPROVED = "automation.approved"
+    AUTOMATION_REJECTED = "automation.rejected"
 
     # Vesper Security, Models, Privacy & Compliance
     MODEL_LOADED = "model.loaded"
@@ -66,6 +72,7 @@ class AuditAction(str, Enum):
     TOOL_EXECUTED = "tool.executed"
     CATALOG_REFRESHED = "catalog.refreshed"
     AUDIT_EXPORTED = "audit.exported"
+    V1_COMPLETION_SERVED = "v1.completion.served"
 
 
 class AuditSeverity(str, Enum):

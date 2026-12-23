@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useNavigate } from "react-router-dom";
 import { DesktopAuthProvider } from "@/lib/desktop-auth";
 import { ThemeProvider } from "@/components/providers/theme-provider";
 import { AiModeProvider } from "@/contexts/ai-mode-context";
@@ -14,6 +14,7 @@ import LocalServerPage from "@/routes/local-server";
 import SettingsPage from "@/routes/settings";
 import KnowledgePage from "@/routes/knowledge";
 import MemoryPage from "@/routes/memory";
+import AutomationsPage from "@/routes/automations";
 import WizardPage from "@/routes/wizard";
 import { UpdateNotifier } from "@/components/update-notifier";
 
@@ -89,6 +90,32 @@ function SidecarGate({ children }: { children: React.ReactNode }) {
   return null; // splash screen in index.html is visible
 }
 
+function TrayNavigateListener() {
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    if (!isTauri) return;
+    let unlisten: (() => void) | undefined;
+    import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<string>("vesper:navigate", (event) => {
+          if (typeof event.payload === "string" && event.payload.startsWith("/")) {
+            navigate(event.payload);
+          }
+        })
+      )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [navigate]);
+
+  return null;
+}
+
 export default function App() {
   return (
     <SidecarGate>
@@ -99,10 +126,12 @@ export default function App() {
           <BackendStatusProvider>
           <BrowserRouter>
             <WindowTitle />
+            <TrayNavigateListener />
             <Routes>
               <Route path="/wizard" element={<WizardPage />} />
               <Route element={<RequireWizard><DesktopLayout /></RequireWizard>}>
                 <Route path="/" element={<ChatPage />} />
+                <Route path="/automations" element={<AutomationsPage />} />
                 <Route path="/models" element={<ModelsPage />} />
                 <Route path="/server" element={<LocalServerPage />} />
                 <Route path="/personas" element={<PersonasPage />} />

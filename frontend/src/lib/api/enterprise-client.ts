@@ -6,6 +6,7 @@ export interface EnterprisePolicy {
   require_sha256: boolean;
   airplane_lock_enforced: boolean;
   allowed_model_sha256?: Record<string, string> | string[] | null;
+  allow_automations?: boolean;
   locked_fields: string[];
   policy_source: string;
   policy_file?: string | null;
@@ -15,6 +16,7 @@ export interface EnterprisePolicyUpdate {
   catalog_url?: string | null;
   catalog_exclusive?: boolean;
   require_sha256?: boolean;
+  allow_automations?: boolean;
 }
 
 export interface CatalogSyncResult {

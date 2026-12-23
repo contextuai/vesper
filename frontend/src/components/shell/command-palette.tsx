@@ -21,6 +21,7 @@ import {
   Moon,
   Command,
   ArrowRight,
+  Zap,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAiMode } from "@/contexts/ai-mode-context";
@@ -82,6 +83,15 @@ export function CommandPalette({
         icon: MessageSquare,
         keywords: "chat message prompt rag conversation",
         action: () => navigate("/"),
+      },
+      {
+        id: "nav-automations",
+        label: "Go to Automations",
+        subtitle: "Scheduled routines, folder watchers, dry-runs & approvals",
+        category: "Navigation",
+        icon: Zap,
+        keywords: "automations schedule cron folder watch inbox approvals",
+        action: () => navigate("/automations"),
       },
       {
         id: "nav-knowledge",

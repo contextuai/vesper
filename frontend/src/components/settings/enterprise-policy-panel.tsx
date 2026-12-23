@@ -59,6 +59,7 @@ export function EnterprisePolicyPanel() {
   const [catalogUrl, setCatalogUrl] = useState("");
   const [catalogExclusive, setCatalogExclusive] = useState(false);
   const [requireSha256, setRequireSha256] = useState(false);
+  const [allowAutomations, setAllowAutomations] = useState(true);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -72,6 +73,7 @@ export function EnterprisePolicyPanel() {
     setCatalogUrl(p.catalog_url ?? "");
     setCatalogExclusive(p.catalog_exclusive);
     setRequireSha256(p.require_sha256);
+    setAllowAutomations(p.allow_automations ?? true);
   }, []);
 
   const loadPolicy = useCallback(async () => {
@@ -97,6 +99,7 @@ export function EnterprisePolicyPanel() {
   const urlLocked = lockedSet.has("catalog_url");
   const exclusiveLocked = lockedSet.has("catalog_exclusive");
   const shaLocked = lockedSet.has("require_sha256");
+  const automationsLocked = lockedSet.has("allow_automations");
   const airplaneLocked =
     lockedSet.has("airplane_lock_enforced") ||
     Boolean(policy?.airplane_lock_enforced);
@@ -105,7 +108,8 @@ export function EnterprisePolicyPanel() {
     !!policy &&
     ((!urlLocked && (catalogUrl.trim() || null) !== (policy.catalog_url ?? null)) ||
       (!exclusiveLocked && catalogExclusive !== policy.catalog_exclusive) ||
-      (!shaLocked && requireSha256 !== policy.require_sha256));
+      (!shaLocked && requireSha256 !== policy.require_sha256) ||
+      (!automationsLocked && allowAutomations !== (policy.allow_automations ?? true)));
 
   const handleSave = async () => {
     if (!policy) return;
@@ -122,6 +126,9 @@ export function EnterprisePolicyPanel() {
       }
       if (!shaLocked) {
         patch.require_sha256 = requireSha256;
+      }
+      if (!automationsLocked) {
+        patch.allow_automations = allowAutomations;
       }
       const updated = await updateEnterprisePolicy(patch);
       applyPolicy(updated);
@@ -146,6 +153,7 @@ export function EnterprisePolicyPanel() {
         if (!urlLocked) patch.catalog_url = catalogUrl.trim() || null;
         if (!exclusiveLocked) patch.catalog_exclusive = catalogExclusive;
         if (!shaLocked) patch.require_sha256 = requireSha256;
+        if (!automationsLocked) patch.allow_automations = allowAutomations;
         const updated = await updateEnterprisePolicy(patch);
         applyPolicy(updated);
       }
@@ -318,6 +326,30 @@ export function EnterprisePolicyPanel() {
           <Badge variant={policy?.airplane_lock_enforced ? "warning" : "default"} dot>
             {policy?.airplane_lock_enforced ? "Enforced" : "Not Enforced"}
           </Badge>
+        </div>
+
+        {/* Allow Background Automations Toggle */}
+        <div className="flex items-center justify-between gap-4 pt-3 border-t border-neutral-100 dark:border-neutral-800">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-medium text-neutral-900 dark:text-white">
+                Allow Background Automations
+              </span>
+              {automationsLocked && <LockedBadge />}
+            </div>
+            <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+              Permit scheduled, cron, and folder-watch routines to execute locally or via approved providers.
+            </p>
+          </div>
+          <Switch
+            checked={allowAutomations}
+            onChange={(checked) => {
+              setAllowAutomations(checked);
+              setSaveMessage(null);
+            }}
+            disabled={automationsLocked || saving}
+            label="Allow Background Automations"
+          />
         </div>
 
         {/* Actions */}
