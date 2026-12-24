@@ -545,3 +545,148 @@ def test_infer_provider_fallback_for_custom_family():
         == "RadixArk"
     )
     assert sc._infer_provider("custom", "unsloth/Unknown-Model-GGUF", {}) == "unsloth"
+
+
+def test_verified_orgs_parity_between_discovery_and_sync():
+    from services import hf_hub_discovery
+
+    discovery_set = {org.lower() for org in hf_hub_discovery.VERIFIED_QUANTIZERS}
+    sync_set = {org.lower() for org in sc.VERIFIED_ORGS}
+    sync_authors_set = {org.lower() for org in sc.VERIFIED_ORG_AUTHORS}
+    assert discovery_set == sync_set == sync_authors_set
+    # Must cover explicitly requested labs & recursive learning models
+    for required in (
+        "meta-models",
+        "recursivesi",
+        "mistralai",
+        "moonshotai",
+        "stabilityai",
+        "openai",
+        "zai-org",
+        "baidu",
+        "paddlepaddle",
+        "qwen",
+        "google",
+        "deepseek-ai",
+        "microsoft",
+        "nvidia",
+        "ibm-granite",
+        "coherelabs",
+        "minimaxai",
+        "huggingfacetb",
+        "liquidai",
+        "allenai",
+        "stepfun-ai",
+        "internlm",
+        "nousresearch",
+        "tiiuae",
+        "lgai-exaone",
+        "arcee-ai",
+        "upstage",
+        "01-ai",
+    ):
+        assert required in sync_set, f"Missing verified org: {required}"
+
+
+@pytest.mark.parametrize(
+    ("repo_id", "expected_family", "expected_provider"),
+    [
+        ("meta-models/Muse-Glimmer-1.5-30B-GGUF", "llama", "Meta"),
+        ("RecursiveSI/flint-int4-gguf", "recursive", "RecursiveSI"),
+        ("unsloth/flint-v1.1-GGUF", "recursive", "RecursiveSI"),
+        ("unsloth/ERNIE-4.5-21B-A3B-Thinking-GGUF", "baidu", "Baidu"),
+        ("PaddlePaddle/PaddleOCR-VL-1.8-GGUF", "baidu", "Baidu"),
+        ("stabilityai/stable-code-instruct-3b", "stability", "Stability AI"),
+        ("bartowski/moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF", "moonshot", "Moonshot AI"),
+        ("zai-org/glm-edge-4b-chat-gguf", "zhipu", "Zhipu AI"),
+        ("unsloth/GLM-4.7-Flash-GGUF", "zhipu", "Zhipu AI"),
+        ("unsloth/gpt-oss-20b-GGUF", "openai", "OpenAI"),
+        ("NousResearch/Hermes-3-Llama-3.1-8B-GGUF", "nous", "Nous Research"),
+        ("nvidia/Llama-3.1-Nemotron-Nano-8B-GGUF", "nvidia", "NVIDIA"),
+        ("unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF", "deepseek", "DeepSeek"),
+        ("unsloth/MiniMax-H3-GGUF", "minimax", "MiniMax"),
+        ("arcee-ai/SuperNova-Medius-GGUF", "arcee", "Arcee AI"),
+        ("LGAI-EXAONE/EXAONE-4.5-33B-GGUF", "lgai", "LG AI Research"),
+        ("tiiuae/Falcon3-7B-Instruct-GGUF", "tii", "TII"),
+        ("allenai/OLMoE-1B-7B-0125-Instruct-GGUF", "allenai", "AI2"),
+        ("LiquidAI/LFM3-1.7B-GGUF", "liquid", "Liquid AI"),
+        ("internlm/internlm3-8b-instruct-gguf", "internlm", "InternLM"),
+        ("CohereLabs/tiny-aya-global-GGUF", "cohere", "Cohere"),
+        ("ibm-granite/granite-4.2-8b-GGUF", "ibm", "IBM"),
+        ("HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF", "smollm", "HuggingFace"),
+        ("bartowski/Yi-1.5-9B-Chat-GGUF", "yi", "01.AI"),
+    ],
+)
+def test_family_and_provider_resolution_top_labs(repo_id, expected_family, expected_provider):
+    fam = sc._infer_family(repo_id)
+    assert fam == expected_family, f"{repo_id}: expected {expected_family}, got {fam}"
+    prov = sc._infer_provider(fam, repo_id)
+    assert prov == expected_provider, f"{repo_id}: expected {expected_provider}, got {prov}"
+
+
+def test_pick_q4km_skips_speculative_draft_heads():
+    muse_siblings = [
+        {"rfilename": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "size": 1_800_000_000},
+        {"rfilename": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "size": 15_600_000_000},
+    ]
+    picked = sc._pick_q4km(muse_siblings)
+    assert picked is not None
+    assert picked["rfilename"] == "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    assert sc._infer_quantization(picked["rfilename"]) == "Q4_K"
+
+    gpt_oss_siblings = [
+        {"rfilename": "eagle3-gpt-oss-20b-BF16.gguf", "size": 1_700_000_000},
+        {"rfilename": "eagle3-gpt-oss-20b-Q8_0.gguf", "size": 900_000_000},
+        {"rfilename": "gpt-oss-20b-MXFP4.gguf", "size": 12_100_000_000},
+    ]
+    picked_gpt = sc._pick_q4km(gpt_oss_siblings)
+    assert picked_gpt is not None
+    assert picked_gpt["rfilename"] == "gpt-oss-20b-MXFP4.gguf"
+    assert sc._infer_quantization(picked_gpt["rfilename"]) == "MXFP4"
+
+
+def test_curated_manifest_and_offline_catalog_and_svgs():
+    import xml.etree.ElementTree as ET
+    from services import model_catalog, model_logos
+
+    repo_root = Path(__file__).resolve().parents[2]
+    manifest_path = repo_root / "catalog" / "models.json"
+    logos_dir = repo_root / "frontend" / "public" / "model-logos"
+
+    # Every canonical local logo path must exist as a valid non-empty SVG file
+    for key, rel_path in model_logos.LOCAL_LOGO_PATHS.items():
+        svg_path = logos_dir / Path(rel_path).name
+        assert svg_path.is_file(), f"Missing SVG for family {key}: {svg_path}"
+        raw = svg_path.read_text(encoding="utf-8")
+        assert "<svg" in raw and len(raw) > 50
+        ET.fromstring(raw)
+
+    # Validate catalog/models.json
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    models = manifest["models"]
+    ids = [m["id"] for m in models]
+    assert len(ids) == len(set(ids)), "Duplicate IDs in catalog/models.json"
+
+    providers = set()
+    for m in models:
+        for field in ("id", "name", "family", "provider", "hf_repo", "hf_filename"):
+            assert m.get(field), f"Missing {field} in {m.get('id')}"
+        assert float(m["size_gb"]) > 0
+        assert sc._SHA256_RE.fullmatch(m["sha256"]), f"Invalid sha256 in {m['id']}"
+        assert model_logos.resolve_local_logo_url(m), f"Missing local logo for {m['id']}"
+        providers.add(m["provider"])
+
+    assert len(providers) >= 22, f"Expected >=22 providers in catalog/models.json, got {len(providers)}: {sorted(providers)}"
+    assert "RecursiveSI" in providers
+    assert "Meta" in providers
+    assert any(m["hf_repo"] == "meta-models/Muse-Glimmer-1.5-30B-GGUF" for m in models)
+    assert any("recursive" in m["categories"] for m in models)
+
+    # Validate offline LOCAL_MODEL_CATALOG
+    offline_ids = [m["id"] for m in model_catalog.LOCAL_MODEL_CATALOG]
+    assert len(offline_ids) == len(set(offline_ids)), "Duplicate IDs in LOCAL_MODEL_CATALOG"
+    offline_providers = {m["provider"] for m in model_catalog.LOCAL_MODEL_CATALOG}
+    assert len(offline_providers) >= 22
+    assert "recursive" in model_catalog.MODEL_CATEGORIES
+    for m in model_catalog.LOCAL_MODEL_CATALOG:
+        assert model_logos.resolve_local_logo_url(m), f"Missing local logo for offline model {m['id']}"

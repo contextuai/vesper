@@ -34,13 +34,42 @@ from services.model_fit_engine import classify_model_fit
 logger = logging.getLogger(__name__)
 
 VERIFIED_QUANTIZERS = (
+    # Trusted GGUF quantizers
     "unsloth",
     "bartowski",
-    "qwen",
     "ggml-org",
     "lmstudio-community",
+    # Official AI Labs & Recursive Learning Orgs
+    "Qwen",
     "google",
+    "meta-models",
+    "meta-llama",
+    "deepseek-ai",
     "mistralai",
+    "openai",
+    "microsoft",
+    "nvidia",
+    "zai-org",
+    "moonshotai",
+    "stabilityai",
+    "PaddlePaddle",
+    "baidu",
+    "RecursiveSI",
+    "ibm-granite",
+    "CohereLabs",
+    "CohereForAI",
+    "MiniMaxAI",
+    "HuggingFaceTB",
+    "LiquidAI",
+    "allenai",
+    "stepfun-ai",
+    "internlm",
+    "NousResearch",
+    "tiiuae",
+    "LGAI-EXAONE",
+    "arcee-ai",
+    "upstage",
+    "01-ai",
 )
 
 DEFAULT_OTA_CACHE_PATH = os.getenv(
@@ -77,11 +106,15 @@ _QUANT_PREFERENCE = {
     "Q5_K_XL": 90,
     "Q5_K_S": 88,
     "Q4_K_S": 85,
+    "Q4_K": 94,
     "Q6_K": 82,
     "Q6_K_XL": 81,
     "Q8_0": 80,
     "Q8_K_XL": 79,
     "Q4_0": 75,
+    "Q4_1": 74,
+    "MXFP4": 73,
+    "NVFP4": 72,
     "IQ4_XS": 70,
     "Q3_K_M": 60,
     "Q2_K": 40,
@@ -279,6 +312,8 @@ async def list_hf_repo_gguf_files(
         if any(p.lower() in _AUX_DIRS for p in parts[:-1]):
             return True
         base = parts[-1].lower()
+        if base.startswith(("dflash-", "eagle3-")):
+            return True
         return any(tok in base for tok in ("imatrix", "vocab", "draft", "mtp-"))
 
     # Pre-compute combined byte sizes across all shards in each sharded GGUF group
