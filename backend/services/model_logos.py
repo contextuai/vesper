@@ -2,10 +2,12 @@
 Shared model family & official logo resolution for Vesper.
 
 Provides:
-- ``infer_model_family(text)`` covering 18+ open-weight model families
-  (Qwen, Gemma/CodeGemma, Llama, DeepSeek, Mistral, Phi, SmolLM, NVIDIA,
-  Cohere, Zhipu/GLM, Moonshot/Kimi, MiniMax, Yi, InternLM, StepFun, IBM
-  Granite, OpenAI OSS, Claude).
+- ``infer_model_family(text)`` covering 29+ open-weight model families
+  (Qwen, Gemma/CodeGemma, Llama/meta-models, DeepSeek, Mistral, Phi, SmolLM,
+  NVIDIA, Cohere, Zhipu/GLM, Moonshot/Kimi, Baidu/ERNIE, Stability AI,
+  RecursiveSI/recursive learning, Sakana AI, MiniMax, Yi/01.AI, InternLM,
+  StepFun, IBM Granite, Liquid AI, AI2/OLMo, Nous Research, TII/Falcon,
+  LG EXAONE, Arcee AI, Upstage/Solar, OpenAI OSS, Claude).
 - ``LOCAL_LOGO_PATHS``: offline-bundled ``/model-logos/<key>.svg`` assets
   under ``frontend/public/model-logos/``.
 - ``EXTERNAL_LOGO_URLS``: CDN SVG URLs used in the static GitHub Pages
@@ -20,31 +22,46 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 _FAMILY_KEYWORDS = (
-    ("qwen", ("qwen", "qwq")),
-    ("gemma", ("gemma", "codegemma")),
-    ("llama", ("llama", "codellama")),
+    ("recursive", ("recursivesi", "flint-", "_flint", "/flint", "recursive-coder", "-rlm-")),
+    ("sakana", ("sakanaai", "tinyswallow")),
     ("deepseek", ("deepseek",)),
-    ("mistral", ("mistral", "mixtral", "devstral", "ministral", "codestral")),
-    ("phi", ("phi-", "phi2", "phi3", "phi4")),
-    ("smollm", ("smollm", "smolvlm")),
+    ("nous", ("nousresearch", "hermes-", "nous-hermes")),
     ("nvidia", ("nvidia", "nemotron")),
-    ("cohere", ("cohere", "command-r", "aya-")),
-    ("zhipu", ("glm", "zhipu", "chatglm")),
-    ("moonshot", ("kimi", "moonshot")),
     ("minimax", ("minimax",)),
-    ("yi", ("/yi-", "yi-1.5", "yi-coder")),
-    ("internlm", ("internlm", "internvl")),
-    ("stepfun", ("stepfun", "step-")),
+    ("baidu", ("ernie", "paddlepaddle", "paddleocr", "baidu")),
+    ("stability", ("stablelm", "stable-code", "stabilityai")),
+    ("moonshot", ("kimi", "moonshot")),
+    ("zhipu", ("glm", "zhipu", "chatglm", "zai-org/", "thudm")),
+    ("cohere", ("cohere", "command-r", "aya-", "tiny-aya")),
+    ("mistral", ("mistral", "mixtral", "devstral", "ministral", "codestral", "pixtral")),
+    ("phi", ("phi-", "phi2", "phi3", "phi4", "bitnet")),
+    ("smollm", ("smollm", "smolvlm", "huggingfacetb/")),
+    ("yi", ("/yi-", "yi-1.5", "yi-coder", "01-ai/")),
+    ("internlm", ("internlm", "internvl", "intern-s1")),
+    ("stepfun", ("stepfun", "step-", "step3")),
     ("ibm", ("granite", "ibm-")),
+    ("liquid", ("liquidai", "lfm2", "lfm3", "/lfm-")),
+    ("allenai", ("allenai", "olmo", "olmoe", "tulu-")),
+    ("tii", ("tiiuae", "falcon3", "falcon-", "/falcon")),
+    ("lgai", ("exaone", "lgai-")),
+    ("arcee", ("arcee", "supernova-medius", "trinity-mini", "virtuoso-")),
+    ("upstage", ("upstage", "solar-")),
     ("openai", ("gpt-oss", "openai")),
     ("claude", ("claude",)),
+    ("qwen", ("qwen", "qwq")),
+    ("gemma", ("gemma", "codegemma")),
+    ("llama", ("llama", "codellama", "meta-models/", "muse-glimmer")),
 )
 
 _CANONICAL_LOGO_KEY = {
     "qwen": "qwen",
+    "qwen3": "qwen",
+    "qwen3.5": "qwen",
     "gemma": "gemma",
+    "gemma4": "gemma",
     "codegemma": "gemma",
     "llama": "llama",
+    "meta-models": "llama",
     "deepseek": "deepseek",
     "mistral": "mistral",
     "phi": "phi",
@@ -53,11 +70,22 @@ _CANONICAL_LOGO_KEY = {
     "cohere": "cohere",
     "zhipu": "zhipu",
     "moonshot": "moonshot",
+    "baidu": "baidu",
+    "stability": "stability",
+    "recursive": "recursive",
+    "sakana": "sakana",
     "minimax": "minimax",
     "yi": "yi",
     "internlm": "internlm",
     "stepfun": "stepfun",
     "ibm": "ibm",
+    "liquid": "liquid",
+    "allenai": "allenai",
+    "nous": "nous",
+    "tii": "tii",
+    "lgai": "lgai",
+    "arcee": "arcee",
+    "upstage": "upstage",
     "openai": "openai",
     "claude": "claude",
 }
@@ -78,11 +106,20 @@ _LOBE_ICON_SLUGS: Dict[str, str] = {
     "cohere": "cohere-color.svg",
     "zhipu": "zhipu-color.svg",
     "moonshot": "moonshot.svg",
+    "baidu": "baidu-color.svg",
+    "stability": "stability-color.svg",
+    "sakana": "sakana.svg",
     "minimax": "minimax-color.svg",
     "yi": "yi-color.svg",
     "internlm": "internlm-color.svg",
     "stepfun": "stepfun-color.svg",
     "ibm": "ibm.svg",
+    "liquid": "liquid.svg",
+    "nous": "nousresearch.svg",
+    "tii": "tii.svg",
+    "lgai": "lg-color.svg",
+    "arcee": "arcee-color.svg",
+    "upstage": "upstage-color.svg",
     "openai": "openai.svg",
     "claude": "claude-color.svg",
 }
@@ -91,6 +128,12 @@ EXTERNAL_LOGO_URLS: Dict[str, str] = {
     fam: f"https://unpkg.com/@lobehub/icons-static-svg@latest/icons/{slug}"
     for fam, slug in _LOBE_ICON_SLUGS.items()
 }
+EXTERNAL_LOGO_URLS["allenai"] = (
+    "https://cdn-avatars.huggingface.co/v1/production/uploads/652db071b62cf1f8463221e2/CxxwFiaomTa1MCX_B7-pT.png"
+)
+EXTERNAL_LOGO_URLS["recursive"] = (
+    "https://cdn-avatars.huggingface.co/v1/production/uploads/6a7166893cf1b834b1a7dfff/B8aWcllku8aYdub8_vi2A.png"
+)
 
 _STALE_PLACEHOLDER_PREFIXES = (
     "https://cdn.simpleicons.org/alibabacloud",

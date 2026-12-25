@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -45,25 +46,47 @@ from services.model_logos import (  # noqa: E402
 CATALOG_PATH = REPO_ROOT / "catalog" / "models.json"
 DEFAULT_LIVE_URL = "https://contextuai.github.io/vesper/models.json"
 
-VERIFIED_ORGS = (
-    "qwen",
-    "bartowski",
+VERIFIED_ORG_AUTHORS = (
+    # Trusted GGUF quantizers
     "unsloth",
+    "bartowski",
     "ggml-org",
     "lmstudio-community",
+    # Official AI Labs & Recursive Learning Orgs
+    "Qwen",
     "google",
+    "meta-models",
+    "meta-llama",
+    "deepseek-ai",
     "mistralai",
+    "openai",
+    "microsoft",
+    "nvidia",
+    "zai-org",
+    "moonshotai",
+    "stabilityai",
+    "PaddlePaddle",
+    "baidu",
+    "RecursiveSI",
+    "SakanaAI",
+    "ibm-granite",
+    "CohereLabs",
+    "CohereForAI",
+    "MiniMaxAI",
+    "HuggingFaceTB",
+    "LiquidAI",
+    "allenai",
+    "stepfun-ai",
+    "internlm",
+    "NousResearch",
+    "tiiuae",
+    "LGAI-EXAONE",
+    "arcee-ai",
+    "upstage",
+    "01-ai",
 )
 
-VERIFIED_ORG_AUTHORS = (
-    "Qwen",
-    "bartowski",
-    "unsloth",
-    "ggml-org",
-    "lmstudio-community",
-    "google",
-    "mistralai",
-)
+VERIFIED_ORGS = tuple(org.lower() for org in VERIFIED_ORG_AUTHORS)
 
 FAMILY_PROVIDERS: Dict[str, str] = {
     "qwen": "Qwen",
@@ -78,13 +101,60 @@ FAMILY_PROVIDERS: Dict[str, str] = {
     "cohere": "Cohere",
     "zhipu": "Zhipu AI",
     "moonshot": "Moonshot AI",
+    "baidu": "Baidu",
+    "stability": "Stability AI",
+    "recursive": "RecursiveSI",
+    "sakana": "Sakana AI",
     "minimax": "MiniMax",
     "yi": "01.AI",
     "internlm": "InternLM",
     "stepfun": "StepFun",
     "ibm": "IBM",
+    "liquid": "Liquid AI",
+    "allenai": "AI2",
+    "nous": "Nous Research",
+    "tii": "TII",
+    "lgai": "LG AI Research",
+    "arcee": "Arcee AI",
+    "upstage": "Upstage",
     "openai": "OpenAI",
     "claude": "Anthropic",
+}
+
+_CANONICAL_BASE_ORG_PROVIDERS: Dict[str, str] = {
+    "qwen": "Qwen",
+    "google": "Google",
+    "meta-models": "Meta",
+    "meta-llama": "Meta",
+    "deepseek-ai": "DeepSeek",
+    "mistralai": "Mistral AI",
+    "microsoft": "Microsoft",
+    "nvidia": "NVIDIA",
+    "zai-org": "Zhipu AI",
+    "thudm": "Zhipu AI",
+    "moonshotai": "Moonshot AI",
+    "baidu": "Baidu",
+    "paddlepaddle": "Baidu",
+    "stabilityai": "Stability AI",
+    "recursivesi": "RecursiveSI",
+    "sakanaai": "Sakana AI",
+    "ibm-granite": "IBM",
+    "coherelabs": "Cohere",
+    "cohereforai": "Cohere",
+    "minimaxai": "MiniMax",
+    "huggingfacetb": "HuggingFace",
+    "liquidai": "Liquid AI",
+    "allenai": "AI2",
+    "stepfun-ai": "StepFun",
+    "internlm": "InternLM",
+    "nousresearch": "Nous Research",
+    "tiiuae": "TII",
+    "lgai-exaone": "LG AI Research",
+    "arcee-ai": "Arcee AI",
+    "upstage": "Upstage",
+    "01-ai": "01.AI",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
 }
 
 _QUANTIZER_ORGS = {"unsloth", "bartowski", "ggml-org", "lmstudio-community"}
@@ -93,7 +163,27 @@ _PROVIDER_ALIASES = {
     "alibaba",
     "mistral",
     "meta ai",
+    "meta-models",
+    "meta-llama",
     "google deepmind",
+    "zai-org",
+    "thudm",
+    "zhipu",
+    "moonshotai",
+    "stabilityai",
+    "paddlepaddle",
+    "ibm-granite",
+    "coherelabs",
+    "cohereforai",
+    "huggingfacetb",
+    "liquidai",
+    "stepfun-ai",
+    "nousresearch",
+    "tiiuae",
+    "lgai-exaone",
+    "arcee-ai",
+    "01-ai",
+    "sakanaai",
 }
 
 ALLOWED_PIPELINES = {None, "", "text-generation", "image-text-to-text"}
@@ -107,37 +197,57 @@ DISALLOWED_TAGS = {
     "automatic-speech-recognition",
     "feature-extraction",
     "sentence-similarity",
+    "any-to-any",
+    "audio-text-to-text",
+    "image-text-to-video",
+    "video-text-to-text",
+    "speech-recognition",
+    "ocr",
+    "zero-shot-image-classification",
+    "text-ranking",
+    "reranker",
 }
+
+_NON_LLM_REPO_RE = re.compile(
+    r"(?:^|[-_/])(asr|tts|audio|parakeet|diarization|whisper|paddleocr|ocr|embed|embedding|reranker|music)(?:[-_/0-9.]|$)",
+    re.IGNORECASE,
+)
 
 QUANT_PREFERENCE = (
     "Q4_K_M",
     "Q4_K_XL",
     "Q4_K_L",
     "Q4_K_S",
+    "Q4_K",
     "Q5_K_M",
     "Q5_K_XL",
     "Q5_K_S",
     "Q4_0",
+    "Q4_1",
+    "MXFP4",
+    "NVFP4",
     "IQ4_XS",
     "IQ4_NL",
     "Q6_K",
     "Q6_K_XL",
     "Q8_0",
     "Q8_K_XL",
+    "TQ2_0",
+    "TQ1_0",
 )
 
 _QUANT_TOKEN_RE = re.compile(
     r"(?:^|[^a-z0-9])("
-    r"Q4_K_XL|Q4_K_M|Q4_K_L|Q4_K_S|"
+    r"Q4_K_XL|Q4_K_M|Q4_K_L|Q4_K_S|Q4_K|"
     r"Q5_K_XL|Q5_K_M|Q5_K_S|"
     r"Q6_K_XL|Q6_K|"
     r"Q8_K_XL|Q8_0|"
-    r"Q4_0|IQ4_XS|IQ4_NL|Q3_K_M|Q2_K|BF16|F16|F32"
+    r"Q4_0|Q4_1|MXFP4|NVFP4|IQ4_XS|IQ4_NL|Q3_K_M|Q2_K|TQ2_0|TQ1_0|BF16|F16|F32"
     r")(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )
 _SPLIT_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
-_BLOCKED_DIRS = {"mtp", "imatrix", "vocab", "draft"}
+_BLOCKED_DIRS = {"mtp", "imatrix", "vocab", "draft", "dflash", "eagle"}
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 FAMILY_LOGOS = EXTERNAL_LOGO_URLS
@@ -163,10 +273,12 @@ def _infer_provider(
     if isinstance(base_model, str) and "/" in base_model:
         base_org = base_model.split("/", 1)[0].strip()
         if base_org and base_org.lower() not in _QUANTIZER_ORGS:
-            return base_org
+            return _CANONICAL_BASE_ORG_PROVIDERS.get(base_org.lower(), base_org)
 
     if "/" in repo_id:
-        return repo_id.split("/", 1)[0].strip() or "Community"
+        owner = repo_id.split("/", 1)[0].strip()
+        if owner:
+            return _CANONICAL_BASE_ORG_PROVIDERS.get(owner.lower(), owner)
     return "Community"
 
 
@@ -262,7 +374,17 @@ def _is_candidate_gguf(filename: str) -> bool:
     base = filename.rsplit("/", 1)[-1].lower()
     if not base.endswith(".gguf"):
         return False
-    for blocked in ("mmproj", "imatrix", "vocab", "draft", "mtp-"):
+    for blocked in (
+        "mmproj",
+        "imatrix",
+        "vocab",
+        "draft",
+        "mtp-",
+        "dflash",
+        "eagle-",
+        "eagle2-",
+        "eagle3-",
+    ):
         if blocked in base:
             return False
     return True
@@ -416,6 +538,9 @@ def _is_eligible_llm_repo(meta: Dict[str, Any]) -> bool:
         return False
     if bool(meta.get("gated")) or bool(meta.get("private")) or bool(meta.get("disabled")):
         return False
+    repo_id = str(meta.get("id") or meta.get("modelId") or "")
+    if repo_id and _NON_LLM_REPO_RE.search(repo_id):
+        return False
     pipeline_tag = meta.get("pipeline_tag")
     if pipeline_tag not in ALLOWED_PIPELINES:
         return False
@@ -474,23 +599,39 @@ def _fetch_candidate_repos(limit: int) -> List[Dict[str, Any]]:
 
     org_limit = min(max(limit, 15), 30)
     org_succeeded = False
-    for org in VERIFIED_ORG_AUTHORS:
-        try:
-            org_items = _http_get_json(
-                "https://huggingface.co/api/models",
-                params={"author": org, "filter": "gguf", "sort": "trendingScore", "limit": org_limit},
-                timeout=15.0,
-            )
-            _merge(org_items)
-            org_succeeded = True
-        except Exception:
-            continue
+
+    def _fetch_org(org: str) -> Any:
+        return _http_get_json(
+            "https://huggingface.co/api/models",
+            params={"author": org, "filter": "gguf", "sort": "trendingScore", "limit": org_limit},
+            timeout=15.0,
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        futures = {executor.submit(_fetch_org, org): org for org in VERIFIED_ORG_AUTHORS}
+        for fut in as_completed(futures):
+            try:
+                _merge(fut.result())
+                org_succeeded = True
+            except Exception:
+                continue
 
     if not global_succeeded and not org_succeeded and global_exc is not None:
         raise global_exc
 
+    def _candidate_rank(item: Dict[str, Any]) -> Tuple[int, float, int]:
+        rid = str(item.get("id") or "")
+        owner = rid.split("/", 1)[0].lower() if "/" in rid else ""
+        fam = _infer_family(rid)
+        is_priority = 1 if (fam != "custom" or (owner and owner not in _QUANTIZER_ORGS)) else 0
+        return (
+            is_priority,
+            float(item.get("trendingScore") or 0.0),
+            int(item.get("downloads") or 0),
+        )
+
     merged = list(by_repo.values())
-    merged.sort(key=lambda item: float(item.get("trendingScore") or 0.0), reverse=True)
+    merged.sort(key=_candidate_rank, reverse=True)
     return merged
 
 
@@ -613,7 +754,12 @@ def sync_catalog(
     if live_url:
         for live_entry in _fetch_live_models(live_url):
             mid = str(live_entry["id"])
-            repo_low = str(live_entry.get("hf_repo") or "").lower()
+            repo_raw = str(live_entry.get("hf_repo") or "")
+            repo_low = repo_raw.lower()
+            if not _is_candidate_gguf(str(live_entry.get("hf_filename") or "")):
+                continue
+            if repo_raw and _NON_LLM_REPO_RE.search(repo_raw):
+                continue
             if mid in seen_ids or repo_low in seen_repos:
                 continue
             cleaned = copy.deepcopy(live_entry)
@@ -676,7 +822,7 @@ def sync_catalog(
         if size_bytes <= 0:
             continue
         size_gb = round(size_bytes / (1024 ** 3), 2)
-        if size_gb < 0.3 or size_gb > 48.0:
+        if size_gb < 0.3 or size_gb > 64.0:
             continue
 
         quant_suffix = re.sub(r"[^a-z0-9]+", "", quantization.lower())
@@ -701,6 +847,8 @@ def sync_catalog(
             or "vision" in repo_id.lower()
         )
         categories = ["general", "vision"] if supports_vision else ["general"]
+        if fam in ("recursive", "sakana") and "recursive" not in categories:
+            categories.append("recursive")
 
         logo_url = (
             get_external_logo_url(fam)

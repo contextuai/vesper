@@ -9,6 +9,7 @@ on:
     paths:
       - "catalog/models.json"
       - "backend/scripts/sync_catalog_json.py"
+      - "backend/services/model_logos.py"
       - ".github/workflows/sync-model-catalog.yml"
   workflow_dispatch:
 
@@ -41,7 +42,9 @@ jobs:
             --base catalog/models.json \
             --site-dir _site \
             --live-url "https://contextuai.github.io/vesper/models.json" \
-            --max-trending 25
+            --limit 50 \
+            --max-new 25 \
+            --max-trending 75
 
       - name: Validate generated catalog bundle
         run: |

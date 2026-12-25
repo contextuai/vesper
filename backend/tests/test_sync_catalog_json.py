@@ -545,3 +545,310 @@ def test_infer_provider_fallback_for_custom_family():
         == "RadixArk"
     )
     assert sc._infer_provider("custom", "unsloth/Unknown-Model-GGUF", {}) == "unsloth"
+
+
+def test_verified_orgs_parity_between_discovery_and_sync():
+    from services import hf_hub_discovery
+
+    discovery_set = {org.lower() for org in hf_hub_discovery.VERIFIED_QUANTIZERS}
+    sync_set = {org.lower() for org in sc.VERIFIED_ORGS}
+    sync_authors_set = {org.lower() for org in sc.VERIFIED_ORG_AUTHORS}
+    assert discovery_set == sync_set == sync_authors_set
+    # Must cover explicitly requested labs & recursive learning models
+    for required in (
+        "meta-models",
+        "recursivesi",
+        "mistralai",
+        "moonshotai",
+        "stabilityai",
+        "openai",
+        "zai-org",
+        "baidu",
+        "paddlepaddle",
+        "qwen",
+        "google",
+        "deepseek-ai",
+        "microsoft",
+        "nvidia",
+        "ibm-granite",
+        "coherelabs",
+        "minimaxai",
+        "huggingfacetb",
+        "liquidai",
+        "allenai",
+        "stepfun-ai",
+        "internlm",
+        "nousresearch",
+        "tiiuae",
+        "lgai-exaone",
+        "arcee-ai",
+        "upstage",
+        "01-ai",
+        "sakanaai",
+    ):
+        assert required in sync_set, f"Missing verified org: {required}"
+
+
+@pytest.mark.parametrize(
+    ("repo_id", "expected_family", "expected_provider"),
+    [
+        ("meta-models/Muse-Glimmer-1.5-30B-GGUF", "llama", "Meta"),
+        ("RecursiveSI/flint-int4-gguf", "recursive", "RecursiveSI"),
+        ("SakanaAI/TinySwallow-1.5B-Instruct-GGUF", "sakana", "Sakana AI"),
+        ("unsloth/ERNIE-4.5-21B-A3B-Thinking-GGUF", "baidu", "Baidu"),
+        ("PaddlePaddle/PaddleOCR-VL-1.8-GGUF", "baidu", "Baidu"),
+        ("stabilityai/stable-code-instruct-3b", "stability", "Stability AI"),
+        ("bartowski/moonshotai_Kimi-Linear-48B-A3B-Instruct-GGUF", "moonshot", "Moonshot AI"),
+        ("zai-org/glm-edge-4b-chat-gguf", "zhipu", "Zhipu AI"),
+        ("unsloth/GLM-4.7-Flash-GGUF", "zhipu", "Zhipu AI"),
+        ("unsloth/gpt-oss-20b-GGUF", "openai", "OpenAI"),
+        ("NousResearch/Hermes-3-Llama-3.1-8B-GGUF", "nous", "Nous Research"),
+        ("nvidia/Llama-3.1-Nemotron-Nano-8B-GGUF", "nvidia", "NVIDIA"),
+        ("unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF", "deepseek", "DeepSeek"),
+        ("unsloth/MiniMax-H3-GGUF", "minimax", "MiniMax"),
+        ("arcee-ai/SuperNova-Medius-GGUF", "arcee", "Arcee AI"),
+        ("LGAI-EXAONE/EXAONE-4.5-33B-GGUF", "lgai", "LG AI Research"),
+        ("tiiuae/Falcon3-7B-Instruct-GGUF", "tii", "TII"),
+        ("allenai/OLMoE-1B-7B-0125-Instruct-GGUF", "allenai", "AI2"),
+        ("LiquidAI/LFM3-1.7B-GGUF", "liquid", "Liquid AI"),
+        ("internlm/internlm3-8b-instruct-gguf", "internlm", "InternLM"),
+        ("CohereLabs/tiny-aya-global-GGUF", "cohere", "Cohere"),
+        ("ibm-granite/granite-4.2-8b-GGUF", "ibm", "IBM"),
+        ("HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF", "smollm", "HuggingFace"),
+        ("unsloth/flint-v1.1-GGUF", "recursive", "RecursiveSI"),
+        ("unsloth/MiniMax-M2.1-GGUF", "minimax", "MiniMax"),
+        ("bartowski/Yi-1.5-9B-Chat-GGUF", "yi", "01.AI"),
+    ],
+)
+def test_family_and_provider_resolution_top_labs(repo_id, expected_family, expected_provider):
+    fam = sc._infer_family(repo_id)
+    assert fam == expected_family, f"{repo_id}: expected {expected_family}, got {fam}"
+    prov = sc._infer_provider(fam, repo_id)
+    assert prov == expected_provider, f"{repo_id}: expected {expected_provider}, got {prov}"
+
+
+def test_pick_q4km_skips_speculative_draft_heads():
+    muse_siblings = [
+        {"rfilename": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "size": 1_800_000_000},
+        {"rfilename": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "size": 15_600_000_000},
+    ]
+    picked = sc._pick_q4km(muse_siblings)
+    assert picked is not None
+    assert picked["rfilename"] == "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+    assert sc._infer_quantization(picked["rfilename"]) == "Q4_K"
+
+    gpt_oss_siblings = [
+        {"rfilename": "eagle3-gpt-oss-20b-BF16.gguf", "size": 1_700_000_000},
+        {"rfilename": "eagle3-gpt-oss-20b-Q8_0.gguf", "size": 900_000_000},
+        {"rfilename": "gpt-oss-20b-MXFP4.gguf", "size": 12_100_000_000},
+    ]
+    picked_gpt = sc._pick_q4km(gpt_oss_siblings)
+    assert picked_gpt is not None
+    assert picked_gpt["rfilename"] == "gpt-oss-20b-MXFP4.gguf"
+    assert sc._infer_quantization(picked_gpt["rfilename"]) == "MXFP4"
+
+    # Also skip dflash/ and eagle/ subdirs and eagle2-/mid-name draft tokens
+    subdir_drafts = [
+        {"rfilename": "dflash/Muse-Glimmer-Q4_K_M.gguf", "size": 1_000_000_000},
+        {"rfilename": "eagle/gpt-oss-Q4_K_M.gguf", "size": 1_000_000_000},
+        {"rfilename": "model-dflash-Q4_K_M.gguf", "size": 1_000_000_000},
+        {"rfilename": "eagle2-model-Q4_K_M.gguf", "size": 1_000_000_000},
+        {"rfilename": "Model-UD-TQ1_0.gguf", "size": 5_000_000_000},
+    ]
+    picked_tq = sc._pick_q4km(subdir_drafts)
+    assert picked_tq is not None
+    assert picked_tq["rfilename"] == "Model-UD-TQ1_0.gguf"
+    assert sc._infer_quantization(picked_tq["rfilename"]) == "TQ1_0"
+
+
+def test_non_llm_modality_rejection():
+    # Audio, ASR, diarization, OCR, and video models must be rejected
+    assert sc._is_eligible_llm_repo({"id": "LiquidAI/LFM2.5-Audio-1.5B-GGUF", "pipeline_tag": None}) is False
+    assert sc._is_eligible_llm_repo({"id": "microsoft/VibeVoice-ASR-BitNet", "pipeline_tag": None}) is False
+    assert sc._is_eligible_llm_repo({"id": "nvidia/Nemotron-3-Diarization", "pipeline_tag": None}) is False
+    assert sc._is_eligible_llm_repo({"id": "PaddlePaddle/PaddleOCR-VL-1.8-GGUF", "pipeline_tag": "image-text-to-text"}) is False
+    assert sc._is_eligible_llm_repo({"id": "unsloth/MiniMax-H3-GGUF", "pipeline_tag": "image-text-to-video"}) is False
+    assert sc._is_eligible_llm_repo({"id": "org/Some-Model-GGUF", "pipeline_tag": "text-generation", "tags": ["ocr"]}) is False
+    assert sc._is_eligible_llm_repo({"id": "org/Some-Model-GGUF", "pipeline_tag": "text-generation", "tags": ["any-to-any"]}) is False
+
+    # Real text/vision LLM repos must be accepted
+    assert sc._is_eligible_llm_repo({"id": "LiquidAI/LFM3-1.7B-GGUF", "pipeline_tag": "text-generation"}) is True
+    assert sc._is_eligible_llm_repo({"id": "SakanaAI/TinySwallow-1.5B-Instruct-GGUF", "pipeline_tag": "text-generation"}) is True
+    assert sc._is_eligible_llm_repo({"id": "unsloth/MiniMax-M2.1-GGUF", "pipeline_tag": "text-generation"}) is True
+
+
+def test_live_url_evicts_speculative_drafts_and_non_llms_and_tags_sakana(tmp_path: Path, monkeypatch):
+    from services import model_logos
+
+    baseline_path = tmp_path / "models.json"
+    baseline_path.write_text(
+        json.dumps({"schema_version": 1, "updated_at": "2026-12-01T00:00:00Z", "models": []}),
+        encoding="utf-8",
+    )
+    live_url = "https://contextuai.github.io/vesper/models.json"
+    site_dir = tmp_path / "_site"
+    size_1gb = int(1.0 * (1024 ** 3))
+    sakana_sha = "c" * 64
+
+    def fake_get(url: str, params=None, headers=None, timeout=None):
+        if url == live_url:
+            return _FakeResponse(
+                200,
+                {
+                    "schema_version": 1,
+                    "models": [
+                        {
+                            "id": "stale-dflash-muse",
+                            "name": "Stale DFlash Muse",
+                            "hf_repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+                            "hf_filename": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+                            "size_gb": 1.8,
+                            "quantization": "Q4_K_M",
+                            "is_new": True,
+                        },
+                        {
+                            "id": "stale-eagle3-gpt",
+                            "name": "Stale Eagle3 GPT",
+                            "hf_repo": "unsloth/gpt-oss-20b-GGUF",
+                            "hf_filename": "eagle3-gpt-oss-20b-Q8_0.gguf",
+                            "size_gb": 0.9,
+                            "quantization": "Q8_0",
+                            "is_new": True,
+                        },
+                        {
+                            "id": "stale-audio",
+                            "name": "Stale Audio",
+                            "hf_repo": "LiquidAI/LFM2.5-Audio-1.5B-GGUF",
+                            "hf_filename": "LFM2.5-Audio-1.5B-Q4_K_M.gguf",
+                            "size_gb": 1.1,
+                            "quantization": "Q4_K_M",
+                            "is_new": True,
+                        },
+                    ],
+                },
+            )
+        if url == "https://huggingface.co/api/models":
+            author = (params or {}).get("author")
+            if author == "SakanaAI":
+                return _FakeResponse(
+                    200,
+                    [
+                        {
+                            "id": "SakanaAI/TinySwallow-1.5B-Instruct-GGUF",
+                            "pipeline_tag": "text-generation",
+                            "trendingScore": 500,
+                        }
+                    ],
+                )
+            return _FakeResponse(200, [])
+        if url == "https://huggingface.co/api/models/SakanaAI/TinySwallow-1.5B-Instruct-GGUF":
+            return _FakeResponse(
+                200,
+                {
+                    "gated": False,
+                    "pipeline_tag": "text-generation",
+                    "siblings": [
+                        {
+                            "rfilename": "TinySwallow-1.5B-Instruct-Q4_K_M.gguf",
+                            "size": size_1gb,
+                            "lfs": {"size": size_1gb, "sha256": sakana_sha},
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected HTTP GET: {url}")
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+
+    added = sc.sync_catalog(
+        limit=20,
+        max_new=5,
+        base_path=baseline_path,
+        live_url=live_url,
+        max_trending=10,
+        site_dir=site_dir,
+    )
+    assert added == 1
+
+    out = json.loads((site_dir / "models.json").read_text(encoding="utf-8"))
+    out_ids = [m["id"] for m in out["models"]]
+    assert "stale-dflash-muse" not in out_ids
+    assert "stale-eagle3-gpt" not in out_ids
+    assert "stale-audio" not in out_ids
+
+    sakana_entry = out["models"][0]
+    assert sakana_entry["family"] == "sakana"
+    assert sakana_entry["provider"] == "Sakana AI"
+    assert "recursive" in sakana_entry["categories"]
+    assert model_logos.resolve_local_logo_url(sakana_entry) == "/model-logos/sakana.svg"
+
+
+def test_gguf_inspector_quant_recognition_tq():
+    from services.gguf_inspector import infer_quantization_from_filename
+
+    assert infer_quantization_from_filename("MiniMax-M2.1-UD-TQ1_0.gguf") == "TQ1_0"
+    assert infer_quantization_from_filename("Model-TQ2_0.gguf") == "TQ2_0"
+    assert infer_quantization_from_filename("gpt-oss-20b-MXFP4.gguf") == "MXFP4"
+    assert infer_quantization_from_filename("Model-NVFP4.gguf") == "NVFP4"
+    assert infer_quantization_from_filename("Model-Q4_K.gguf") == "Q4_K"
+    assert infer_quantization_from_filename("Model-Q4_1.gguf") == "Q4_1"
+
+
+def test_curated_manifest_and_offline_catalog_and_svgs():
+    import xml.etree.ElementTree as ET
+    from services import model_catalog, model_logos
+
+    repo_root = Path(__file__).resolve().parents[2]
+    manifest_path = repo_root / "catalog" / "models.json"
+    logos_dir = repo_root / "frontend" / "public" / "model-logos"
+
+    # Every canonical local logo path must exist as a valid non-empty SVG file
+    for key, rel_path in model_logos.LOCAL_LOGO_PATHS.items():
+        svg_path = logos_dir / Path(rel_path).name
+        assert svg_path.is_file(), f"Missing SVG for family {key}: {svg_path}"
+        raw = svg_path.read_text(encoding="utf-8")
+        assert "<svg" in raw and len(raw) > 50
+        ET.fromstring(raw)
+
+    # Validate catalog/models.json
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    models = manifest["models"]
+    ids = [m["id"] for m in models]
+    assert len(ids) == len(set(ids)), "Duplicate IDs in catalog/models.json"
+
+    providers = set()
+    for m in models:
+        for field in ("id", "name", "family", "provider", "hf_repo", "hf_filename"):
+            assert m.get(field), f"Missing {field} in {m.get('id')}"
+        assert float(m["size_gb"]) > 0
+        assert sc._SHA256_RE.fullmatch(m["sha256"]), f"Invalid sha256 in {m['id']}"
+        assert model_logos.resolve_local_logo_url(m), f"Missing local logo for {m['id']}"
+        fn_low = m["hf_filename"].lower()
+        assert "dflash" not in fn_low and "eagle" not in fn_low, f"Draft head in manifest: {m['hf_filename']}"
+        assert "minimax-h3" not in m["hf_repo"].lower(), f"Non-LLM MiniMax-H3 repo in manifest: {m['hf_repo']}"
+        assert not sc._NON_LLM_REPO_RE.search(m["hf_repo"]), f"Non-LLM repo in manifest: {m['hf_repo']}"
+        providers.add(m["provider"])
+
+    assert len(providers) >= 22, f"Expected >=22 providers in catalog/models.json, got {len(providers)}: {sorted(providers)}"
+    assert "RecursiveSI" in providers
+    assert "Meta" in providers
+    assert any(m["hf_repo"] == "meta-models/Muse-Glimmer-1.5-30B-GGUF" for m in models)
+    assert any("recursive" in m["categories"] for m in models)
+    assert any("sakana-tinyswallow-1.5b" in m["id"].lower() for m in models)
+    assert any("minimax-m2.1" in m["id"].lower() for m in models)
+
+    # Validate offline LOCAL_MODEL_CATALOG
+    offline_ids = [m["id"] for m in model_catalog.LOCAL_MODEL_CATALOG]
+    assert len(offline_ids) == len(set(offline_ids)), "Duplicate IDs in LOCAL_MODEL_CATALOG"
+    offline_providers = {m["provider"] for m in model_catalog.LOCAL_MODEL_CATALOG}
+    assert len(offline_providers) >= 22
+    assert "recursive" in model_catalog.MODEL_CATEGORIES
+    for m in model_catalog.LOCAL_MODEL_CATALOG:
+        assert model_logos.resolve_local_logo_url(m), f"Missing local logo for offline model {m['id']}"
+        fn_low = str(m.get("hf_filename") or "").lower()
+        repo_str = str(m.get("hf_repo") or "")
+        assert "dflash" not in fn_low and "eagle" not in fn_low, f"Draft head in offline catalog: {fn_low}"
+        assert "minimax-h3" not in repo_str.lower(), f"Non-LLM MiniMax-H3 repo in offline catalog: {repo_str}"
+        assert not sc._NON_LLM_REPO_RE.search(repo_str), f"Non-LLM repo in offline catalog: {repo_str}"
+    assert any("sakana-tinyswallow-1.5b" in mid.lower() for mid in offline_ids)
+    assert any("minimax-m2.1" in mid.lower() for mid in offline_ids)

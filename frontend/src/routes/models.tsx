@@ -71,6 +71,7 @@ import { CloudProvidersTab } from "@/components/cloud-providers/cloud-providers-
 const CATEGORY_ICONS: Record<string, React.ElementType> = {
   general: MessageSquare,
   reasoning: Brain,
+  recursive: RefreshCw,
   coding: Code,
   creative: Palette,
   multilingual: Globe,
@@ -110,12 +111,58 @@ const PROVIDER_ALIASES: Record<string, string> = {
   qwen: "Qwen",
   mistral: "Mistral AI",
   "mistral ai": "Mistral AI",
+  mistralai: "Mistral AI",
   meta: "Meta",
   "meta ai": "Meta",
+  "meta-models": "Meta",
+  "meta-llama": "Meta",
   google: "Google",
   "google deepmind": "Google",
   microsoft: "Microsoft",
   deepseek: "DeepSeek",
+  "deepseek-ai": "DeepSeek",
+  openai: "OpenAI",
+  nvidia: "NVIDIA",
+  "zai-org": "Zhipu AI",
+  thudm: "Zhipu AI",
+  zhipu: "Zhipu AI",
+  "zhipu ai": "Zhipu AI",
+  moonshotai: "Moonshot AI",
+  "moonshot ai": "Moonshot AI",
+  baidu: "Baidu",
+  paddlepaddle: "Baidu",
+  stabilityai: "Stability AI",
+  "stability ai": "Stability AI",
+  recursivesi: "RecursiveSI",
+  sakanaai: "Sakana AI",
+  sakana: "Sakana AI",
+  "ibm-granite": "IBM",
+  ibm: "IBM",
+  coherelabs: "Cohere",
+  cohereforai: "Cohere",
+  cohere: "Cohere",
+  minimaxai: "MiniMax",
+  minimax: "MiniMax",
+  huggingfacetb: "HuggingFace",
+  huggingface: "HuggingFace",
+  liquidai: "Liquid AI",
+  "liquid ai": "Liquid AI",
+  allenai: "AI2",
+  ai2: "AI2",
+  "stepfun-ai": "StepFun",
+  stepfun: "StepFun",
+  internlm: "InternLM",
+  nousresearch: "Nous Research",
+  "nous research": "Nous Research",
+  tiiuae: "TII",
+  tii: "TII",
+  "lgai-exaone": "LG AI Research",
+  "lg ai research": "LG AI Research",
+  "arcee-ai": "Arcee AI",
+  "arcee ai": "Arcee AI",
+  upstage: "Upstage",
+  "01-ai": "01.AI",
+  "01.ai": "01.AI",
 };
 
 function normalizeProviderLabel(provider?: string): string {
@@ -148,20 +195,38 @@ function RamIndicator({ required, systemRam }: { required: number; systemRam: nu
 
 const FAMILY_BADGE_COLORS: Record<string, { bg: string; text: string; abbr: string }> = {
   gemma: { bg: "bg-blue-500/15", text: "text-blue-600 dark:text-blue-400", abbr: "G" },
+  gemma4: { bg: "bg-blue-500/15", text: "text-blue-600 dark:text-blue-400", abbr: "G4" },
   codegemma: { bg: "bg-blue-500/15", text: "text-blue-600 dark:text-blue-400", abbr: "CG" },
   llama: { bg: "bg-sky-500/15", text: "text-sky-600 dark:text-sky-400", abbr: "L" },
   qwen: { bg: "bg-orange-500/15", text: "text-orange-600 dark:text-orange-400", abbr: "Q" },
+  qwen3: { bg: "bg-orange-500/15", text: "text-orange-600 dark:text-orange-400", abbr: "Q3" },
+  "qwen3.5": { bg: "bg-orange-500/15", text: "text-orange-600 dark:text-orange-400", abbr: "Q3" },
   deepseek: { bg: "bg-indigo-500/15", text: "text-indigo-600 dark:text-indigo-400", abbr: "DS" },
   mistral: { bg: "bg-amber-500/15", text: "text-amber-600 dark:text-amber-400", abbr: "M" },
   phi: { bg: "bg-cyan-500/15", text: "text-cyan-600 dark:text-cyan-400", abbr: "Φ" },
   smollm: { bg: "bg-yellow-500/15", text: "text-yellow-600 dark:text-yellow-400", abbr: "S" },
+  baidu: { bg: "bg-blue-500/15", text: "text-blue-600 dark:text-blue-400", abbr: "ER" },
+  stability: { bg: "bg-violet-500/15", text: "text-violet-600 dark:text-violet-400", abbr: "ST" },
+  recursive: { bg: "bg-indigo-500/15", text: "text-indigo-600 dark:text-indigo-400", abbr: "RS" },
+  sakana: { bg: "bg-rose-500/15", text: "text-rose-600 dark:text-rose-400", abbr: "SK" },
+  liquid: { bg: "bg-neutral-500/15", text: "text-neutral-700 dark:text-neutral-300", abbr: "LF" },
+  allenai: { bg: "bg-pink-500/15", text: "text-pink-600 dark:text-pink-400", abbr: "AI2" },
+  nous: { bg: "bg-neutral-500/15", text: "text-neutral-700 dark:text-neutral-300", abbr: "NH" },
+  tii: { bg: "bg-teal-500/15", text: "text-teal-600 dark:text-teal-400", abbr: "F3" },
+  lgai: { bg: "bg-rose-500/15", text: "text-rose-600 dark:text-rose-400", abbr: "EX" },
+  arcee: { bg: "bg-purple-500/15", text: "text-purple-600 dark:text-purple-400", abbr: "AR" },
+  upstage: { bg: "bg-indigo-500/15", text: "text-indigo-600 dark:text-indigo-400", abbr: "UP" },
 };
 
 const LOCAL_FAMILY_LOGOS: Record<string, string> = {
   qwen: "/model-logos/qwen.svg",
+  qwen3: "/model-logos/qwen.svg",
+  "qwen3.5": "/model-logos/qwen.svg",
   gemma: "/model-logos/gemma.svg",
+  gemma4: "/model-logos/gemma.svg",
   codegemma: "/model-logos/gemma.svg",
   llama: "/model-logos/llama.svg",
+  "meta-models": "/model-logos/llama.svg",
   deepseek: "/model-logos/deepseek.svg",
   mistral: "/model-logos/mistral.svg",
   phi: "/model-logos/phi.svg",
@@ -170,11 +235,22 @@ const LOCAL_FAMILY_LOGOS: Record<string, string> = {
   cohere: "/model-logos/cohere.svg",
   zhipu: "/model-logos/zhipu.svg",
   moonshot: "/model-logos/moonshot.svg",
+  baidu: "/model-logos/baidu.svg",
+  stability: "/model-logos/stability.svg",
+  recursive: "/model-logos/recursive.svg",
+  sakana: "/model-logos/sakana.svg",
   minimax: "/model-logos/minimax.svg",
   yi: "/model-logos/yi.svg",
   internlm: "/model-logos/internlm.svg",
   stepfun: "/model-logos/stepfun.svg",
   ibm: "/model-logos/ibm.svg",
+  liquid: "/model-logos/liquid.svg",
+  allenai: "/model-logos/allenai.svg",
+  nous: "/model-logos/nous.svg",
+  tii: "/model-logos/tii.svg",
+  lgai: "/model-logos/lgai.svg",
+  arcee: "/model-logos/arcee.svg",
+  upstage: "/model-logos/upstage.svg",
   openai: "/model-logos/openai.svg",
   claude: "/model-logos/claude.svg",
 };
@@ -185,16 +261,33 @@ function resolveUiLogoSrc(model: Pick<CatalogModel, "name" | "family" | "logo_ur
     return LOCAL_FAMILY_LOGOS[fam];
   }
   const lowerName = (model.name || "").toLowerCase();
+  if (lowerName.includes("recursivesi") || lowerName.includes("flint")) return LOCAL_FAMILY_LOGOS.recursive;
+  if (lowerName.includes("tinyswallow") || lowerName.includes("sakana")) return LOCAL_FAMILY_LOGOS.sakana;
+  if (lowerName.includes("deepseek")) return LOCAL_FAMILY_LOGOS.deepseek;
+  if (lowerName.includes("hermes") || lowerName.includes("nousresearch")) return LOCAL_FAMILY_LOGOS.nous;
+  if (lowerName.includes("nemotron")) return LOCAL_FAMILY_LOGOS.nvidia;
+  if (lowerName.includes("ernie") || lowerName.includes("paddle")) return LOCAL_FAMILY_LOGOS.baidu;
+  if (lowerName.includes("stablelm") || lowerName.includes("stable-code") || lowerName.includes("stable code")) return LOCAL_FAMILY_LOGOS.stability;
+  if (lowerName.includes("kimi")) return LOCAL_FAMILY_LOGOS.moonshot;
+  if (lowerName.includes("glm")) return LOCAL_FAMILY_LOGOS.zhipu;
+  if (lowerName.includes("aya") || lowerName.includes("cohere")) return LOCAL_FAMILY_LOGOS.cohere;
+  if (lowerName.includes("minimax")) return LOCAL_FAMILY_LOGOS.minimax;
+  if (lowerName.includes("lfm") || lowerName.includes("liquid")) return LOCAL_FAMILY_LOGOS.liquid;
+  if (lowerName.includes("olmo")) return LOCAL_FAMILY_LOGOS.allenai;
+  if (lowerName.includes("falcon")) return LOCAL_FAMILY_LOGOS.tii;
+  if (lowerName.includes("exaone")) return LOCAL_FAMILY_LOGOS.lgai;
+  if (lowerName.includes("arcee") || lowerName.includes("supernova")) return LOCAL_FAMILY_LOGOS.arcee;
+  if (lowerName.includes("solar") || lowerName.includes("upstage")) return LOCAL_FAMILY_LOGOS.upstage;
+  if (lowerName.includes("granite")) return LOCAL_FAMILY_LOGOS.ibm;
+  if (lowerName.includes("internlm")) return LOCAL_FAMILY_LOGOS.internlm;
+  if (lowerName.includes("stepfun")) return LOCAL_FAMILY_LOGOS.stepfun;
+  if (lowerName.includes("smollm")) return LOCAL_FAMILY_LOGOS.smollm;
+  if (lowerName.includes("gpt-oss")) return LOCAL_FAMILY_LOGOS.openai;
   if (lowerName.includes("qwen") || lowerName.includes("qwq")) return LOCAL_FAMILY_LOGOS.qwen;
   if (lowerName.includes("gemma")) return LOCAL_FAMILY_LOGOS.gemma;
-  if (lowerName.includes("llama")) return LOCAL_FAMILY_LOGOS.llama;
-  if (lowerName.includes("deepseek")) return LOCAL_FAMILY_LOGOS.deepseek;
-  if (lowerName.includes("mistral") || lowerName.includes("mixtral") || lowerName.includes("devstral")) return LOCAL_FAMILY_LOGOS.mistral;
+  if (lowerName.includes("llama") || lowerName.includes("muse glimmer") || lowerName.includes("muse-glimmer")) return LOCAL_FAMILY_LOGOS.llama;
+  if (lowerName.includes("mistral") || lowerName.includes("mixtral") || lowerName.includes("devstral") || lowerName.includes("ministral")) return LOCAL_FAMILY_LOGOS.mistral;
   if (lowerName.includes("phi-") || lowerName.includes("phi4")) return LOCAL_FAMILY_LOGOS.phi;
-  if (lowerName.includes("nemotron")) return LOCAL_FAMILY_LOGOS.nvidia;
-  if (lowerName.includes("glm")) return LOCAL_FAMILY_LOGOS.zhipu;
-  if (lowerName.includes("kimi")) return LOCAL_FAMILY_LOGOS.moonshot;
-  if (lowerName.includes("granite")) return LOCAL_FAMILY_LOGOS.ibm;
   return model.logo_url || null;
 }
 
@@ -1695,6 +1788,7 @@ export default function ModelsPage() {
     { id: null, label: "All" },
     { id: "general", label: "General" },
     { id: "reasoning", label: "Reasoning" },
+    { id: "recursive", label: "Recursive" },
     { id: "coding", label: "Coding" },
     { id: "creative", label: "Creative" },
     { id: "multilingual", label: "Multilingual" },
