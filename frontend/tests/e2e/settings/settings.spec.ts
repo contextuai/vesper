@@ -44,7 +44,7 @@ test.describe("CRUD via UI", () => {
   test("DC-SETTINGS-02: ai providers tab shows 6 providers", async ({ page }) => {
     const providerNames = ["Local AI (Built-in)", "Anthropic Claude", "OpenAI", "Google Gemini", "AWS Bedrock", "Ollama"];
     for (const name of providerNames) {
-      await expect(page.locator(`text=${name}`).first()).toBeVisible();
+      await expect(page.getByText(name, { exact: true }).first()).toBeVisible();
     }
   });
 
