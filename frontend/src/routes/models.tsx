@@ -134,6 +134,8 @@ const PROVIDER_ALIASES: Record<string, string> = {
   stabilityai: "Stability AI",
   "stability ai": "Stability AI",
   recursivesi: "RecursiveSI",
+  sakanaai: "Sakana AI",
+  sakana: "Sakana AI",
   "ibm-granite": "IBM",
   ibm: "IBM",
   coherelabs: "Cohere",
@@ -206,6 +208,7 @@ const FAMILY_BADGE_COLORS: Record<string, { bg: string; text: string; abbr: stri
   baidu: { bg: "bg-blue-500/15", text: "text-blue-600 dark:text-blue-400", abbr: "ER" },
   stability: { bg: "bg-violet-500/15", text: "text-violet-600 dark:text-violet-400", abbr: "ST" },
   recursive: { bg: "bg-indigo-500/15", text: "text-indigo-600 dark:text-indigo-400", abbr: "RS" },
+  sakana: { bg: "bg-rose-500/15", text: "text-rose-600 dark:text-rose-400", abbr: "SK" },
   liquid: { bg: "bg-neutral-500/15", text: "text-neutral-700 dark:text-neutral-300", abbr: "LF" },
   allenai: { bg: "bg-pink-500/15", text: "text-pink-600 dark:text-pink-400", abbr: "AI2" },
   nous: { bg: "bg-neutral-500/15", text: "text-neutral-700 dark:text-neutral-300", abbr: "NH" },
@@ -235,6 +238,7 @@ const LOCAL_FAMILY_LOGOS: Record<string, string> = {
   baidu: "/model-logos/baidu.svg",
   stability: "/model-logos/stability.svg",
   recursive: "/model-logos/recursive.svg",
+  sakana: "/model-logos/sakana.svg",
   minimax: "/model-logos/minimax.svg",
   yi: "/model-logos/yi.svg",
   internlm: "/model-logos/internlm.svg",
@@ -258,6 +262,7 @@ function resolveUiLogoSrc(model: Pick<CatalogModel, "name" | "family" | "logo_ur
   }
   const lowerName = (model.name || "").toLowerCase();
   if (lowerName.includes("recursivesi") || lowerName.includes("flint")) return LOCAL_FAMILY_LOGOS.recursive;
+  if (lowerName.includes("tinyswallow") || lowerName.includes("sakana")) return LOCAL_FAMILY_LOGOS.sakana;
   if (lowerName.includes("deepseek")) return LOCAL_FAMILY_LOGOS.deepseek;
   if (lowerName.includes("hermes") || lowerName.includes("nousresearch")) return LOCAL_FAMILY_LOGOS.nous;
   if (lowerName.includes("nemotron")) return LOCAL_FAMILY_LOGOS.nvidia;

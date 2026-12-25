@@ -68,6 +68,7 @@ VERIFIED_ORG_AUTHORS = (
     "PaddlePaddle",
     "baidu",
     "RecursiveSI",
+    "SakanaAI",
     "ibm-granite",
     "CohereLabs",
     "CohereForAI",
@@ -103,6 +104,7 @@ FAMILY_PROVIDERS: Dict[str, str] = {
     "baidu": "Baidu",
     "stability": "Stability AI",
     "recursive": "RecursiveSI",
+    "sakana": "Sakana AI",
     "minimax": "MiniMax",
     "yi": "01.AI",
     "internlm": "InternLM",
@@ -135,6 +137,7 @@ _CANONICAL_BASE_ORG_PROVIDERS: Dict[str, str] = {
     "paddlepaddle": "Baidu",
     "stabilityai": "Stability AI",
     "recursivesi": "RecursiveSI",
+    "sakanaai": "Sakana AI",
     "ibm-granite": "IBM",
     "coherelabs": "Cohere",
     "cohereforai": "Cohere",
@@ -180,6 +183,7 @@ _PROVIDER_ALIASES = {
     "lgai-exaone",
     "arcee-ai",
     "01-ai",
+    "sakanaai",
 }
 
 ALLOWED_PIPELINES = {None, "", "text-generation", "image-text-to-text"}
@@ -193,7 +197,21 @@ DISALLOWED_TAGS = {
     "automatic-speech-recognition",
     "feature-extraction",
     "sentence-similarity",
+    "any-to-any",
+    "audio-text-to-text",
+    "image-text-to-video",
+    "video-text-to-text",
+    "speech-recognition",
+    "ocr",
+    "zero-shot-image-classification",
+    "text-ranking",
+    "reranker",
 }
+
+_NON_LLM_REPO_RE = re.compile(
+    r"(?:^|[-_/])(asr|tts|audio|parakeet|diarization|whisper|paddleocr|ocr|embed|embedding|reranker|music)(?:[-_/0-9.]|$)",
+    re.IGNORECASE,
+)
 
 QUANT_PREFERENCE = (
     "Q4_K_M",
@@ -214,6 +232,8 @@ QUANT_PREFERENCE = (
     "Q6_K_XL",
     "Q8_0",
     "Q8_K_XL",
+    "TQ2_0",
+    "TQ1_0",
 )
 
 _QUANT_TOKEN_RE = re.compile(
@@ -222,12 +242,12 @@ _QUANT_TOKEN_RE = re.compile(
     r"Q5_K_XL|Q5_K_M|Q5_K_S|"
     r"Q6_K_XL|Q6_K|"
     r"Q8_K_XL|Q8_0|"
-    r"Q4_0|Q4_1|MXFP4|NVFP4|IQ4_XS|IQ4_NL|Q3_K_M|Q2_K|BF16|F16|F32"
+    r"Q4_0|Q4_1|MXFP4|NVFP4|IQ4_XS|IQ4_NL|Q3_K_M|Q2_K|TQ2_0|TQ1_0|BF16|F16|F32"
     r")(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )
 _SPLIT_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
-_BLOCKED_DIRS = {"mtp", "imatrix", "vocab", "draft"}
+_BLOCKED_DIRS = {"mtp", "imatrix", "vocab", "draft", "dflash", "eagle"}
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 FAMILY_LOGOS = EXTERNAL_LOGO_URLS
@@ -354,9 +374,17 @@ def _is_candidate_gguf(filename: str) -> bool:
     base = filename.rsplit("/", 1)[-1].lower()
     if not base.endswith(".gguf"):
         return False
-    if base.startswith(("dflash-", "eagle3-")):
-        return False
-    for blocked in ("mmproj", "imatrix", "vocab", "draft", "mtp-"):
+    for blocked in (
+        "mmproj",
+        "imatrix",
+        "vocab",
+        "draft",
+        "mtp-",
+        "dflash",
+        "eagle-",
+        "eagle2-",
+        "eagle3-",
+    ):
         if blocked in base:
             return False
     return True
@@ -509,6 +537,9 @@ def _is_eligible_llm_repo(meta: Dict[str, Any]) -> bool:
     if not isinstance(meta, dict):
         return False
     if bool(meta.get("gated")) or bool(meta.get("private")) or bool(meta.get("disabled")):
+        return False
+    repo_id = str(meta.get("id") or meta.get("modelId") or "")
+    if repo_id and _NON_LLM_REPO_RE.search(repo_id):
         return False
     pipeline_tag = meta.get("pipeline_tag")
     if pipeline_tag not in ALLOWED_PIPELINES:
@@ -723,7 +754,12 @@ def sync_catalog(
     if live_url:
         for live_entry in _fetch_live_models(live_url):
             mid = str(live_entry["id"])
-            repo_low = str(live_entry.get("hf_repo") or "").lower()
+            repo_raw = str(live_entry.get("hf_repo") or "")
+            repo_low = repo_raw.lower()
+            if not _is_candidate_gguf(str(live_entry.get("hf_filename") or "")):
+                continue
+            if repo_raw and _NON_LLM_REPO_RE.search(repo_raw):
+                continue
             if mid in seen_ids or repo_low in seen_repos:
                 continue
             cleaned = copy.deepcopy(live_entry)
@@ -811,7 +847,7 @@ def sync_catalog(
             or "vision" in repo_id.lower()
         )
         categories = ["general", "vision"] if supports_vision else ["general"]
-        if fam == "recursive" and "recursive" not in categories:
+        if fam in ("recursive", "sakana") and "recursive" not in categories:
             categories.append("recursive")
 
         logo_url = (

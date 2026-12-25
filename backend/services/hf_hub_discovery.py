@@ -55,6 +55,7 @@ VERIFIED_QUANTIZERS = (
     "PaddlePaddle",
     "baidu",
     "RecursiveSI",
+    "SakanaAI",
     "ibm-granite",
     "CohereLabs",
     "CohereForAI",
@@ -118,12 +119,14 @@ _QUANT_PREFERENCE = {
     "IQ4_XS": 70,
     "Q3_K_M": 60,
     "Q2_K": 40,
+    "TQ2_0": 38,
+    "TQ1_0": 35,
     "F16": 30,
     "BF16": 30,
 }
 
 _SHARD_FILE_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
-_AUX_DIRS = {"mtp", "imatrix", "vocab", "draft"}
+_AUX_DIRS = {"mtp", "imatrix", "vocab", "draft", "dflash", "eagle"}
 
 
 def normalize_hf_repo_id(raw: str) -> str:
@@ -312,9 +315,19 @@ async def list_hf_repo_gguf_files(
         if any(p.lower() in _AUX_DIRS for p in parts[:-1]):
             return True
         base = parts[-1].lower()
-        if base.startswith(("dflash-", "eagle3-")):
-            return True
-        return any(tok in base for tok in ("imatrix", "vocab", "draft", "mtp-"))
+        return any(
+            tok in base
+            for tok in (
+                "imatrix",
+                "vocab",
+                "draft",
+                "mtp-",
+                "dflash",
+                "eagle-",
+                "eagle2-",
+                "eagle3-",
+            )
+        )
 
     # Pre-compute combined byte sizes across all shards in each sharded GGUF group
     shard_group_totals: Dict[tuple[str, int], int] = {}

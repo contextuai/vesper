@@ -2,12 +2,12 @@
 Shared model family & official logo resolution for Vesper.
 
 Provides:
-- ``infer_model_family(text)`` covering 28+ open-weight model families
+- ``infer_model_family(text)`` covering 29+ open-weight model families
   (Qwen, Gemma/CodeGemma, Llama/meta-models, DeepSeek, Mistral, Phi, SmolLM,
   NVIDIA, Cohere, Zhipu/GLM, Moonshot/Kimi, Baidu/ERNIE, Stability AI,
-  RecursiveSI/recursive learning, MiniMax, Yi/01.AI, InternLM, StepFun,
-  IBM Granite, Liquid AI, AI2/OLMo, Nous Research, TII/Falcon, LG EXAONE,
-  Arcee AI, Upstage/Solar, OpenAI OSS, Claude).
+  RecursiveSI/recursive learning, Sakana AI, MiniMax, Yi/01.AI, InternLM,
+  StepFun, IBM Granite, Liquid AI, AI2/OLMo, Nous Research, TII/Falcon,
+  LG EXAONE, Arcee AI, Upstage/Solar, OpenAI OSS, Claude).
 - ``LOCAL_LOGO_PATHS``: offline-bundled ``/model-logos/<key>.svg`` assets
   under ``frontend/public/model-logos/``.
 - ``EXTERNAL_LOGO_URLS``: CDN SVG URLs used in the static GitHub Pages
@@ -23,6 +23,7 @@ from typing import Any, Dict, Optional
 
 _FAMILY_KEYWORDS = (
     ("recursive", ("recursivesi", "flint-", "_flint", "/flint", "recursive-coder", "-rlm-")),
+    ("sakana", ("sakanaai", "tinyswallow")),
     ("deepseek", ("deepseek",)),
     ("nous", ("nousresearch", "hermes-", "nous-hermes")),
     ("nvidia", ("nvidia", "nemotron")),
@@ -72,6 +73,7 @@ _CANONICAL_LOGO_KEY = {
     "baidu": "baidu",
     "stability": "stability",
     "recursive": "recursive",
+    "sakana": "sakana",
     "minimax": "minimax",
     "yi": "yi",
     "internlm": "internlm",
@@ -106,6 +108,7 @@ _LOBE_ICON_SLUGS: Dict[str, str] = {
     "moonshot": "moonshot.svg",
     "baidu": "baidu-color.svg",
     "stability": "stability-color.svg",
+    "sakana": "sakana.svg",
     "minimax": "minimax-color.svg",
     "yi": "yi-color.svg",
     "internlm": "internlm-color.svg",
