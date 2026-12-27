@@ -167,6 +167,152 @@ def _resolve_weight_footprint(model_entry: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_CLOUD_PREFIXES = ("anthropic", "openai", "google", "bedrock", "openai_compat")
+
+
+def assess_coding_readiness(
+    model_entry: Dict[str, Any],
+    fit: Optional[Dict[str, Any]] = None,
+    hardware_profile: Optional[Dict[str, Any]] = None,
+    *,
+    is_cloud: Optional[bool] = None,
+    airplane_lock: bool = False,
+) -> Dict[str, Any]:
+    """Assess whether ``model_entry`` is optimal, caution, or not recommended for coding."""
+    model_id = str(model_entry.get("id") or model_entry.get("model_id") or "").strip().lower()
+    meta = model_entry.get("model_metadata") if isinstance(model_entry.get("model_metadata"), dict) else {}
+    provider_type = str(meta.get("provider_type") or model_entry.get("provider_type") or "").strip().lower()
+
+    prefix_provider: Optional[str] = None
+    for prefix in _CLOUD_PREFIXES:
+        if model_id.startswith(f"{prefix}:"):
+            prefix_provider = prefix
+            break
+
+    provider = prefix_provider or provider_type
+    resolved_is_cloud = (
+        bool(is_cloud)
+        if is_cloud is not None
+        else bool(prefix_provider or provider_type in (*_CLOUD_PREFIXES, "cloud"))
+    )
+
+    if resolved_is_cloud:
+        raw_tools = model_entry.get("supports_tools")
+        if airplane_lock:
+            return {
+                "tier": "not_recommended",
+                "label": "Blocked (Airplane Lock)",
+                "reasons": ["Remote cloud model is blocked while Airplane Lock is enabled."],
+                "recommended_n_ctx": None,
+                "supports_tools": (
+                    raw_tools
+                    if isinstance(raw_tools, bool)
+                    else (True if provider in ("anthropic", "openai", "google", "bedrock") else None)
+                ),
+                "is_cloud": True,
+            }
+        if provider in ("anthropic", "openai", "google", "bedrock"):
+            return {
+                "tier": "optimal",
+                "label": "Optimal for Coding",
+                "reasons": [f"Cloud {provider} model supports tool calling and large coding contexts."],
+                "recommended_n_ctx": model_entry.get("context_window") or 128000,
+                "supports_tools": True if raw_tools is None else bool(raw_tools),
+                "is_cloud": True,
+            }
+        if provider == "openai_compat":
+            return {
+                "tier": "caution",
+                "label": "Caution for Coding",
+                "reasons": [
+                    "OpenAI-compatible endpoint context window and tool-calling support depend on the server."
+                ],
+                "recommended_n_ctx": model_entry.get("context_window"),
+                "supports_tools": raw_tools if isinstance(raw_tools, bool) else None,
+                "is_cloud": True,
+            }
+        return {
+            "tier": "caution",
+            "label": "Caution for Coding",
+            "reasons": ["Cloud provider coding capabilities could not be verified."],
+            "recommended_n_ctx": model_entry.get("context_window"),
+            "supports_tools": raw_tools if isinstance(raw_tools, bool) else None,
+            "is_cloud": True,
+        }
+
+    resolved_fit = fit if fit is not None else classify_model_fit(model_entry, hardware_profile)
+    verdict = str(resolved_fit.get("verdict") or "")
+    rec_ctx = int(resolved_fit.get("recommended_n_ctx") or 0)
+    est_tps = float(resolved_fit.get("estimated_tps") or 0.0)
+    raw_tools = model_entry.get("supports_tools")
+    supports_tools: Optional[bool] = raw_tools if isinstance(raw_tools, bool) else None
+
+    param_count = 0.0
+    raw_param_count = model_entry.get("parameter_count")
+    if raw_param_count is not None:
+        try:
+            param_count = float(raw_param_count)
+        except (TypeError, ValueError):
+            param_count = 0.0
+
+    categories = [str(c).strip().lower() for c in (model_entry.get("categories") or [])]
+    has_coding_category = any(c in ("coding", "reasoning") for c in categories)
+
+    blocking_reasons: List[str] = []
+    if verdict == "wont_fit":
+        blocking_reasons.append("Model does not fit in available system memory.")
+    if supports_tools is False:
+        blocking_reasons.append("Model does not support tool calling.")
+    if rec_ctx < 8192:
+        blocking_reasons.append(f"Recommended context ({rec_ctx:,} tokens) is below 8,192.")
+    if 0 < param_count < 3.0:
+        blocking_reasons.append(f"Parameter count ({param_count:g}B) is below 3B minimum for coding agents.")
+    if est_tps < 5:
+        blocking_reasons.append(f"Estimated speed ({est_tps:g} tok/s) is below 5 tok/s.")
+
+    if blocking_reasons:
+        return {
+            "tier": "not_recommended",
+            "label": "Not Recommended for Coding",
+            "reasons": blocking_reasons,
+            "recommended_n_ctx": rec_ctx,
+            "supports_tools": supports_tools,
+            "is_cloud": False,
+        }
+
+    is_fast_or_gpu = verdict == "fits_gpu" or est_tps >= 15
+    if is_fast_or_gpu and rec_ctx >= 16384 and supports_tools is True and (param_count >= 7.0 or has_coding_category):
+        return {
+            "tier": "optimal",
+            "label": "Optimal for Coding",
+            "reasons": [
+                f"Supports tool calling with {rec_ctx:,}-token context at ~{est_tps:g} tok/s."
+            ],
+            "recommended_n_ctx": rec_ctx,
+            "supports_tools": supports_tools,
+            "is_cloud": False,
+        }
+
+    caution_reasons: List[str] = []
+    if not is_fast_or_gpu:
+        caution_reasons.append(f"Runs at ~{est_tps:g} tok/s without full GPU fit.")
+    if rec_ctx < 16384:
+        caution_reasons.append(f"Recommended context ({rec_ctx:,} tokens) is below 16,384.")
+    if supports_tools is not True:
+        caution_reasons.append("Tool-calling support is unconfirmed.")
+    if not (param_count >= 7.0 or has_coding_category):
+        caution_reasons.append("Smaller general-purpose model may struggle with multi-file edits.")
+
+    return {
+        "tier": "caution",
+        "label": "Caution for Coding",
+        "reasons": caution_reasons or ["Meets baseline coding requirements with caveats."],
+        "recommended_n_ctx": rec_ctx,
+        "supports_tools": supports_tools,
+        "is_cloud": False,
+    }
+
+
 def classify_model_fit(
     model_entry: Dict[str, Any],
     hardware_profile: Optional[Dict[str, Any]] = None,
@@ -215,7 +361,7 @@ def classify_model_fit(
         raw_tps = (est_bw_gbs / max(effective_active_gb, 0.4)) * 0.55
         est_tps = int(max(12, min(180, round(raw_tps))))
         gpu_label = "Unified Memory" if unified_memory else f"{gpu_vram_gb:.0f}GB VRAM"
-        return {
+        result = {
             "verdict": "fits_gpu",
             "badge_label": f"Runs Fast in GPU (~{est_tps} tok/s)",
             "estimated_tps": est_tps,
@@ -237,12 +383,16 @@ def classify_model_fit(
                 "recommended_moe_cache_cpu_share": None,
             },
         }
+        result["coding_readiness"] = assess_coding_readiness(
+            model_entry, fit=result, hardware_profile=hw, is_cloud=False
+        )
+        return result
 
     # Case 2: Doesn't fit in total system RAM at all
     # Allow slight tolerance: usable system RAM is ~total_ram_gb - 1.5 GB OS reserve
     usable_system_ram_gb = max(1.0, total_ram_gb - 1.5)
     if resident_gb > usable_system_ram_gb and ram_required_gb > total_ram_gb:
-        return {
+        result = {
             "verdict": "wont_fit",
             "badge_label": f"Won't Fit (Needs ~{ram_required_gb:.0f} GB RAM)",
             "estimated_tps": 0,
@@ -264,6 +414,10 @@ def classify_model_fit(
                 "recommended_moe_cache_cpu_share": None,
             },
         }
+        result["coding_readiness"] = assess_coding_readiness(
+            model_entry, fit=result, hardware_profile=hw, is_cloud=False
+        )
+        return result
 
     # Case 3: Fits in system RAM (CPU inference, partial GPU offload, or MoE hybrid cache)
     raw_avail_ram = hw.get("available_ram_gb")
@@ -305,7 +459,7 @@ def classify_model_fit(
         eff_bw = 85.0 if recommended_moe_cache_mib else 65.0
         raw_tps = (eff_bw / max(effective_active_gb, 0.5)) * 0.5
         est_tps = int(max(3, min(65, round(raw_tps))))
-        return {
+        result = {
             "verdict": "partial_offload",
             "badge_label": f"MoE Hybrid Cache (~{est_tps} tok/s)",
             "estimated_tps": est_tps,
@@ -328,6 +482,10 @@ def classify_model_fit(
                 "recommended_moe_cache_cpu_share": recommended_moe_cache_cpu_share,
             },
         }
+        result["coding_readiness"] = assess_coding_readiness(
+            model_entry, fit=result, hardware_profile=hw, is_cloud=False
+        )
+        return result
 
     cpu_bw = 55.0 if has_gpu else 42.0
     raw_tps = (cpu_bw / max(effective_active_gb, 0.5)) * 0.5
@@ -347,7 +505,7 @@ def classify_model_fit(
         recommended_gpu_layers = 0
         mode_desc = "CPU Mode"
 
-    return {
+    result = {
         "verdict": "partial_offload",
         "badge_label": f"{mode_desc} (~{est_tps} tok/s)",
         "estimated_tps": est_tps,
@@ -369,6 +527,10 @@ def classify_model_fit(
             "recommended_moe_cache_cpu_share": None,
         },
     }
+    result["coding_readiness"] = assess_coding_readiness(
+        model_entry, fit=result, hardware_profile=hw, is_cloud=False
+    )
+    return result
 
 
 def select_best_model_for_machine(

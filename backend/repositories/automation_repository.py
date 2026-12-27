@@ -4,10 +4,38 @@ Repositories for Governed Background Automations & Run Inbox.
 
 from __future__ import annotations
 
+import asyncio
+import weakref
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from .base_repository import BaseRepository
+
+_METADATA_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+_FALLBACK_METADATA_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def _get_metadata_lock(automation_id: str) -> asyncio.Lock:
+    """Return a per-loop, per-automation lock guarding metadata read-modify-writes."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        lock = _FALLBACK_METADATA_LOCKS.get(automation_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _FALLBACK_METADATA_LOCKS[automation_id] = lock
+        return lock
+    locks = _METADATA_LOCKS.get(loop)
+    if locks is None:
+        locks = {}
+        _METADATA_LOCKS[loop] = locks
+    lock = locks.get(automation_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[automation_id] = lock
+    return lock
 
 
 def _utc_now_iso() -> str:
@@ -61,19 +89,20 @@ class AutomationRepository(BaseRepository):
         next_run_at: Optional[str],
         increment_count: bool = True,
     ) -> Optional[Dict[str, Any]]:
-        existing = await self.get_by_id(automation_id)
-        if not existing:
-            return None
-        new_count = int(existing.get("run_count", 0)) + (1 if increment_count else 0)
-        return await self.update(
-            automation_id,
-            {
-                "last_run_at": last_run_at,
-                "last_run_status": status,
-                "next_run_at": next_run_at,
-                "run_count": new_count,
-            },
-        )
+        async with _get_metadata_lock(automation_id):
+            existing = await self.get_by_id(automation_id)
+            if not existing:
+                return None
+            new_count = int(existing.get("run_count", 0)) + (1 if increment_count else 0)
+            return await self.update(
+                automation_id,
+                {
+                    "last_run_at": last_run_at,
+                    "last_run_status": status,
+                    "next_run_at": next_run_at,
+                    "run_count": new_count,
+                },
+            )
 
 
 class AutomationRunRepository(BaseRepository):

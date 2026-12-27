@@ -41,6 +41,10 @@ _WRITABLE_USER_FIELDS = (
     "require_sha256",
     "allowed_model_sha256",
     "allow_automations",
+    "allow_code_agent",
+    "code_agent_allowed_roots",
+    "code_agent_allow_shell",
+    "require_code_approval",
 )
 _KNOWN_POLICY_FIELDS = (
     "catalog_url",
@@ -49,6 +53,11 @@ _KNOWN_POLICY_FIELDS = (
     "airplane_lock_enforced",
     "allowed_model_sha256",
     "allow_automations",
+    "allow_code_agent",
+    "code_agent_allowed_roots",
+    "code_agent_allow_shell",
+    "require_code_approval",
+    "opencode_binary_path",
 )
 
 
@@ -96,6 +105,32 @@ def _normalize_allowed_hashes(raw: Any) -> Optional[Union[Dict[str, str], List[s
             if norm_v:
                 out_list.append(norm_v)
         return out_list
+    return None
+
+
+def _parse_roots(raw: Any) -> Optional[List[str]]:
+    """Parse allowed root paths from a list, JSON array string, or comma/pathsep string."""
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if cleaned.startswith("["):
+            try:
+                parsed = json.loads(cleaned)
+                if isinstance(parsed, list):
+                    return [str(item).strip() for item in parsed if str(item).strip()]
+            except Exception:
+                return None
+            return None
+        if "," in cleaned:
+            return [part.strip() for part in cleaned.split(",") if part.strip()]
+        if os.pathsep in cleaned:
+            return [part.strip() for part in cleaned.split(os.pathsep) if part.strip()]
+        return [cleaned]
     return None
 
 
@@ -328,6 +363,77 @@ def get_enterprise_policy() -> Dict[str, Any]:
     elif "allow_automations" in user_data and _parse_bool(user_data["allow_automations"]) is not None:
         allow_automations = bool(_parse_bool(user_data["allow_automations"]))
 
+    # 7. allow_code_agent
+    allow_code_agent: bool = True
+    env_allow_code = _parse_bool(os.getenv("VESPER_ALLOW_CODE_AGENT"))
+    if env_allow_code is not None:
+        allow_code_agent = env_allow_code
+        _mark_locked("allow_code_agent")
+        used_env = True
+    elif "allow_code_agent" in admin_data and _parse_bool(admin_data["allow_code_agent"]) is not None:
+        allow_code_agent = bool(_parse_bool(admin_data["allow_code_agent"]))
+        _mark_locked("allow_code_agent")
+    elif "allow_code_agent" in user_data and _parse_bool(user_data["allow_code_agent"]) is not None:
+        allow_code_agent = bool(_parse_bool(user_data["allow_code_agent"]))
+
+    # 8. code_agent_allowed_roots
+    code_agent_allowed_roots: Optional[List[str]] = None
+    env_code_roots_raw = os.getenv("VESPER_CODE_AGENT_ALLOWED_ROOTS")
+    if env_code_roots_raw is not None and env_code_roots_raw.strip():
+        parsed_env_roots = _parse_roots(env_code_roots_raw)
+        if parsed_env_roots is not None:
+            code_agent_allowed_roots = parsed_env_roots
+            _mark_locked("code_agent_allowed_roots")
+            used_env = True
+    elif "code_agent_allowed_roots" in admin_data and admin_data["code_agent_allowed_roots"] is not None:
+        parsed_admin_roots = _parse_roots(admin_data["code_agent_allowed_roots"])
+        if parsed_admin_roots is not None:
+            code_agent_allowed_roots = parsed_admin_roots
+            _mark_locked("code_agent_allowed_roots")
+    elif "code_agent_allowed_roots" in user_data and user_data["code_agent_allowed_roots"] is not None:
+        parsed_user_roots = _parse_roots(user_data["code_agent_allowed_roots"])
+        if parsed_user_roots is not None:
+            code_agent_allowed_roots = parsed_user_roots
+
+    # 9. code_agent_allow_shell
+    code_agent_allow_shell: bool = True
+    env_code_shell = _parse_bool(os.getenv("VESPER_CODE_AGENT_ALLOW_SHELL"))
+    if env_code_shell is not None:
+        code_agent_allow_shell = env_code_shell
+        _mark_locked("code_agent_allow_shell")
+        used_env = True
+    elif "code_agent_allow_shell" in admin_data and _parse_bool(admin_data["code_agent_allow_shell"]) is not None:
+        code_agent_allow_shell = bool(_parse_bool(admin_data["code_agent_allow_shell"]))
+        _mark_locked("code_agent_allow_shell")
+    elif "code_agent_allow_shell" in user_data and _parse_bool(user_data["code_agent_allow_shell"]) is not None:
+        code_agent_allow_shell = bool(_parse_bool(user_data["code_agent_allow_shell"]))
+
+    # 10. require_code_approval
+    require_code_approval: bool = True
+    env_code_approval = _parse_bool(os.getenv("VESPER_REQUIRE_CODE_APPROVAL"))
+    if env_code_approval is not None:
+        require_code_approval = env_code_approval
+        _mark_locked("require_code_approval")
+        used_env = True
+    elif "require_code_approval" in admin_data and _parse_bool(admin_data["require_code_approval"]) is not None:
+        require_code_approval = bool(_parse_bool(admin_data["require_code_approval"]))
+        _mark_locked("require_code_approval")
+    elif "require_code_approval" in user_data and _parse_bool(user_data["require_code_approval"]) is not None:
+        require_code_approval = bool(_parse_bool(user_data["require_code_approval"]))
+
+    # 11. opencode_binary_path (admin/env only)
+    opencode_binary_path: Optional[str] = None
+    env_oc_bin = (os.getenv("VESPER_OPENCODE_BINARY_PATH") or "").strip()
+    if env_oc_bin:
+        opencode_binary_path = env_oc_bin
+        _mark_locked("opencode_binary_path")
+        used_env = True
+    elif "opencode_binary_path" in admin_data and admin_data["opencode_binary_path"] is not None:
+        cleaned_oc_bin = str(admin_data["opencode_binary_path"]).strip() or None
+        if cleaned_oc_bin is not None:
+            opencode_binary_path = cleaned_oc_bin
+            _mark_locked("opencode_binary_path")
+
     # Explicit locked_fields list in admin policy (optional)
     if isinstance(admin_data.get("locked_fields"), list):
         for f in admin_data["locked_fields"]:
@@ -350,6 +456,11 @@ def get_enterprise_policy() -> Dict[str, Any]:
         "airplane_lock_enforced": airplane_lock_enforced,
         "allowed_model_sha256": allowed_model_sha256,
         "allow_automations": allow_automations,
+        "allow_code_agent": allow_code_agent,
+        "code_agent_allowed_roots": code_agent_allowed_roots,
+        "code_agent_allow_shell": code_agent_allow_shell,
+        "require_code_approval": require_code_approval,
+        "opencode_binary_path": opencode_binary_path,
         "locked_fields": locked_fields,
         "policy_source": policy_source,
         "policy_file": str(admin_path) if admin_path else None,
@@ -359,6 +470,35 @@ def get_enterprise_policy() -> Dict[str, Any]:
 def is_automations_allowed() -> bool:
     """Return True if background/scheduled automations are allowed by policy."""
     return bool(get_enterprise_policy().get("allow_automations", True))
+
+
+def is_code_agent_allowed() -> bool:
+    """Return True if the OpenCode coding agent is allowed by policy."""
+    return bool(get_enterprise_policy().get("allow_code_agent", True))
+
+
+def get_code_agent_policy() -> Dict[str, Any]:
+    """Return the resolved coding-agent subset of enterprise policy."""
+    policy = get_enterprise_policy()
+    return {
+        "allow_code_agent": bool(policy.get("allow_code_agent", True)),
+        "code_agent_allowed_roots": policy.get("code_agent_allowed_roots"),
+        "code_agent_allow_shell": bool(policy.get("code_agent_allow_shell", True)),
+        "require_code_approval": bool(policy.get("require_code_approval", True)),
+        "opencode_binary_path": policy.get("opencode_binary_path"),
+        "locked_fields": [
+            f
+            for f in (policy.get("locked_fields") or [])
+            if f in (
+                "allow_code_agent",
+                "code_agent_allowed_roots",
+                "code_agent_allow_shell",
+                "require_code_approval",
+                "opencode_binary_path",
+            )
+        ],
+        "policy_source": policy.get("policy_source", "default"),
+    }
 
 
 def is_airplane_lock_policy_enforced() -> Tuple[bool, Optional[str]]:
@@ -505,9 +645,17 @@ def save_user_enterprise_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
         if key not in _KNOWN_POLICY_FIELDS:
             continue
 
-        if key == "catalog_url":
+        if key in ("catalog_url", "opencode_binary_path"):
             norm_val: Any = str(raw_val).strip() or None if raw_val is not None else None
-        elif key in ("catalog_exclusive", "require_sha256", "airplane_lock_enforced", "allow_automations"):
+        elif key in (
+            "catalog_exclusive",
+            "require_sha256",
+            "airplane_lock_enforced",
+            "allow_automations",
+            "allow_code_agent",
+            "code_agent_allow_shell",
+            "require_code_approval",
+        ):
             if raw_val is None:
                 norm_val = current.get(key)
             else:
@@ -517,6 +665,16 @@ def save_user_enterprise_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
                 norm_val = parsed
         elif key == "allowed_model_sha256":
             norm_val = _normalize_allowed_hashes(raw_val) if raw_val is not None else None
+        elif key == "code_agent_allowed_roots":
+            if raw_val is None:
+                norm_val = None
+            elif not isinstance(raw_val, (list, tuple, str)):
+                raise ValueError(f"Invalid value for '{key}': expected list or string")
+            else:
+                parsed_roots = _parse_roots(raw_val)
+                if parsed_roots is None and isinstance(raw_val, str) and raw_val.strip():
+                    raise ValueError(f"Invalid roots list for '{key}': {raw_val!r}")
+                norm_val = parsed_roots
         else:
             norm_val = raw_val
 
@@ -528,10 +686,10 @@ def save_user_enterprise_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
                 )
             continue
 
-        if key == "airplane_lock_enforced":
-            if norm_val != current.get("airplane_lock_enforced"):
+        if key in ("airplane_lock_enforced", "opencode_binary_path"):
+            if norm_val != current.get(key):
                 raise PermissionError(
-                    "Field 'airplane_lock_enforced' can only be configured via "
+                    f"Field '{key}' can only be configured via "
                     "environment variable or admin policy file."
                 )
             continue

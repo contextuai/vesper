@@ -2,3 +2,9 @@ Vesper
 Copyright 2025-2026 ContextuAI
 
 This product includes software developed at ContextuAI (https://contextuai.com).
+
+Optional Managed Coding Runtime — OpenCode
+Vesper optionally downloads and manages OpenCode (https://github.com/anomalyco/opencode)
+as an external loopback background coding worker. OpenCode is licensed under the MIT License
+by its authors (Anomaly / SST). Vesper is an independent project and is not affiliated with
+or endorsed by the OpenCode project.

@@ -234,18 +234,30 @@ class OpenAIDirectService:
         temperature: float = 0.7,
         top_p: float = 1.0,
         stop: Optional[List[str]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Stream tokens from an OpenAI(-compatible) Chat Completions SSE endpoint.
 
         ``api_key`` is optional (OpenAI-compatible servers are often keyless);
         ``base_url`` defaults to OpenAI. Yields normalized event dicts:
         - ``{"type": "delta", "content": "..."}``
+        - ``{"type": "tool_calls", "tool_calls": [...]}``
         - ``{"type": "done", "finish_reason": "...", "usage": {...}}``
         """
         clean_model = _strip_provider_prefix(model_id)
 
-        # Pass messages as-is — OpenAI format already matches.
-        openai_messages = [{"role": m["role"], "content": m["content"]} for m in messages]
+        # Preserve tool-calling fields (tool_call_id, tool_calls, name) when present.
+        openai_messages: List[Dict[str, Any]] = []
+        for m in messages:
+            msg: Dict[str, Any] = {
+                "role": m["role"],
+                "content": m.get("content"),
+            }
+            for extra_key in ("tool_call_id", "tool_calls", "name"):
+                if extra_key in m and m[extra_key] is not None:
+                    msg[extra_key] = m[extra_key]
+            openai_messages.append(msg)
 
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -260,6 +272,10 @@ class OpenAIDirectService:
         }
         if stop:
             body["stop"] = stop
+        if tools:
+            body["tools"] = tools
+            if tool_choice is not None:
+                body["tool_choice"] = tool_choice
 
         finish_reason = "stop"
         input_tokens = 0
@@ -310,6 +326,9 @@ class OpenAIDirectService:
                             text = delta.get("content") or ""
                             if text:
                                 yield {"type": "delta", "content": text}
+                            tc_deltas = delta.get("tool_calls")
+                            if tc_deltas:
+                                yield {"type": "tool_calls", "tool_calls": tc_deltas}
                 break  # streamed successfully
 
         yield {

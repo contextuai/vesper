@@ -723,18 +723,6 @@ class StrataRuntimeManager(InferenceRuntime):
             )
         else:
             popen_kwargs["start_new_session"] = True
-            if sys.platform.startswith("linux"):
-                def _set_pdeathsig() -> None:
-                    try:
-                        import ctypes
-
-                        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-                        pr_set_pdeathsig = 1
-                        libc.prctl(pr_set_pdeathsig, signal.SIGTERM)
-                    except Exception:
-                        pass
-
-                popen_kwargs["preexec_fn"] = _set_pdeathsig
 
         self._stderr_lines.clear()
         self._last_error = None
@@ -773,14 +761,14 @@ class StrataRuntimeManager(InferenceRuntime):
                     if rc is not None:
                         if rc != 0 or launch_mode == "serve":
                             if self._stderr_thread is not None:
-                                self._stderr_thread.join(timeout=0.5)
+                                await asyncio.to_thread(self._stderr_thread.join, 0.5)
                             stderr_tail = "\n".join(self._stderr_lines)
                             msg = (
                                 f"strata exited early with code {rc}"
                                 + (f": {stderr_tail}" if stderr_tail else "")
                             )
                             self._last_error = msg
-                            self.stop_sync()
+                            await asyncio.shield(self.stop())
                             raise RuntimeError(msg)
                         if not launcher_exited_ok:
                             launcher_exited_ok = True
@@ -799,7 +787,7 @@ class StrataRuntimeManager(InferenceRuntime):
 
                     if detached_grace_deadline is not None and time.monotonic() >= detached_grace_deadline:
                         if self._stderr_thread is not None:
-                            self._stderr_thread.join(timeout=0.5)
+                            await asyncio.to_thread(self._stderr_thread.join, 0.5)
                         stderr_tail = "\n".join(self._stderr_lines)
                         msg = (
                             "strata launch exited with code 0 without an active server on "
@@ -807,13 +795,16 @@ class StrataRuntimeManager(InferenceRuntime):
                             + (f": {stderr_tail}" if stderr_tail else "")
                         )
                         self._last_error = msg
-                        self.stop_sync()
+                        await asyncio.shield(self.stop())
                         raise RuntimeError(msg)
 
                     await asyncio.sleep(0.15)
-        except Exception:
+        except BaseException:
             if self._proc is proc:
-                self.stop_sync()
+                try:
+                    await asyncio.shield(self.stop())
+                except BaseException:
+                    pass
             raise
 
         stderr_tail = "\n".join(self._stderr_lines)
@@ -822,7 +813,7 @@ class StrataRuntimeManager(InferenceRuntime):
             + (f": {stderr_tail}" if stderr_tail else "")
         )
         self._last_error = msg
-        self.stop_sync()
+        await asyncio.shield(self.stop())
         raise RuntimeError(msg)
 
     def stop_sync(self) -> None:

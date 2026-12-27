@@ -74,6 +74,15 @@ class AuditAction(str, Enum):
     AUDIT_EXPORTED = "audit.exported"
     V1_COMPLETION_SERVED = "v1.completion.served"
 
+    # Coding Agent (OpenCode)
+    CODE_TASK_CREATED = "code.task.created"
+    CODE_TASK_COMPLETED = "code.task.completed"
+    CODE_TASK_FAILED = "code.task.failed"
+    CODE_PERMISSION_APPROVED = "code.permission.approved"
+    CODE_PERMISSION_DENIED = "code.permission.denied"
+    CODE_PATCH_APPLIED = "code.patch.applied"
+    CODE_PATCH_DISCARDED = "code.patch.discarded"
+
 
 class AuditSeverity(str, Enum):
     """Severity levels for audit events."""

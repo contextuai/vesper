@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, model_validator
 
 TriggerType = Literal["manual", "interval", "cron", "folder_watch"]
 ExecutionPolicy = Literal["read_only", "ask_approval", "trusted"]
+TargetType = Literal["prompt", "code_task"]
 RunStatus = Literal[
     "running",
     "completed",
@@ -17,6 +18,7 @@ RunStatus = Literal[
     "rejected",
     "failed",
     "blocked_policy",
+    "deferred",
 ]
 
 
@@ -44,6 +46,8 @@ class AutomationCreate(BaseModel):
     watch_folder_path: Optional[str] = None
     execution_policy: ExecutionPolicy = "read_only"
     output_save_path: Optional[str] = None
+    target_type: TargetType = "prompt"
+    code_task_config: Optional[Dict[str, Any]] = None
     max_tokens: int = Field(default=2048, ge=128, le=16384)
     timeout_seconds: int = Field(default=120, ge=10, le=600)
     enabled: bool = True
@@ -82,6 +86,8 @@ class AutomationUpdate(BaseModel):
     watch_folder_path: Optional[str] = None
     execution_policy: Optional[ExecutionPolicy] = None
     output_save_path: Optional[str] = None
+    target_type: Optional[TargetType] = None
+    code_task_config: Optional[Dict[str, Any]] = None
     max_tokens: Optional[int] = Field(default=None, ge=128, le=16384)
     timeout_seconds: Optional[int] = Field(default=None, ge=10, le=600)
     enabled: Optional[bool] = None
@@ -110,6 +116,8 @@ class AutomationResponse(BaseModel):
     watch_folder_path: Optional[str] = None
     execution_policy: ExecutionPolicy = "read_only"
     output_save_path: Optional[str] = None
+    target_type: TargetType = "prompt"
+    code_task_config: Optional[Dict[str, Any]] = None
     max_tokens: int = 2048
     timeout_seconds: int = 120
     enabled: bool = True
@@ -137,6 +145,8 @@ class AutomationRunResponse(BaseModel):
     folder_changes: List[str] = Field(default_factory=list)
     proposed_artifact_path: Optional[str] = None
     artifact_written: bool = False
+    code_task_id: Optional[str] = None
+    diff_summary: Optional[Dict[str, Any]] = None
     dlp_redactions: int = 0
     dlp_categories: List[str] = Field(default_factory=list)
     prompt_tokens: int = 0

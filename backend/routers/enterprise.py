@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException
@@ -40,6 +40,11 @@ class EnterprisePolicyUpdateRequest(BaseModel):
     airplane_lock_enforced: Optional[bool] = None
     allowed_model_sha256: Optional[Any] = None
     allow_automations: Optional[bool] = None
+    allow_code_agent: Optional[bool] = None
+    code_agent_allowed_roots: Optional[List[str]] = None
+    code_agent_allow_shell: Optional[bool] = None
+    require_code_approval: Optional[bool] = None
+    opencode_binary_path: Optional[str] = None
 
 
 class CatalogSyncRequest(BaseModel):

@@ -2263,7 +2263,7 @@ export default function ModelsPage() {
                   setWontFitGuardModel(null);
                   void handleDownload(recId);
                 }}
-                className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white"
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-primary-500 hover:bg-primary-600 text-on-primary"
               >
                 Download Recommended ({bestModel.name})
               </button>
