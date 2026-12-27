@@ -7,6 +7,11 @@ export interface EnterprisePolicy {
   airplane_lock_enforced: boolean;
   allowed_model_sha256?: Record<string, string> | string[] | null;
   allow_automations?: boolean;
+  allow_code_agent?: boolean;
+  code_agent_allowed_roots?: string[];
+  code_agent_allow_shell?: boolean;
+  require_code_approval?: boolean;
+  opencode_binary_path?: string | null;
   locked_fields: string[];
   policy_source: string;
   policy_file?: string | null;
@@ -17,6 +22,11 @@ export interface EnterprisePolicyUpdate {
   catalog_exclusive?: boolean;
   require_sha256?: boolean;
   allow_automations?: boolean;
+  allow_code_agent?: boolean;
+  code_agent_allowed_roots?: string[];
+  code_agent_allow_shell?: boolean;
+  require_code_approval?: boolean;
+  opencode_binary_path?: string | null;
 }
 
 export interface CatalogSyncResult {

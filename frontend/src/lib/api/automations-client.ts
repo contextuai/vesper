@@ -2,6 +2,7 @@ import { api } from "@/lib/transport";
 
 export type TriggerType = "manual" | "interval" | "cron" | "folder_watch";
 export type ExecutionPolicy = "read_only" | "ask_approval" | "trusted";
+export type TargetType = "prompt" | "code_task";
 export type RunStatus =
   | "running"
   | "completed"
@@ -9,7 +10,16 @@ export type RunStatus =
   | "approved"
   | "rejected"
   | "failed"
-  | "blocked_policy";
+  | "blocked_policy"
+  | "deferred";
+
+export interface CodeTaskConfig {
+  workspace_root: string;
+  team?: Record<string, unknown>;
+  base_branch?: string | null;
+  timeout_seconds?: number;
+  [key: string]: unknown;
+}
 
 export interface Automation {
   id: string;
@@ -24,6 +34,8 @@ export interface Automation {
   watch_folder_path?: string | null;
   execution_policy: ExecutionPolicy;
   output_save_path?: string | null;
+  target_type?: TargetType;
+  code_task_config?: CodeTaskConfig | null;
   max_tokens: number;
   timeout_seconds: number;
   enabled: boolean;
@@ -48,6 +60,8 @@ export interface AutomationCreateInput {
   watch_folder_path?: string | null;
   execution_policy: ExecutionPolicy;
   output_save_path?: string | null;
+  target_type?: TargetType;
+  code_task_config?: CodeTaskConfig | null;
   max_tokens: number;
   timeout_seconds: number;
   enabled: boolean;
@@ -68,6 +82,8 @@ export interface AutomationRun {
   folder_changes: string[];
   proposed_artifact_path?: string | null;
   artifact_written: boolean;
+  code_task_id?: string | null;
+  diff_summary?: Record<string, unknown> | null;
   dlp_redactions: number;
   dlp_categories: string[];
   prompt_tokens: number;

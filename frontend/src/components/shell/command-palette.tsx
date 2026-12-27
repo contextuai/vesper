@@ -22,6 +22,7 @@ import {
   Command,
   ArrowRight,
   Zap,
+  Code2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAiMode } from "@/contexts/ai-mode-context";
@@ -92,6 +93,15 @@ export function CommandPalette({
         icon: Zap,
         keywords: "automations schedule cron folder watch inbox approvals",
         action: () => navigate("/automations"),
+      },
+      {
+        id: "nav-code",
+        label: "Go to Coding Agent",
+        subtitle: "Isolated git worktrees, multi-agent coding, diff review & approvals",
+        category: "Navigation",
+        icon: Code2,
+        keywords: "coding agent code opencode orchestrator worktree diff pr",
+        action: () => navigate("/code"),
       },
       {
         id: "nav-knowledge",

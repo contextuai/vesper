@@ -9,6 +9,7 @@ import { type Page, type Locator, expect } from "@playwright/test";
 export const EXPECTED_NAV_LABELS = [
   "Chat",
   "Automations",
+  "Coding Agent",
   "Local Docs",
   "Models",
   "Tools & MCP",
@@ -27,17 +28,17 @@ export class NavigationPage {
 
   /** The sidebar element. */
   get sidebar(): Locator {
-    return this.page.locator("aside");
+    return this.page.locator("aside:has(nav)");
   }
 
   /** All navigation link items. */
   get navItems(): Locator {
-    return this.page.locator("aside nav a");
+    return this.page.locator("aside:has(nav) nav a");
   }
 
   /** The collapse/expand toggle button on the sidebar. */
   get collapseToggle(): Locator {
-    return this.page.locator("aside button.absolute");
+    return this.page.locator("aside:has(nav) button.absolute");
   }
 
   // ── Actions ─────────────────────────────────────────────────────

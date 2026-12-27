@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertCircle,
+  ArrowUpRight,
   Check,
   Clock,
+  Code2,
   Eye,
   FileText,
   FlaskConical,
   FolderOpen,
+  GitBranch,
   Inbox,
   Loader2,
   Lock,
@@ -54,8 +58,14 @@ import {
   type ExecutionPolicy,
   type RunStatus,
   type SchedulerStatus,
+  type TargetType,
   type TriggerType,
 } from "@/lib/api/automations-client";
+import {
+  listCodingPresets,
+  type CodingPreset,
+  type OrchestrationMode,
+} from "@/lib/api/code-client";
 import { getModels, type ModelConfig } from "@/lib/api/models-client";
 import {
   listKnowledgeBases,
@@ -81,6 +91,8 @@ const DEFAULT_FORM: AutomationCreateInput = {
   watch_folder_path: "",
   execution_policy: "read_only",
   output_save_path: "",
+  target_type: "prompt",
+  code_task_config: null,
   max_tokens: 2048,
   timeout_seconds: 120,
   enabled: true,
@@ -130,6 +142,12 @@ function statusBadge(status: RunStatus) {
           Running
         </Badge>
       );
+    case "deferred":
+      return (
+        <Badge variant="warning" dot>
+          Deferred (GPU Busy)
+        </Badge>
+      );
     case "rejected":
     case "blocked_policy":
       return (
@@ -163,6 +181,45 @@ function formatDateTime(iso?: string | null): string {
   }
 }
 
+function DiffSummaryPill({
+  diffSummary,
+}: {
+  diffSummary?: Record<string, unknown> | null;
+}) {
+  if (!diffSummary) return null;
+  const files = Array.isArray(diffSummary.files) ? diffSummary.files : [];
+  const fileCount = Number(diffSummary.file_count ?? files.length ?? 0);
+  const additions = Number(diffSummary.additions ?? 0);
+  const deletions = Number(diffSummary.deletions ?? 0);
+  if (fileCount === 0 && additions === 0 && deletions === 0 && !diffSummary.has_changes) {
+    return null;
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] font-mono bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300">
+      <span>
+        {fileCount} {fileCount === 1 ? "file" : "files"}
+      </span>
+      <span className="text-emerald-600 dark:text-emerald-400">+{additions}</span>
+      <span>/</span>
+      <span className="text-red-600 dark:text-red-400">-{deletions}</span>
+    </span>
+  );
+}
+
+function CodeTaskLink({ codeTaskId }: { codeTaskId?: string | null }) {
+  if (!codeTaskId) return null;
+  return (
+    <Link
+      to={`/code?task=${encodeURIComponent(codeTaskId)}`}
+      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium bg-primary-500/10 text-primary-700 dark:text-primary-300 hover:bg-primary-500/20 transition-colors"
+    >
+      <Code2 className="w-3 h-3" />
+      <span>Open in Coding Agent</span>
+      <ArrowUpRight className="w-3 h-3" />
+    </Link>
+  );
+}
+
 export default function AutomationsPage() {
   const [activeTab, setActiveTab] = useState("routines");
   const [automations, setAutomations] = useState<Automation[]>([]);
@@ -175,6 +232,7 @@ export default function AutomationsPage() {
 
   const [models, setModels] = useState<ModelConfig[]>([]);
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([]);
+  const [presets, setPresets] = useState<CodingPreset[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -186,6 +244,12 @@ export default function AutomationsPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<AutomationCreateInput>(DEFAULT_FORM);
+  const [codeWorkspaceRoot, setCodeWorkspaceRoot] = useState("");
+  const [codeBaseBranch, setCodeBaseBranch] = useState("");
+  const [codePresetId, setCodePresetId] = useState("");
+  const [codeOrchestratorModelId, setCodeOrchestratorModelId] = useState("__DEFAULT__");
+  const [codeOrchestrationMode, setCodeOrchestrationMode] =
+    useState<OrchestrationMode>("delegated");
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -219,6 +283,7 @@ export default function AutomationsPage() {
     void loadAll();
     getModels().then(setModels).catch(() => {});
     listKnowledgeBases().then(setKnowledgeBases).catch(() => {});
+    listCodingPresets().then(setPresets).catch(() => {});
   }, [loadAll]);
 
   const modelOptions = useMemo(() => {
@@ -254,6 +319,11 @@ export default function AutomationsPage() {
   const openCreateDialog = (template?: AutomationTemplate) => {
     setEditingId(null);
     setFormError(null);
+    setCodeWorkspaceRoot("");
+    setCodeBaseBranch("");
+    setCodePresetId("");
+    setCodeOrchestratorModelId("__DEFAULT__");
+    setCodeOrchestrationMode("delegated");
     if (template) {
       setForm({
         ...DEFAULT_FORM,
@@ -276,6 +346,18 @@ export default function AutomationsPage() {
   const openEditDialog = (item: Automation) => {
     setEditingId(item.id);
     setFormError(null);
+    const targetType: TargetType = item.target_type ?? "prompt";
+    const cfg = item.code_task_config ?? null;
+    const team = (cfg?.team ?? {}) as Record<string, unknown>;
+    setCodeWorkspaceRoot(cfg?.workspace_root ?? "");
+    setCodeBaseBranch(cfg?.base_branch ?? "");
+    setCodePresetId("");
+    setCodeOrchestratorModelId(
+      String(team.orchestrator_model_id || item.model_id || "__DEFAULT__")
+    );
+    setCodeOrchestrationMode(
+      team.orchestration_mode === "decomposed" ? "decomposed" : "delegated"
+    );
     setForm({
       name: item.name,
       description: item.description ?? "",
@@ -288,6 +370,8 @@ export default function AutomationsPage() {
       watch_folder_path: item.watch_folder_path ?? "",
       execution_policy: item.execution_policy,
       output_save_path: item.output_save_path ?? "",
+      target_type: targetType,
+      code_task_config: cfg,
       max_tokens: item.max_tokens,
       timeout_seconds: item.timeout_seconds,
       enabled: item.enabled,
@@ -301,15 +385,28 @@ export default function AutomationsPage() {
       setFormError("Name and prompt are required.");
       return;
     }
+    const isCodeTask = form.target_type === "code_task";
+    if (isCodeTask && !codeWorkspaceRoot.trim()) {
+      setFormError("Workspace root is required for Coding Agent tasks.");
+      return;
+    }
     setSaving(true);
     setFormError(null);
     try {
+      const selectedPreset = presets.find((p) => p.id === codePresetId);
+      const existingTeam =
+        (form.code_task_config?.team as Record<string, unknown> | undefined) ?? {};
+      const baseTeam = selectedPreset?.team ?? existingTeam;
+      const effectiveOrchModel =
+        codeOrchestratorModelId || form.model_id || "__DEFAULT__";
+
       const payload: AutomationCreateInput = {
         ...form,
         name: form.name.trim(),
         description: form.description?.trim() || null,
         prompt: form.prompt.trim(),
-        knowledge_base_id: form.knowledge_base_id || null,
+        model_id: isCodeTask ? effectiveOrchModel : form.model_id,
+        knowledge_base_id: isCodeTask ? null : form.knowledge_base_id || null,
         interval_minutes:
           form.trigger_type === "interval" ? Number(form.interval_minutes || 60) : null,
         cron_expression:
@@ -318,7 +415,19 @@ export default function AutomationsPage() {
           form.trigger_type === "folder_watch"
             ? form.watch_folder_path?.trim() || null
             : null,
-        output_save_path: form.output_save_path?.trim() || null,
+        output_save_path: isCodeTask ? null : form.output_save_path?.trim() || null,
+        target_type: isCodeTask ? "code_task" : "prompt",
+        code_task_config: isCodeTask
+          ? {
+              workspace_root: codeWorkspaceRoot.trim(),
+              base_branch: codeBaseBranch.trim() || null,
+              team: {
+                ...baseTeam,
+                orchestrator_model_id: effectiveOrchModel,
+                orchestration_mode: codeOrchestrationMode,
+              },
+            }
+          : null,
         max_tokens: Number(form.max_tokens || 2048),
         timeout_seconds: Number(form.timeout_seconds || 120),
       };
@@ -534,6 +643,9 @@ export default function AutomationsPage() {
                             <h3 className="text-sm font-semibold text-neutral-900 dark:text-white truncate">
                               {item.name}
                             </h3>
+                            {item.target_type === "code_task" && (
+                              <Badge variant="info">Coding Agent</Badge>
+                            )}
                             {policyBadge(item.execution_policy)}
                           </div>
                           {item.description && (
@@ -563,6 +675,12 @@ export default function AutomationsPage() {
                         <span className="px-2 py-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-800 font-mono">
                           {item.model_id === "__DEFAULT__" ? "Default model" : item.model_id}
                         </span>
+                        {item.target_type === "code_task" && item.code_task_config?.workspace_root && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-800 truncate max-w-[220px] font-mono">
+                            <GitBranch className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{item.code_task_config.workspace_root}</span>
+                          </span>
+                        )}
                         {item.output_save_path && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-neutral-100 dark:bg-neutral-800 truncate max-w-[200px]">
                             <FileText className="w-3 h-3 shrink-0" />
@@ -692,6 +810,8 @@ export default function AutomationsPage() {
                             DLP: {run.dlp_redactions} redacted
                           </Badge>
                         )}
+                        <DiffSummaryPill diffSummary={run.diff_summary} />
+                        <CodeTaskLink codeTaskId={run.code_task_id} />
                       </div>
                       <div className="flex items-center gap-2 text-[11px] text-neutral-500 dark:text-neutral-400">
                         <span>{run.trigger_source}</span>
@@ -779,7 +899,7 @@ export default function AutomationsPage() {
             {awaitingRuns.map((run) => (
               <M3Card key={run.id} className="p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-sm font-semibold text-neutral-900 dark:text-white">
                       {run.automation_name}
                     </span>
@@ -789,6 +909,8 @@ export default function AutomationsPage() {
                         DLP: {run.dlp_redactions} redacted
                       </Badge>
                     )}
+                    <DiffSummaryPill diffSummary={run.diff_summary} />
+                    <CodeTaskLink codeTaskId={run.code_task_id} />
                   </div>
                   <span className="text-xs text-neutral-500">
                     {formatDateTime(run.started_at)}
@@ -877,6 +999,21 @@ export default function AutomationsPage() {
             />
           </div>
 
+          <Select
+            label="Target Type"
+            value={form.target_type ?? "prompt"}
+            onChange={(e) =>
+              setForm((f) => ({
+                ...f,
+                target_type: e.target.value as TargetType,
+              }))
+            }
+            options={[
+              { value: "prompt", label: "Prompt Routine" },
+              { value: "code_task", label: "Coding Agent Task" },
+            ]}
+          />
+
           <Textarea
             label="Prompt"
             rows={4}
@@ -885,25 +1022,86 @@ export default function AutomationsPage() {
             onChange={(e) => setForm((f) => ({ ...f, prompt: e.target.value }))}
           />
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Select
-              label="Model"
-              value={form.model_id}
-              onChange={(e) => setForm((f) => ({ ...f, model_id: e.target.value }))}
-              options={modelOptions}
-            />
-            <Select
-              label="Local Docs Knowledge Base"
-              value={form.knowledge_base_id ?? ""}
-              onChange={(e) =>
-                setForm((f) => ({
-                  ...f,
-                  knowledge_base_id: e.target.value || null,
-                }))
-              }
-              options={kbOptions}
-            />
-          </div>
+          {form.target_type === "code_task" ? (
+            <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-900/70 p-4 space-y-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+                <Code2 className="w-4 h-4 text-primary-500" />
+                <span>Coding Agent Configuration</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Input
+                  label="Workspace Root"
+                  placeholder="/Users/you/Projects/my-repo"
+                  value={codeWorkspaceRoot}
+                  onChange={(e) => setCodeWorkspaceRoot(e.target.value)}
+                />
+                <Input
+                  label="Base Branch (optional)"
+                  placeholder="main"
+                  value={codeBaseBranch}
+                  onChange={(e) => setCodeBaseBranch(e.target.value)}
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <Select
+                  label="Team Preset"
+                  value={codePresetId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setCodePresetId(nextId);
+                    const preset = presets.find((p) => p.id === nextId);
+                    if (preset) {
+                      setCodeOrchestratorModelId(
+                        preset.team.orchestrator_model_id || "__DEFAULT__"
+                      );
+                      setCodeOrchestrationMode(preset.team.orchestration_mode);
+                    }
+                  }}
+                  options={[
+                    { value: "", label: "Custom / Default Team" },
+                    ...presets.map((p) => ({ value: p.id, label: p.name })),
+                  ]}
+                />
+                <Select
+                  label="Orchestrator Model"
+                  value={codeOrchestratorModelId}
+                  onChange={(e) => setCodeOrchestratorModelId(e.target.value)}
+                  options={modelOptions}
+                />
+                <Select
+                  label="Orchestration Mode"
+                  value={codeOrchestrationMode}
+                  onChange={(e) =>
+                    setCodeOrchestrationMode(e.target.value as OrchestrationMode)
+                  }
+                  options={[
+                    { value: "delegated", label: "Delegated" },
+                    { value: "decomposed", label: "Step-by-Step Plan" },
+                  ]}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Select
+                label="Model"
+                value={form.model_id}
+                onChange={(e) => setForm((f) => ({ ...f, model_id: e.target.value }))}
+                options={modelOptions}
+              />
+              <Select
+                label="Local Docs Knowledge Base"
+                value={form.knowledge_base_id ?? ""}
+                onChange={(e) =>
+                  setForm((f) => ({
+                    ...f,
+                    knowledge_base_id: e.target.value || null,
+                  }))
+                }
+                options={kbOptions}
+              />
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Select
@@ -993,15 +1191,17 @@ export default function AutomationsPage() {
             />
           )}
 
-          <Input
-            label="Optional Markdown Output Path"
-            placeholder="/Users/you/Documents/Vesper/briefing.md"
-            helperText="Only written when policy is Trusted or after approval (never written on Dry Run)."
-            value={form.output_save_path ?? ""}
-            onChange={(e) =>
-              setForm((f) => ({ ...f, output_save_path: e.target.value }))
-            }
-          />
+          {form.target_type !== "code_task" && (
+            <Input
+              label="Optional Markdown Output Path"
+              placeholder="/Users/you/Documents/Vesper/briefing.md"
+              helperText="Only written when policy is Trusted or after approval (never written on Dry Run)."
+              value={form.output_save_path ?? ""}
+              onChange={(e) =>
+                setForm((f) => ({ ...f, output_save_path: e.target.value }))
+              }
+            />
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Input

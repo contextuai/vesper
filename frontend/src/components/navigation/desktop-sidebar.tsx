@@ -15,6 +15,7 @@ import {
   Plus,
   Check,
   Zap,
+  Code2,
 } from "lucide-react";
 import { useAiMode } from "@/contexts/ai-mode-context";
 import { CommandPalette } from "@/components/shell/command-palette";
@@ -32,6 +33,7 @@ interface NavItem {
 const coreNavItems: NavItem[] = [
   { label: "Chat", path: "/", icon: MessageSquare },
   { label: "Automations", path: "/automations", icon: Zap },
+  { label: "Coding Agent", path: "/code", icon: Code2 },
   { label: "Local Docs", path: "/knowledge", icon: Library },
   { label: "Models", path: "/models", icon: Cpu },
   { label: "Tools & MCP", path: "/personas", icon: Plug },
