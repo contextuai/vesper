@@ -281,6 +281,119 @@ export async function getApiBaseUrl(): Promise<string> {
 }
 
 /**
+ * Generic SSE stream helper for GET/POST endpoints returning JSON `data:` frames.
+ * Handles `: ping` / comment lines, `AbortSignal`, transient Tauri connection
+ * retries, and throws `ApiError` on non-2xx HTTP responses.
+ */
+export async function* streamSseEvents<T = unknown>(
+  method: "GET" | "POST",
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal
+): AsyncGenerator<T, void, unknown> {
+  const baseUrl = await getApiBaseUrl();
+  const fullUrl = `${baseUrl}${path}`;
+  const token = await getSidecarToken();
+  const headers: Record<string, string> = {
+    Accept: "text/event-stream",
+  };
+  if (method === "POST") {
+    headers["Content-Type"] = "application/json";
+  }
+  if (token) {
+    headers["X-ContextuAI-Token"] = token;
+  }
+
+  let response: Response | null = null;
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (signal?.aborted) return;
+    try {
+      response = await fetch(fullUrl, {
+        method,
+        headers,
+        body: method === "POST" && body !== undefined ? JSON.stringify(body) : undefined,
+        signal,
+      });
+      break;
+    } catch (err) {
+      lastError = err;
+      if (signal?.aborted) return;
+      if (attempt < 4 && isTauri) {
+        await sleep(1500 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!response) {
+    throw lastError ?? new Error("SSE connection failed");
+  }
+
+  if (!response.ok) {
+    let errData: unknown = { detail: response.statusText || `HTTP ${response.status}` };
+    try {
+      const text = await response.text();
+      if (text) {
+        try {
+          errData = JSON.parse(text);
+        } catch {
+          errData = { detail: text };
+        }
+      }
+    } catch {
+      // Ignore body read failure and use default errData
+    }
+    throw new ApiError(response.status, errData);
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    return;
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  try {
+    while (true) {
+      if (signal?.aborted) break;
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith(":")) continue;
+        if (trimmed.startsWith("data:")) {
+          const content = trimmed.slice(5).trim();
+          if (!content || content === "[DONE]") continue;
+          yield JSON.parse(content) as T;
+        }
+      }
+    }
+
+    const tail = buffer.trim();
+    if (tail && !tail.startsWith(":") && tail.startsWith("data:")) {
+      const content = tail.slice(5).trim();
+      if (content && content !== "[DONE]") {
+        yield JSON.parse(content) as T;
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if already released
+    }
+  }
+}
+
+/**
  * Backend root (no /api/v1 suffix) — for OpenAI-compatible endpoints that
  * the backend mounts at the root: /v1/models, /v1/chat/completions,
  * /v1/completions. Mirrors the routing in routers/openai_compat.py.

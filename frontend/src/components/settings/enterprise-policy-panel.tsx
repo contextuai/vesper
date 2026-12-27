@@ -3,13 +3,14 @@ import {
   AlertCircle,
   Building2,
   CheckCircle2,
+  Code2,
   Loader2,
   Lock,
   Plane,
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
-import { Badge, Button, Input } from "@/components/ui";
+import { Badge, Button, Input, Textarea } from "@/components/ui";
 import { Switch } from "@/components/ui/switch";
 import {
   getEnterprisePolicy,
@@ -60,6 +61,10 @@ export function EnterprisePolicyPanel() {
   const [catalogExclusive, setCatalogExclusive] = useState(false);
   const [requireSha256, setRequireSha256] = useState(false);
   const [allowAutomations, setAllowAutomations] = useState(true);
+  const [allowCodeAgent, setAllowCodeAgent] = useState(true);
+  const [codeAgentAllowShell, setCodeAgentAllowShell] = useState(false);
+  const [requireCodeApproval, setRequireCodeApproval] = useState(true);
+  const [codeAgentAllowedRootsText, setCodeAgentAllowedRootsText] = useState("");
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -74,6 +79,10 @@ export function EnterprisePolicyPanel() {
     setCatalogExclusive(p.catalog_exclusive);
     setRequireSha256(p.require_sha256);
     setAllowAutomations(p.allow_automations ?? true);
+    setAllowCodeAgent(p.allow_code_agent ?? true);
+    setCodeAgentAllowShell(p.code_agent_allow_shell ?? false);
+    setRequireCodeApproval(p.require_code_approval ?? true);
+    setCodeAgentAllowedRootsText((p.code_agent_allowed_roots ?? []).join("\n"));
   }, []);
 
   const loadPolicy = useCallback(async () => {
@@ -100,16 +109,46 @@ export function EnterprisePolicyPanel() {
   const exclusiveLocked = lockedSet.has("catalog_exclusive");
   const shaLocked = lockedSet.has("require_sha256");
   const automationsLocked = lockedSet.has("allow_automations");
+  const allowCodeAgentLocked = lockedSet.has("allow_code_agent");
+  const codeShellLocked = lockedSet.has("code_agent_allow_shell");
+  const requireCodeApprovalLocked = lockedSet.has("require_code_approval");
+  const allowedRootsLocked = lockedSet.has("code_agent_allowed_roots");
+  const opencodeBinaryLocked = lockedSet.has("opencode_binary_path");
   const airplaneLocked =
     lockedSet.has("airplane_lock_enforced") ||
     Boolean(policy?.airplane_lock_enforced);
+
+  const normalizedAllowedRoots = codeAgentAllowedRootsText
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   const hasUnlockedChanges =
     !!policy &&
     ((!urlLocked && (catalogUrl.trim() || null) !== (policy.catalog_url ?? null)) ||
       (!exclusiveLocked && catalogExclusive !== policy.catalog_exclusive) ||
       (!shaLocked && requireSha256 !== policy.require_sha256) ||
-      (!automationsLocked && allowAutomations !== (policy.allow_automations ?? true)));
+      (!automationsLocked && allowAutomations !== (policy.allow_automations ?? true)) ||
+      (!allowCodeAgentLocked && allowCodeAgent !== (policy.allow_code_agent ?? true)) ||
+      (!codeShellLocked && codeAgentAllowShell !== (policy.code_agent_allow_shell ?? false)) ||
+      (!requireCodeApprovalLocked &&
+        requireCodeApproval !== (policy.require_code_approval ?? true)) ||
+      (!allowedRootsLocked &&
+        JSON.stringify(normalizedAllowedRoots) !==
+          JSON.stringify(policy.code_agent_allowed_roots ?? [])));
+
+  const buildUnlockedPatch = (): EnterprisePolicyUpdate => {
+    const patch: EnterprisePolicyUpdate = {};
+    if (!urlLocked) patch.catalog_url = catalogUrl.trim() || null;
+    if (!exclusiveLocked) patch.catalog_exclusive = catalogExclusive;
+    if (!shaLocked) patch.require_sha256 = requireSha256;
+    if (!automationsLocked) patch.allow_automations = allowAutomations;
+    if (!allowCodeAgentLocked) patch.allow_code_agent = allowCodeAgent;
+    if (!codeShellLocked) patch.code_agent_allow_shell = codeAgentAllowShell;
+    if (!requireCodeApprovalLocked) patch.require_code_approval = requireCodeApproval;
+    if (!allowedRootsLocked) patch.code_agent_allowed_roots = normalizedAllowedRoots;
+    return patch;
+  };
 
   const handleSave = async () => {
     if (!policy) return;
@@ -117,20 +156,7 @@ export function EnterprisePolicyPanel() {
     setError(null);
     setSaveMessage(null);
     try {
-      const patch: EnterprisePolicyUpdate = {};
-      if (!urlLocked) {
-        patch.catalog_url = catalogUrl.trim() || null;
-      }
-      if (!exclusiveLocked) {
-        patch.catalog_exclusive = catalogExclusive;
-      }
-      if (!shaLocked) {
-        patch.require_sha256 = requireSha256;
-      }
-      if (!automationsLocked) {
-        patch.allow_automations = allowAutomations;
-      }
-      const updated = await updateEnterprisePolicy(patch);
+      const updated = await updateEnterprisePolicy(buildUnlockedPatch());
       applyPolicy(updated);
       setSaveMessage("Enterprise policy settings saved.");
     } catch (err) {
@@ -149,12 +175,7 @@ export function EnterprisePolicyPanel() {
     try {
       // Save any pending unlocked URL / exclusive changes before syncing
       if (hasUnlockedChanges) {
-        const patch: EnterprisePolicyUpdate = {};
-        if (!urlLocked) patch.catalog_url = catalogUrl.trim() || null;
-        if (!exclusiveLocked) patch.catalog_exclusive = catalogExclusive;
-        if (!shaLocked) patch.require_sha256 = requireSha256;
-        if (!automationsLocked) patch.allow_automations = allowAutomations;
-        const updated = await updateEnterprisePolicy(patch);
+        const updated = await updateEnterprisePolicy(buildUnlockedPatch());
         applyPolicy(updated);
       }
       const result = await syncEnterpriseCatalog();
@@ -350,6 +371,120 @@ export function EnterprisePolicyPanel() {
             disabled={automationsLocked || saving}
             label="Allow Background Automations"
           />
+        </div>
+
+        {/* Coding Agent Policy */}
+        <div className="pt-4 border-t border-neutral-100 dark:border-neutral-800 space-y-4">
+          <div className="flex items-center gap-2">
+            <Code2 className="w-4 h-4 text-primary-500 shrink-0" />
+            <h4 className="text-sm font-semibold text-neutral-900 dark:text-white">
+              Coding Agent Policy
+            </h4>
+          </div>
+
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-medium text-neutral-900 dark:text-white">
+                  Allow Coding Agent
+                </span>
+                {allowCodeAgentLocked && <LockedBadge />}
+              </div>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                Permit launching isolated git worktree coding tasks and multi-agent orchestrations.
+              </p>
+            </div>
+            <Switch
+              checked={allowCodeAgent}
+              onChange={(checked) => {
+                setAllowCodeAgent(checked);
+                setSaveMessage(null);
+              }}
+              disabled={allowCodeAgentLocked || saving}
+              label="Allow Coding Agent"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-4 pt-3 border-t border-neutral-100 dark:border-neutral-800">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-medium text-neutral-900 dark:text-white">
+                  Allow Shell Execution
+                </span>
+                {codeShellLocked && <LockedBadge />}
+              </div>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                Allow coding agents to run shell commands (tests, builds, linters) inside task worktrees.
+              </p>
+            </div>
+            <Switch
+              checked={codeAgentAllowShell}
+              onChange={(checked) => {
+                setCodeAgentAllowShell(checked);
+                setSaveMessage(null);
+              }}
+              disabled={codeShellLocked || saving}
+              label="Allow Shell Execution"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-4 pt-3 border-t border-neutral-100 dark:border-neutral-800">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-medium text-neutral-900 dark:text-white">
+                  Require Code Apply Approval
+                </span>
+                {requireCodeApprovalLocked && <LockedBadge />}
+              </div>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-0.5">
+                Require explicit user or reviewer approval before merging worktree changes into target branches.
+              </p>
+            </div>
+            <Switch
+              checked={requireCodeApproval}
+              onChange={(checked) => {
+                setRequireCodeApproval(checked);
+                setSaveMessage(null);
+              }}
+              disabled={requireCodeApprovalLocked || saving}
+              label="Require Code Apply Approval"
+            />
+          </div>
+
+          <div className="pt-3 border-t border-neutral-100 dark:border-neutral-800 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-medium text-neutral-900 dark:text-white">
+                Allowed Workspace Roots
+              </span>
+              {allowedRootsLocked && <LockedBadge />}
+            </div>
+            <Textarea
+              rows={3}
+              value={codeAgentAllowedRootsText}
+              onChange={(e) => {
+                setCodeAgentAllowedRootsText(e.target.value);
+                setSaveMessage(null);
+              }}
+              disabled={allowedRootsLocked || saving}
+              placeholder={"/Users/you/Projects\n/workspace/repos"}
+              helperText="One allowed directory path per line. Leave empty to allow any local git repository."
+              aria-label="Allowed Workspace Roots"
+            />
+          </div>
+
+          {(policy?.opencode_binary_path || opencodeBinaryLocked) && (
+            <div className="pt-3 border-t border-neutral-100 dark:border-neutral-800 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium text-neutral-900 dark:text-white">
+                  Managed Runtime Binary Path
+                </span>
+                {opencodeBinaryLocked && <LockedBadge />}
+              </div>
+              <div className="px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-800/80 border border-neutral-200 dark:border-neutral-700 text-xs font-mono text-neutral-700 dark:text-neutral-300 break-all">
+                {policy?.opencode_binary_path || "Not configured"}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Actions */}

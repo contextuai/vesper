@@ -45,6 +45,7 @@ test("DC-NAV-02: navigate to each page and verify heading", async ({ page }) => 
         /Vesper Sovereign AI Workstation|Start a conversation|Set up an AI model to start chatting/,
     },
     { label: "Automations", heading: /Automations/i },
+    { label: "Coding Agent", heading: "Coding Agent" },
     { label: "Local Docs", heading: /Local Docs & RAG|Knowledge Bases/ },
     { label: "Models", heading: "Model Hub" },
     { label: "Tools & MCP", heading: /Connectors & MCP|Connectors/ },

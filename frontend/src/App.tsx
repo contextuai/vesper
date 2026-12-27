@@ -15,6 +15,7 @@ import SettingsPage from "@/routes/settings";
 import KnowledgePage from "@/routes/knowledge";
 import MemoryPage from "@/routes/memory";
 import AutomationsPage from "@/routes/automations";
+import CodePage from "@/routes/code";
 import WizardPage from "@/routes/wizard";
 import { UpdateNotifier } from "@/components/update-notifier";
 
@@ -132,6 +133,7 @@ export default function App() {
               <Route element={<RequireWizard><DesktopLayout /></RequireWizard>}>
                 <Route path="/" element={<ChatPage />} />
                 <Route path="/automations" element={<AutomationsPage />} />
+                <Route path="/code" element={<CodePage />} />
                 <Route path="/models" element={<ModelsPage />} />
                 <Route path="/server" element={<LocalServerPage />} />
                 <Route path="/personas" element={<PersonasPage />} />
