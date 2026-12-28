@@ -74,7 +74,7 @@ _FILE_TYPE_TO_QUANT = {
 }
 
 _QUANT_REGEX = re.compile(
-    r"(MXFP4|NVFP4|IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|BF16|FP16|FP8|F16|F32)",
+    r"(MXFP4|NVFP4|TQ[1-2]_[0-9]|IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|Q[2-8]_K|INT4|BF16|FP16|FP8|F16|F32)",
     re.IGNORECASE,
 )
 
